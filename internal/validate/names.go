@@ -349,14 +349,17 @@ const (
 // the one it collides with (a third declaration of one identifier is compared
 // to the first, never to the second). A name beginning with a digit is left
 // out: validateLeadingDigits reports it, and comparing it as well would blame
-// a sibling for the name's own defect. So is a pair built on the same entity
+// a sibling for the name's own defect. That covers a declaration built on such
+// an entity as well as one that begins with the digit itself: a fixed prefix
+// (`Noop` + `1x` + `Hooks`) hides the digit from the declaration's own name,
+// not from the entity it is built on. So is a pair built on the same entity
 // Go name (packageDecl.builtOn): `user_profile` and `userProfile` are one
 // diagnostic, not one plus a `UserProfileCreateInput` and a
 // `NoopUserProfileHooks` that say the same thing.
 func reportDeclCollisions(decls []packageDecl, hint, file string, diags *diag.Diagnostics) {
 	seen := make(map[string]packageDecl, len(decls))
 	for _, d := range decls {
-		if beginsWithDigit(d.goName) {
+		if beginsWithDigit(d.goName) || beginsWithDigit(d.builtOn) {
 			continue
 		}
 		prior, ok := seen[d.goName]

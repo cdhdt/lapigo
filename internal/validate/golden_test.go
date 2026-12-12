@@ -306,6 +306,13 @@ var goldenCases = []string{
 	"leading_digit_entity_with_enum",
 	"leading_digit_not_a_collision",
 
+	// leading_digit_hooks_not_a_collision is the same restraint in the hooks
+	// package, where the entity's Go name sits in the middle of the
+	// identifier: `_1x` is `Noop1xHooks` there, a name that does not begin
+	// with a digit, and `noop_1x`'s interface is `Noop1xHooks` too. `_1x` is
+	// already rejected, so `noop_1x`, a legal name, must not be blamed for it.
+	"leading_digit_hooks_not_a_collision",
+
 	// leading_digit_member_not_a_collision is the entity-level version: a
 	// plain field `_1x` and a belongsTo `__1x` both have the Go name `1x`
 	// (the relation's; its foreign-key field is `1xID`), a pair parse does
