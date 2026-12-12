@@ -309,14 +309,15 @@ func unionOfKeys(a, b map[string][]string) []string {
 
 // fixedNamesNotYetChecked lists the generated packages that render
 // declarations or files with no entity in the schema, and that
-// internal/validate.FixedDeclarations has no row for yet: hooks, whose
-// error.go and Error/NewValidationError a schema-derived name could in
-// principle take (an entity named "error" is written to hooks/error.go too).
+// internal/validate.FixedDeclarations has no row for yet. It is empty since
+// hooks got its row (issue #70: its error.go and Error/NewValidationError are
+// now compared with what an entity derives), and stays as the place a package
+// is named when it becomes fixed before its row exists.
 // It is an inventory, not an exemption: TestFixedNames_EveryFixedPackageHasARowOrIsListed
 // fails when a package appears here without being fixed, or is fixed and
 // absent from both -- so store and httpapi cannot gain fixed declarations,
 // with their own commit, and be forgotten by the check.
-var fixedNamesNotYetChecked = []string{"hooks"}
+var fixedNamesNotYetChecked = []string{}
 
 // emptySchemaOutput renders the schema with no entities. What that produces
 // is, by construction, exactly what does not vary with the schema: the fixed

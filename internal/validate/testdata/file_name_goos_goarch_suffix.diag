@@ -1,0 +1,4 @@
+lapigo.yaml:2:3: entity "report_windows_arm64" is written to file "report_windows_arm64.go", which the Go toolchain builds only for GOOS "windows" and GOARCH "arm64"
+   2 |   report_windows_arm64:
+     |   ^^^^^^^^^^^^^^^^^^^^
+   rename it so its name does not end in a GOOS or GOARCH name: the Go toolchain reads such a suffix as a build constraint and leaves the file out of every other build (spec §5.6)

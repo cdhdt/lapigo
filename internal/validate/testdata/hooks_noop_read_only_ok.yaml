@@ -1,0 +1,11 @@
+# NoopArticleHooks would be declared twice (by article's no-op type and by
+# noop_article's interface) if both entities had a write operation. article
+# has none, so it has no hooks at all (spec §5.6).
+entities:
+  article:
+    endpoints: [list, get]
+    fields:
+      id: { type: uuid, pk: true }
+  noop_article:
+    fields:
+      id: { type: uuid, pk: true }

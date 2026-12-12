@@ -1,0 +1,4 @@
+lapigo.yaml:5:34: default for field "qty" contains a NUL character
+   5 |       qty: { type: int, default: "5\0" }
+     |                                  ^^^^^
+   Postgres cannot store a NUL character in a value; remove it

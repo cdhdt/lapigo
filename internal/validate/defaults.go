@@ -158,7 +158,7 @@ func checkLiteral(f *ir.Field, lit string) *defaultProblem {
 		}
 		return &defaultProblem{
 			message: fmt.Sprintf("default %q is not a valid date for field %q", lit, name),
-			hint:    "a date default is written YYYY-MM-DD, names a real day, and has a year from 0001 to 9999, e.g. `2026-12-12`; use `default: now` for the day of the insert",
+			hint:    "a date default is written YYYY-MM-DD, names a real day, and has a year from 0001 to 9999, e.g. `2026-12-12`; " + keywordTail(lit, "now", "for the day of the insert"),
 		}
 	case ir.FieldTypeTimestamp:
 		if validTimestamp(lit) {
@@ -166,7 +166,7 @@ func checkLiteral(f *ir.Field, lit string) *defaultProblem {
 		}
 		return &defaultProblem{
 			message: fmt.Sprintf("default %q is not a valid timestamp for field %q", lit, name),
-			hint:    "a timestamp default is RFC 3339 with an explicit offset, a year from 0001 to 9999 and at most six fractional digits, e.g. `2026-12-12T10:00:00Z`; use `default: now` for the time of the insert",
+			hint:    "a timestamp default is RFC 3339 with an explicit offset, a year from 0001 to 9999 and at most six fractional digits, e.g. `2026-12-12T10:00:00Z`; " + keywordTail(lit, "now", "for the time of the insert"),
 		}
 	case ir.FieldTypeUUID:
 		if uuidPattern.MatchString(lit) {
@@ -174,7 +174,7 @@ func checkLiteral(f *ir.Field, lit string) *defaultProblem {
 		}
 		return &defaultProblem{
 			message: fmt.Sprintf("default %q is not a valid uuid for field %q", lit, name),
-			hint:    "a uuid default is 8-4-4-4-12 hexadecimal digits, e.g. `123e4567-e89b-12d3-a456-426614174000`; use `default: uuid` to generate one",
+			hint:    "a uuid default is 8-4-4-4-12 hexadecimal digits, e.g. `123e4567-e89b-12d3-a456-426614174000`; " + keywordTail(lit, "uuid", "to generate one"),
 		}
 	case ir.FieldTypeJSON:
 		if validJSONB(lit) {
@@ -190,6 +190,22 @@ func checkLiteral(f *ir.Field, lit string) *defaultProblem {
 			hint:    "this is a bug in lapigo, not in the schema; please report it",
 		}
 	}
+}
+
+// keywordTail is the end of the hint of a date, timestamp or uuid default that
+// is not a valid value, and it names the keyword that does what the author may
+// have meant: `now`, or `uuid`.
+//
+// A bare keyword never reaches checkLiteral -- the parser makes it a
+// DefaultNow or a DefaultUUID -- so a literal spelled exactly like one was
+// written in quotes. Telling that author to "use `default: now`" is telling
+// them to write what they wrote, with the one difference the diagnostic does
+// not show, so the hint says the quotes are the problem (issue #94).
+func keywordTail(lit, keyword, purpose string) string {
+	if lit == keyword {
+		return fmt.Sprintf("`%s` in quotes is text, so %s write it without quotes", keyword, purpose)
+	}
+	return fmt.Sprintf("use `default: %s` %s", keyword, purpose)
 }
 
 // checkEnumDefault requires lit to be one of f's values, byte for byte: the

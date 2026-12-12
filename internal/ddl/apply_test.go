@@ -2,7 +2,6 @@ package ddl
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,17 +74,17 @@ func TestEmit_GoldenApplies(t *testing.T) {
 
 			// Fixture names are [a-z0-9_]+, so they embed in a schema name
 			// verbatim; quoting anyway, as the DDL itself does everywhere.
-			schema := "lapigo_apply_" + name
-			if _, err := conn.Exec(ctx, fmt.Sprintf(
-				`DROP SCHEMA IF EXISTS %s CASCADE; CREATE SCHEMA %s; SET search_path TO %s;`,
-				QuoteIdent(schema), QuoteIdent(schema), QuoteIdent(schema),
-			)); err != nil {
+			// The suffix is random: a name fixed per fixture made two runs
+			// against one database drop each other's schema (issue #93).
+			schema := uniqueSchemaName(t, "lapigo_apply_"+name)
+			if _, err := conn.Exec(ctx, schemaResetSQL(t, schema)); err != nil {
 				t.Fatalf("preparing fresh schema: %v", err)
 			}
+			dropSQL := schemaDropSQL(t, schema)
 			t.Cleanup(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
-				if _, err := conn.Exec(ctx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", QuoteIdent(schema))); err != nil {
+				if _, err := conn.Exec(ctx, dropSQL); err != nil {
 					t.Errorf("dropping schema after test: %v", err)
 				}
 			})

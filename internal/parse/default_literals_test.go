@@ -114,7 +114,7 @@ func TestBuildDefault_RejectedForms(t *testing.T) {
 			want: "lapigo.yaml:5:33: field `x` `default` must not be null\n" +
 				"   5 |       x: { type: text, default: ~ }\n" +
 				"     |                                 ^\n" +
-				"   remove `default:` if the field has no default; to default to the text, quote it, e.g. `default: \"null\"`",
+				"   remove `default:` if the field has no default; to default to the text `null`, quote it, e.g. `default: \"null\"` (on a `json` field that is the JSON null)",
 		},
 		{
 			name:  "null spelled null on a bounded string",
@@ -122,7 +122,7 @@ func TestBuildDefault_RejectedForms(t *testing.T) {
 			want: "lapigo.yaml:5:44: field `x` `default` must not be null\n" +
 				"   5 |       x: { type: string, max: 10, default: null }\n" +
 				"     |                                            ^^^^\n" +
-				"   remove `default:` if the field has no default; to default to the text, quote it, e.g. `default: \"null\"`",
+				"   remove `default:` if the field has no default; to default to the text `null`, quote it, e.g. `default: \"null\"` (on a `json` field that is the JSON null)",
 		},
 		{
 			name:  "null spelled Null",
@@ -130,7 +130,7 @@ func TestBuildDefault_RejectedForms(t *testing.T) {
 			want: "lapigo.yaml:5:33: field `x` `default` must not be null\n" +
 				"   5 |       x: { type: text, default: Null }\n" +
 				"     |                                 ^^^^\n" +
-				"   remove `default:` if the field has no default; to default to the text, quote it, e.g. `default: \"null\"`",
+				"   remove `default:` if the field has no default; to default to the text `null`, quote it, e.g. `default: \"null\"` (on a `json` field that is the JSON null)",
 		},
 		{
 			name:  "null spelled NULL",
@@ -138,7 +138,7 @@ func TestBuildDefault_RejectedForms(t *testing.T) {
 			want: "lapigo.yaml:5:33: field `x` `default` must not be null\n" +
 				"   5 |       x: { type: text, default: NULL }\n" +
 				"     |                                 ^^^^\n" +
-				"   remove `default:` if the field has no default; to default to the text, quote it, e.g. `default: \"null\"`",
+				"   remove `default:` if the field has no default; to default to the text `null`, quote it, e.g. `default: \"null\"` (on a `json` field that is the JSON null)",
 		},
 		{
 			name:  "a default: with nothing after it",
@@ -146,7 +146,7 @@ func TestBuildDefault_RejectedForms(t *testing.T) {
 			want: "lapigo.yaml:5:32: field `x` `default` must not be null\n" +
 				"   5 |       x: { type: text, default: }\n" +
 				"     |                                ^\n" +
-				"   remove `default:` if the field has no default; to default to the text, quote it, e.g. `default: \"null\"`",
+				"   remove `default:` if the field has no default; to default to the text `null`, quote it, e.g. `default: \"null\"` (on a `json` field that is the JSON null)",
 		},
 	}
 	for _, tc := range tests {
