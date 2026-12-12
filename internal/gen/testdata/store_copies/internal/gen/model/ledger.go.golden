@@ -84,3 +84,49 @@ func (in *LedgerCreateInput) Validate() error {
 	}
 	return nil
 }
+
+// LedgerUpdateInput is the generated request body for Ledger's update
+// endpoint (spec §6.5, §6.6). Absent means unchanged; Optional[T]'s IsNull is
+// what distinguishes that from an explicit null, which PATCH semantics
+// require and a pointer cannot express (spec §6.5, §13).
+type LedgerUpdateInput struct {
+	Payload Optional[json.RawMessage] `json:"payload"`
+	Amount  Optional[pgtype.Numeric]  `json:"amount"`
+	Kind    Optional[LedgerKind]      `json:"kind"`
+}
+
+// Validate reports whether in satisfies spec §6.5's "Question 2"
+// (mandatory members), §3.1's `max:` and enum-membership checks, §6.6's rule
+// that an explicit null is rejected against a member whose column does not
+// accept one, and the refusal of what Postgres cannot store: a NUL character
+// in a string or text member (SQLSTATE 22021) and a json document that jsonb
+// refuses (22021, 22P05, 22P02, 22003). An absent member means "unchanged" (spec §6.6) and is
+// never an error here, mandatory or not; only an explicit null against a
+// mandatory member, or against one whose column is NOT NULL, is rejected.
+func (in *LedgerUpdateInput) Validate() error {
+	fields := map[string]string{}
+
+	if in.Payload.IsNull() {
+		fields["payload"] = "required"
+	} else if v, ok := in.Payload.Get(); ok {
+		if msg := jsonbRefusal(v); msg != "" {
+			fields["payload"] = msg
+		}
+	}
+
+	if in.Amount.IsNull() {
+		fields["amount"] = "required"
+	}
+
+	if v, ok := in.Kind.Get(); ok {
+		switch v {
+		case LedgerKindCredit, LedgerKindDebit:
+		default:
+			fields["kind"] = "must be one of: credit, debit"
+		}
+	}
+	if len(fields) != 0 {
+		return &ValidationError{Fields: fields}
+	}
+	return nil
+}

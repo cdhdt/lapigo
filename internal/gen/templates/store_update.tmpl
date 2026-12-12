@@ -1,8 +1,184 @@
 {{- /*
-The update concern's stub (step 7 plan, task 0): the per-entity
-<entity>_update.go renders the header and the package clause and nothing else.
-Task 6 gives it its body.
+The update concern's template (step 7 plan, task 6): the per-entity
+<entity>_update.go, which carries Update.
+
+Nearly logic-free, per spec §5.1: every identifier, every statement fragment
+and every quoted literal arrives already decided in storeUpdateData
+(store_update.go). The control flow is iteration over the members, which the
+IR orders -- never a map (spec §5.3) -- and the {{if}}s that select the
+version parameter and whether there is a SET list at all.
+
+Every argument of the generated b.lit is a literal: the statement's text is
+assembled at run time, from the members that are present, but never from
+anything a request carries (plan B.4; internal/sqlsafety checks it).
 */ -}}
+{{- define "store/update_select" -}}
+		b.lit({{.SelectHead}})
+		b.bind({{.PKArg}})
+{{- if .IfMatchType}}
+		if ifMatch != nil {
+			b.lit({{.WhereVersion}})
+			b.bind(*ifMatch)
+		}
+{{- end}}
+		b.lit({{.ForUpdate}})
+{{- end -}}
+
 {{- define "store/entity_update.go" -}}
 {{template "header" .}}
+
+// Update applies in to the row whose key is id and returns the row as the
+// database holds it afterwards.
+//
+// The columns it sets are the members of in that are Present() once
+// BeforeUpdate has run, so a hook may add or clear one; a member that is
+// present and null writes NULL. A member that is absent is not in the
+// statement and its column is not touched (spec §6.5, §6.6).
+{{- if .IfMatchType}}
+//
+// ifMatch is the version the caller read. When it is not nil the update only
+// matches a row still at that version, and bumps the version by one; a row
+// that is gone and a row that has moved on both come back as
+// ErrVersionConflict, because the statement cannot tell them apart (spec
+// §6.6). A nil ifMatch is `If-Match: *`: no precondition, and a missing row is
+// ErrNotFound.
+{{- end}}
+//
+// A request in which nothing is present is not an error. The row is locked
+// and returned as it is, {{if .IfMatchType}}the version is not bumped (the ETag does not move), and
+// the precondition is still checked, so that an empty PATCH cannot confirm a
+// stale ETag{{else}}and a missing row is ErrNotFound{{end}}. The update hooks run on it all the same.
+//
+// The whole call is one transaction, bounded by queryTimeout: BeforeUpdate and
+// AfterUpdate run inside it and may abort it by returning an error, which comes
+// back wrapped (a *hooks.Error stays reachable with errors.As).
+// AfterUpdateCommitted runs after the commit with the caller's context and a
+// deep copy of the row: nothing it writes, through a pointer member included,
+// reaches what Update returns. A panic in it is logged and does not change the
+// result.
+func (s *{{.StoreType}}) Update(ctx context.Context, id {{.PKType}}, in *model.{{.GoName}}UpdateInput{{if .IfMatchType}}, ifMatch {{.IfMatchType}}{{end}}) (*model.{{.GoName}}, error) {
+	db, err := s.conn()
+	if err != nil {
+		return nil, err
+	}
+	if in == nil {
+		return nil, errors.New({{.NilInputMessage}})
+	}
+	callerCtx := ctx
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf({{.ErrFormat}}, err)
+	}
+	// Rolling back a transaction that committed is a no-op, and its error is
+	// of no use to anyone. With a context that has expired, pgx closes the
+	// connection instead, which a pool replaces.
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	h := s.hooksOrNoop()
+	if err := h.BeforeUpdate(ctx, tx, in); err != nil {
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+
+	// The columns are chosen here, after BeforeUpdate: a hook may have set or
+	// cleared a member.
+	var b sqlBuilder
+{{- if .Members}}
+	if !in.{{(index .Members 0).GoName}}.Present()
+{{- range slice .Members 1}} && !in.{{.GoName}}.Present(){{end}} {
+{{template "store/update_select" .}}
+	} else {
+		n := 0
+		b.lit({{.UpdateHead}})
+{{- range .Members}}
+		if in.{{.GoName}}.Present() {
+			if n > 0 {
+				b.lit(", ")
+			}
+			n++
+			b.lit({{.Assign}})
+			if v, ok := in.{{.GoName}}.Get(); ok {
+				b.bind({{.BindArg}})
+			} else {
+				b.bind(nil)
+			}
+		}
+{{- end}}
+{{- if .VersionBump}}
+		b.lit({{.VersionBump}})
+{{- end}}
+		b.lit({{.WhereKey}})
+		b.bind({{.PKArg}})
+{{- if .IfMatchType}}
+		if ifMatch != nil {
+			b.lit({{.WhereVersion}})
+			b.bind(*ifMatch)
+		}
+{{- end}}
+		b.lit({{.Returning}})
+	}
+{{- else}}
+{{template "store/update_select" .}}
+{{- end}}
+
+	row, err := {{.ScanFunc}}(tx.QueryRow(ctx, b.query(), b.args...))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+{{- if .IfMatchType}}
+			if ifMatch != nil {
+				return nil, fmt.Errorf({{.ErrFormat}}, ErrVersionConflict)
+			}
+{{- end}}
+			return nil, fmt.Errorf({{.ErrFormat}}, ErrNotFound)
+		}
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+
+	if err := h.AfterUpdate(ctx, tx, &row); err != nil {
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+
+	// The transaction is committed: nothing a hook does from here can undo
+	// it, so a panic must not turn it into an error the caller may retry.
+	// The hook gets a copy, so that nothing it does reaches what the caller
+	// receives. The assignment copies every member that is a plain value; a
+	// member that is a pointer, or owns memory behind one, is rebuilt below, so
+	// the hook has none of the caller's memory to write to.
+	committed := row
+{{- range .Copies}}
+{{- if .Pointer}}
+	if row.{{.GoName}} != nil {
+		v := *row.{{.GoName}}
+{{- if .JSON}}
+		v = slices.Clone(v)
+{{- else if .Numeric}}
+		if v.Int != nil {
+			v.Int = new(big.Int).Set(v.Int)
+		}
+{{- end}}
+		committed.{{.GoName}} = &v
+	}
+{{- else if .JSON}}
+	committed.{{.GoName}} = slices.Clone(row.{{.GoName}})
+{{- else if .Numeric}}
+	if row.{{.GoName}}.Int != nil {
+		committed.{{.GoName}}.Int = new(big.Int).Set(row.{{.GoName}}.Int)
+	}
+{{- end}}
+{{- end}}
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.ErrorContext(callerCtx, {{.PanicMessage}}, "entity", {{.EntityLiteral}}, "panic", r)
+			}
+		}()
+		h.AfterUpdateCommitted(callerCtx, &committed)
+	}()
+	return &row, nil
+}
 {{- end -}}
