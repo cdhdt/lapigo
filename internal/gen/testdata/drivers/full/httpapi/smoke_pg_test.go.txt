@@ -5,19 +5,33 @@ package httpapi
 // package of the generated module (see helpers_test.go.txt). It is the smoke
 // test of the Postgres half of the harness: that the run's connection URL
 // reaches the driver, that it points at the schema the fixture's migration was
-// applied to, and that resetTables empties it.
+// applied to, and that resetTables empties it -- the last one proved by putting
+// a row in each table first, because a schema just created is empty and a
+// count taken there would pass whatever resetTables did.
 
 import (
 	"context"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 )
+
+// countRows returns the number of rows of table, a literal of the test.
+func countRows(t *testing.T, c *pgx.Conn, table string) int {
+	t.Helper()
+
+	var n int
+	if err := c.QueryRow(context.Background(), `SELECT count(*) FROM `+table).Scan(&n); err != nil {
+		t.Fatalf("counting %s: %v", table, err)
+	}
+	return n
+}
 
 // TestSmoke_ConnectionSeesTheFixtureSchema: the connection's current schema
 // holds the fixture's tables, exactly -- the throwaway schema, not public, and
 // not another fixture's.
 func TestSmoke_ConnectionSeesTheFixtureSchema(t *testing.T) {
 	c := testConn(t)
-	resetTables(t, c)
 
 	var tables string
 	err := c.QueryRow(context.Background(),
@@ -28,12 +42,36 @@ func TestSmoke_ConnectionSeesTheFixtureSchema(t *testing.T) {
 	if want := "articles,users"; tables != want {
 		t.Errorf("tables of the connection's schema = %q, want %q", tables, want)
 	}
+}
 
-	var rows int
-	if err := c.QueryRow(context.Background(), `SELECT count(*) FROM articles`).Scan(&rows); err != nil {
-		t.Fatalf("counting articles: %v", err)
+// TestSmoke_ResetTablesEmptiesEveryTable: a row in each table, then
+// resetTables, then no row. The rows are put in first and counted before the
+// reset, so that the count after it can only be 0 if resetTables removed them.
+func TestSmoke_ResetTablesEmptiesEveryTable(t *testing.T) {
+	c := testConn(t)
+	ctx := context.Background()
+
+	const user = `00000000-0000-0000-0000-000000000001`
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'a@example.test', 'a')`, user); err != nil {
+		t.Fatalf("inserting a user: %v", err)
 	}
-	if rows != 0 {
-		t.Errorf("articles has %d rows after resetTables, want 0", rows)
+	if _, err := c.Exec(ctx, `INSERT INTO articles (id, title, status, views, featured, version, author_id)
+		VALUES ('00000000-0000-0000-0000-000000000002', 't', 'draft', 0, false, 1, $1)`, user); err != nil {
+		t.Fatalf("inserting an article: %v", err)
+	}
+	if got := countRows(t, c, "users"); got != 1 {
+		t.Fatalf("users has %d rows before resetTables, want 1: the insert did not land", got)
+	}
+	if got := countRows(t, c, "articles"); got != 1 {
+		t.Fatalf("articles has %d rows before resetTables, want 1: the insert did not land", got)
+	}
+
+	resetTables(t, c)
+
+	if got := countRows(t, c, "users"); got != 0 {
+		t.Errorf("users has %d rows after resetTables, want 0", got)
+	}
+	if got := countRows(t, c, "articles"); got != 0 {
+		t.Errorf("articles has %d rows after resetTables, want 0", got)
 	}
 }
