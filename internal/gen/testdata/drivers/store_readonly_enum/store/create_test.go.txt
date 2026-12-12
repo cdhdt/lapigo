@@ -1,0 +1,128 @@
+package store
+
+// This file is not Go source in this repository: it is the create driver
+// TestGeneratedStore_Postgres copies, as create_test.go, into the store
+// package of the `store_readonly_enum` fixture's generated module, with
+// __MODULE__ replaced by that module's path.
+//
+// It covers what the `full` fixture's driver cannot: a readonly enum that has
+// a default. A client cannot send it, a hook can set it, and the store must
+// hold what the hook wrote to the schema's values, or the CHECK constraint
+// answers with SQLSTATE 23514, which spec §6.7 does not map (a 500).
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"__MODULE__/internal/gen/hooks"
+	"__MODULE__/internal/gen/model"
+)
+
+// createHooks is a BadgeHooks whose BeforeCreate is a function the test
+// supplies; every other hook is the embedded no-op.
+type createHooks struct {
+	hooks.NoopBadgeHooks
+	before func(in *model.BadgeCreateInput)
+}
+
+func (h *createHooks) BeforeCreate(_ context.Context, _ pgx.Tx, in *model.BadgeCreateInput) error {
+	if h.before != nil {
+		h.before(in)
+	}
+	return nil
+}
+
+func badgeCount(t *testing.T, c *pgx.Conn) int {
+	t.Helper()
+
+	var n int
+	if err := c.QueryRow(context.Background(), `SELECT count(*) FROM badges`).Scan(&n); err != nil {
+		t.Fatalf("counting badges: %v", err)
+	}
+	return n
+}
+
+// TestBadgeCreate_HookWritesAnUndeclaredReadonlyEnum: a BeforeCreate that
+// writes a value the schema does not declare into the readonly enum, or an
+// explicit null into its NOT NULL column, is refused by the store's Validate
+// as the *model.ValidationError itself -- never as the database's CHECK
+// violation -- and no statement of the store's reaches the database.
+func TestBadgeCreate_HookWritesAnUndeclaredReadonlyEnum(t *testing.T) {
+	cases := []struct {
+		name string
+		hook func(in *model.BadgeCreateInput)
+		want map[string]string
+	}{
+		{
+			name: "a value the schema does not declare",
+			hook: func(in *model.BadgeCreateInput) { in.Tier.Set(model.BadgeTier("gold")) },
+			want: map[string]string{"tier": "must be one of: basic, pro"},
+		},
+		{
+			name: "an explicit null in a NOT NULL column",
+			hook: func(in *model.BadgeCreateInput) { in.Tier.SetNull() },
+			want: map[string]string{"tier": "must not be null"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			conn := testConn(t)
+			resetTables(t, conn)
+			rec := &recordingDB{Inner: conn}
+
+			var in model.BadgeCreateInput
+			in.Name.Set("a badge")
+			got, err := (&BadgeStore{DB: rec, Hooks: &createHooks{before: c.hook}}).Create(context.Background(), &in)
+			if got != nil {
+				t.Errorf("Create returned %s alongside an error", asJSON(got))
+			}
+			if want := (&model.ValidationError{Fields: c.want}); !reflect.DeepEqual(err, error(want)) {
+				t.Fatalf("Create error = %#v, want %#v", err, want)
+			}
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) {
+				t.Errorf("the error carries the driver's %v: the statement should never have been sent", pgErr)
+			}
+			if len(rec.Queries) != 0 {
+				t.Errorf("statements sent = %+v, want none", rec.Queries)
+			}
+			if n := badgeCount(t, conn); n != 0 {
+				t.Errorf("badges holds %d rows, want 0", n)
+			}
+		})
+	}
+}
+
+// TestBadgeCreate_HookWritesADeclaredReadonlyEnum is the other side: a value
+// the schema declares, set by a hook into a member no client can send, is
+// written, and an absent one is the default.
+func TestBadgeCreate_HookWritesADeclaredReadonlyEnum(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		hook func(in *model.BadgeCreateInput)
+		want model.BadgeTier
+	}{
+		{"set by the hook", func(in *model.BadgeCreateInput) { in.Tier.Set(model.BadgeTierPro) }, model.BadgeTierPro},
+		{"left to the default", func(in *model.BadgeCreateInput) {}, model.BadgeTierBasic},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			conn := testConn(t)
+			resetTables(t, conn)
+
+			var in model.BadgeCreateInput
+			in.Name.Set("a badge")
+			got, err := (&BadgeStore{DB: conn, Hooks: &createHooks{before: c.hook}}).Create(context.Background(), &in)
+			if err != nil {
+				t.Fatalf("Create: %v", err)
+			}
+			if got.Name != "a badge" || got.Tier != c.want {
+				t.Errorf("Create returned (%q, %q), want (%q, %q)", got.Name, got.Tier, "a badge", c.want)
+			}
+		})
+	}
+}

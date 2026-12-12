@@ -85,6 +85,11 @@ var goldenCases = []string{
 	// type is declared in model and named qualified in hooks and store. See
 	// the fixture's own header.
 	"store_enum_keys",
+
+	// store_readonly_enum is the readonly enum corpus (issue #140): an enum
+	// with a default that no client can send and a hook can set, whose
+	// membership the store must still check. See the fixture's own header.
+	"store_readonly_enum",
 }
 
 // TestGolden_NoOrphanFixtures fails on a testdata/*.yaml that no case runs.

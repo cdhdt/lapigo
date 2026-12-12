@@ -5,6 +5,8 @@ entities:
       limits:    { type: int }
       after_id:  { type: int }
       page_size: { type: int }
+      aFTER:     { type: int }
+      lIMIT:     { type: int }
     sort: [-id]
-    filters: [limits, after_id, page_size]
+    filters: [limits, after_id, page_size, aFTER, lIMIT]
     endpoints: [list]

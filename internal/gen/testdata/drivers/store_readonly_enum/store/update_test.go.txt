@@ -1,0 +1,124 @@
+package store
+
+// This file is not Go source in this repository: it is the update driver
+// TestGeneratedStore_Postgres copies, as update_test.go, into the store
+// package of the `store_readonly_enum` fixture's generated module, with
+// __MODULE__ replaced by that module's path. See create_test.go.txt for why
+// the fixture exists.
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"__MODULE__/internal/gen/hooks"
+	"__MODULE__/internal/gen/model"
+)
+
+const badgeID = "00000000-0000-4000-8000-0000000000b1"
+
+// updateHooks is a BadgeHooks whose BeforeUpdate is a function the test
+// supplies; every other hook is the embedded no-op.
+type updateHooks struct {
+	hooks.NoopBadgeHooks
+	before func(in *model.BadgeUpdateInput)
+}
+
+func (h *updateHooks) BeforeUpdate(_ context.Context, _ pgx.Tx, in *model.BadgeUpdateInput) error {
+	if h.before != nil {
+		h.before(in)
+	}
+	return nil
+}
+
+func seedBadge(t *testing.T, c *pgx.Conn) {
+	t.Helper()
+
+	if _, err := c.Exec(context.Background(), `INSERT INTO badges (id, name, tier) VALUES ($1, 'seed', 'basic')`, badgeID); err != nil {
+		t.Fatalf("seeding the badge: %v", err)
+	}
+}
+
+func readBadge(t *testing.T, c *pgx.Conn) (name, tier string) {
+	t.Helper()
+
+	if err := c.QueryRow(context.Background(), `SELECT name, tier FROM badges WHERE id = $1`, badgeID).Scan(&name, &tier); err != nil {
+		t.Fatalf("reading the badge: %v", err)
+	}
+	return name, tier
+}
+
+// TestBadgeUpdate_HookWritesAnUndeclaredReadonlyEnum is the update side of
+// the create driver's test: the same two refusals, and the row is untouched.
+func TestBadgeUpdate_HookWritesAnUndeclaredReadonlyEnum(t *testing.T) {
+	cases := []struct {
+		name string
+		hook func(in *model.BadgeUpdateInput)
+		want map[string]string
+	}{
+		{
+			name: "a value the schema does not declare",
+			hook: func(in *model.BadgeUpdateInput) { in.Tier.Set(model.BadgeTier("gold")) },
+			want: map[string]string{"tier": "must be one of: basic, pro"},
+		},
+		{
+			name: "an explicit null in a NOT NULL column",
+			hook: func(in *model.BadgeUpdateInput) { in.Tier.SetNull() },
+			want: map[string]string{"tier": "must not be null"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			conn := testConn(t)
+			resetTables(t, conn)
+			seedBadge(t, conn)
+			rec := &recordingDB{Inner: conn}
+
+			var in model.BadgeUpdateInput
+			in.Name.Set("renamed")
+			got, err := (&BadgeStore{DB: rec, Hooks: &updateHooks{before: c.hook}}).Update(context.Background(), mustUUID(t, badgeID), &in)
+			if got != nil {
+				t.Errorf("Update returned %s alongside an error", asJSON(got))
+			}
+			if want := (&model.ValidationError{Fields: c.want}); !reflect.DeepEqual(err, error(want)) {
+				t.Fatalf("Update error = %#v, want %#v", err, want)
+			}
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) {
+				t.Errorf("the error carries the driver's %v: the statement should never have been sent", pgErr)
+			}
+			if len(rec.Queries) != 0 {
+				t.Errorf("statements sent = %+v, want none", rec.Queries)
+			}
+			if name, tier := readBadge(t, conn); name != "seed" || tier != "basic" {
+				t.Errorf("the row is (%q, %q), want it untouched (\"seed\", \"basic\")", name, tier)
+			}
+		})
+	}
+}
+
+// TestBadgeUpdate_HookWritesADeclaredReadonlyEnum: a declared value set by a
+// hook is written.
+func TestBadgeUpdate_HookWritesADeclaredReadonlyEnum(t *testing.T) {
+	conn := testConn(t)
+	resetTables(t, conn)
+	seedBadge(t, conn)
+
+	hook := func(in *model.BadgeUpdateInput) { in.Tier.Set(model.BadgeTierPro) }
+	var in model.BadgeUpdateInput
+	in.Name.Set("renamed")
+	got, err := (&BadgeStore{DB: conn, Hooks: &updateHooks{before: hook}}).Update(context.Background(), mustUUID(t, badgeID), &in)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got.Name != "renamed" || got.Tier != model.BadgeTierPro {
+		t.Errorf("Update returned (%q, %q), want (\"renamed\", \"pro\")", got.Name, got.Tier)
+	}
+	if name, tier := readBadge(t, conn); name != "renamed" || tier != "pro" {
+		t.Errorf("the row is (%q, %q), want (\"renamed\", \"pro\")", name, tier)
+	}
+}
