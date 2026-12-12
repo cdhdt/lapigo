@@ -151,9 +151,13 @@ func declarationSet(s *ir.Schema) map[string][]string {
 	// <Entity>ListQuery, scan<Entity> -- is still pendingDeclarations', and
 	// so is httpapi in full.
 	var store []string
+	hasUUIDKey := false
 	for _, e := range s.Entities {
 		if !e.HasList() {
 			continue
+		}
+		for _, k := range e.Sort.Keys {
+			hasUUIDKey = hasUUIDKey || k.Field.Type == ir.FieldTypeUUID
 		}
 		// Spelled out in full rather than read from cursorIdents: this is
 		// the table the rendered output is compared AGAINST, and a table
@@ -176,6 +180,15 @@ func declarationSet(s *ir.Schema) map[string][]string {
 			"encodeCursor",
 			"decodeCursorKeys",
 		)
+		// The strict uuid wire type exists only when some listing entity
+		// sorts on a uuid (cursorUUIDName), and with it its two methods.
+		if hasUUIDKey {
+			store = append(store,
+				"cursorUUID",
+				"cursorUUID.MarshalJSON",
+				"cursorUUID.UnmarshalJSON",
+			)
+		}
 		byPackage[packageStore] = sorted(store)
 	}
 

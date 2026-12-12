@@ -168,6 +168,16 @@ var cursorFixedNames = []string{
 	"encodeCursor",
 }
 
+// cursorUUIDName is the one package-level name the cursor codec declares only
+// when it needs it: the strict wire type of a uuid sort key, emitted when some
+// listing entity sorts on one. Its two methods, cursorUUID.MarshalJSON and
+// cursorUUID.UnmarshalJSON, are declarations too (spec §5.6) but not
+// package-level names, so they cannot collide with one.
+//
+// Like the names in cursorFixedNames it must not be of the form
+// prefix + <a Go name> + "Cursor"; it does not end in "Cursor".
+const cursorUUIDName = "cursorUUID"
+
 // cursorIdentSet is the five package-level identifiers the cursor codec
 // declares for one listing entity.
 type cursorIdentSet struct {
@@ -251,6 +261,11 @@ type cursorFileData struct {
 	// fingerprint (cursorShapeDomain) and the version it emits cannot drift
 	// apart unnoticed.
 	FormatVersion int
+	// HasUUIDKey reports whether any listing entity sorts on a uuid, which
+	// is what gates the strict uuid wire type (cursorUUIDName). Emitting it
+	// for a schema with no uuid sort key would leave an unused unexported
+	// type in a tree the user is meant to read.
+	HasUUIDKey bool
 	// Entities are the schema's listing entities, in schema order (sorted
 	// by name, ir.Schema.Freeze), never a map (spec §5.3).
 	Entities []cursorEntity
@@ -284,13 +299,17 @@ type cursorEntity struct {
 	// generated file that explains a rule it does not exercise teaches its
 	// reader that the comments are boilerplate.
 	HasTimeKey bool
-	// HasValidKey reports whether any of Keys carries a pgtype validity
-	// flag, and gates the sentence about it in the generated decoder's doc
-	// comment, for the same reason as HasTimeKey.
-	HasValidKey bool
 }
 
 // cursorKey is one sort key as the template needs it.
+//
+// Every member of the wire struct is a pointer to WireType, and that is the
+// presence check. What the decoder checks per key beyond it is decided here,
+// in Go, as the fields below: spec §7.4 requires every value to be
+// type-checked before it is bound, and encoding/json alone does not do that
+// -- it accepts any JSON string for an enum, any instant for a date and any
+// string for a text column, and pgtype accepts any 38-character token for a
+// uuid.
 type cursorKey struct {
 	// GoName is the model struct's field name ("CreatedAt").
 	GoName string
@@ -298,38 +317,37 @@ type cursorKey struct {
 	Column string
 	// Tag is the rendered struct tag naming Column.
 	Tag string
-	// GoType is the key's Go type as written INSIDE the store package:
-	// package-qualified for a model-owned enum type, which is the one
-	// sort-key type whose declaration lives in another package.
+	// GoType is the key's Go type as written INSIDE the store package, as
+	// the decoded cursor holds it: package-qualified for a model-owned enum
+	// type, which is the one sort-key type whose declaration lives in
+	// another package.
 	GoType string
+	// WireType is the type the wire struct's member points at: GoType,
+	// except for a uuid, whose wire type is the strict cursorUUID.
+	WireType string
 	// Local is the local variable the encoder takes the address of. It is
 	// "key" + GoName rather than a lowercased GoName so that a field named
 	// "row" cannot shadow the encoder's own parameter.
 	Local string
 	// EncodeExpr is what that local is assigned from, e.g. "row.CreatedAt.UTC()".
 	EncodeExpr string
-	// Normalise is the expression the decoder normalises the decoded value
-	// with, or the empty string when the value needs none. Only a
-	// time.Time does: a forged cursor may carry any offset, and binding a
-	// UTC value keeps what reaches the query identical to what encoding
-	// produced (spec §7.5 rule 2).
-	Normalise string
-	// CheckValid marks a pgtype-backed key whose decoded value carries a
-	// Valid flag. pgtype.UUID unmarshals the JSON literal null into
-	// UUID{Valid: false} without an error of its own, and binding that
-	// would seek against NULL -- which compares unknown and silently
-	// returns an empty page (spec §3.3 rule 3's reasoning, applied to the
-	// cursor rather than the column).
-	//
-	// The check it emits is unreachable through today's encoding/json,
-	// which leaves a pointer member nil for a null rather than calling the
-	// pointee's Unmarshaler, so the nil check rejects it first. Both halves
-	// of that -- pgtype's acceptance of null and encoding/json's pointer
-	// rule -- are pinned by a test in the generated module
-	// (TestPgtypeUUID_NullIsUnreachableThroughAPointer, cursor_test.go's
-	// round-trip driver), because the guard is only worth its line if the
-	// day one of them changes is a day this fails.
-	CheckValid bool
+	// DecodeExpr is the decoded cursor's value, from the non-nil wire member
+	// keys.<GoName>. A time.Time is normalised to UTC here: a forged cursor
+	// may carry any offset, and binding a UTC value keeps what reaches the
+	// query identical to what encoding produced (spec §7.5 rule 2).
+	DecodeExpr string
+	// EnumCases is the comma-separated list of the enum's declared
+	// constants, package-qualified, or empty for any other type. A value
+	// outside it matches no row and would answer 200 with an empty page,
+	// the outcome spec §6.9.4 refuses for an undeclared filter value.
+	EnumCases string
+	// CheckDate marks a date key: the decoded value must be a day, so a time
+	// of day is refused. The encoder only ever emits midnight UTC.
+	CheckDate bool
+	// CheckNUL marks a string or text key: Postgres refuses a parameter
+	// containing U+0000 with SQLSTATE 22021, which would surface as a 500
+	// where spec §7.4 requires a 400.
+	CheckNUL bool
 }
 
 // planStoreCursorFiles builds the store package's cursor file, or nothing
@@ -358,6 +376,7 @@ func planStoreCursorFiles(s *ir.Schema, modulePath string) ([]OutputFile, error)
 			return nil, err
 		}
 		data.Entities = append(data.Entities, ce)
+		data.HasUUIDKey = data.HasUUIDKey || ce.hasUUIDKey()
 	}
 
 	imports, err := storeCursorImports(entities, modulePath)
@@ -412,22 +431,44 @@ func cursorEntityOf(e *ir.Entity) (cursorEntity, error) {
 			GoType:     cursorKeyGoType(f),
 			Local:      "key" + f.GoName,
 			EncodeExpr: "row." + f.GoName,
+			DecodeExpr: "*keys." + f.GoName,
 		}
+		key.WireType = key.GoType
 		switch f.Type {
 		case ir.FieldTypeTimestamp, ir.FieldTypeDate:
 			// Spec §7.5 rule 2: normalise to UTC before serialising, so
 			// that two instances whose hosts sit in different time zones
 			// mint the same bytes for the same instant.
 			key.EncodeExpr += ".UTC()"
-			key.Normalise = ".UTC()"
+			key.DecodeExpr = "keys." + f.GoName + ".UTC()"
 			out.HasTimeKey = true
+			key.CheckDate = f.Type == ir.FieldTypeDate
 		case ir.FieldTypeUUID:
-			key.CheckValid = true
-			out.HasValidKey = true
+			key.WireType = cursorUUIDName
+			key.EncodeExpr = cursorUUIDName + "(row." + f.GoName + ")"
+			key.DecodeExpr = "pgtype.UUID(*keys." + f.GoName + ")"
+		case ir.FieldTypeString, ir.FieldTypeText:
+			key.CheckNUL = true
+		case ir.FieldTypeEnum:
+			cases := make([]string, len(f.EnumValues))
+			for i, v := range f.EnumValues {
+				cases[i] = packageModel + "." + f.EnumGoType + v.GoName
+			}
+			key.EnumCases = strings.Join(cases, ", ")
 		}
 		out.Keys = append(out.Keys, key)
 	}
 	return out, nil
+}
+
+// hasUUIDKey reports whether any of e's sort keys is a uuid.
+func (e cursorEntity) hasUUIDKey() bool {
+	for _, k := range e.Keys {
+		if k.WireType == cursorUUIDName {
+			return true
+		}
+	}
+	return false
 }
 
 // cursorKeyGoType returns f's Go type as the store package must spell it.
@@ -451,7 +492,7 @@ func cursorKeyGoType(f *ir.Field) string {
 // storeCursorImports returns the sorted, deduplicated import set of the
 // cursor file.
 //
-// The five standard-library packages are unconditional: they are what the
+// The six standard-library packages are unconditional: they are what the
 // fixed half of the file uses, and the fixed half is emitted whenever the
 // file is. model is unconditional too, because the file is only planned
 // when at least one entity lists, and every encoder takes that entity's
@@ -465,6 +506,7 @@ func storeCursorImports(entities []*ir.Entity, modulePath string) ([]string, err
 		"encoding/json":             true,
 		"errors":                    true,
 		"fmt":                       true,
+		"strings":                   true,
 		modelImportPath(modulePath): true,
 	}
 

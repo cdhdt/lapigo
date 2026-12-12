@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"example.com/lapigotest/internal/gen/model"
@@ -89,6 +90,8 @@ func encodeCursor[K any](fingerprint string, keys K) (string, error) {
 // The wrapped decoder error is safe to log: encoding/json validates the
 // document's syntax before any value is looked at, so a raw control
 // character never reaches a message from here -- it is a syntax error first.
+// A value of the wrong JSON type is worded here instead (see below), and
+// nothing the caller sent is echoed back.
 func decodeCursorKeys[K any](encoded string, fingerprint string) (K, error) {
 	var keys K
 
@@ -110,9 +113,26 @@ func decodeCursorKeys[K any](encoded string, fingerprint string) (K, error) {
 	dec.DisallowUnknownFields()
 	var env cursorEnvelope[K]
 	if err := dec.Decode(&env); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			// Worded here rather than printed: the decoder's own text names
+			// the Go type it failed to fill, which is an internal of this
+			// package and moves with it.
+			if typeErr.Field == "" {
+				return keys, fmt.Errorf("%w: the cursor is a JSON %s, not an object", ErrInvalidCursor, typeErr.Value)
+			}
+			return keys, fmt.Errorf("%w: member %q has the wrong JSON type (%s)",
+				ErrInvalidCursor, strings.TrimPrefix(typeErr.Field, "k."), typeErr.Value)
+		}
 		return keys, fmt.Errorf("%w: %s", ErrInvalidCursor, err)
 	}
-	if dec.More() {
+	// Decode stops at the end of the first value, so this is where everything
+	// after it is refused: a stray bracket, a second object, whitespace. The
+	// offset is compared with the length rather than asking the decoder
+	// whether it has more input (Decoder.More answers about the next element
+	// of an enclosing array or object, and reports a closing bracket or brace
+	// as no more).
+	if dec.InputOffset() != int64(len(raw)) {
 		return keys, fmt.Errorf("%w: trailing bytes after the cursor object", ErrInvalidCursor)
 	}
 	if env.Version != cursorFormatVersion {
@@ -122,6 +142,52 @@ func decodeCursorKeys[K any](encoded string, fingerprint string) (K, error) {
 		return keys, fmt.Errorf("%w: minted for another query shape", ErrInvalidCursor)
 	}
 	return env.Keys, nil
+}
+
+// cursorUUID is a uuid sort key as it travels in a cursor: a pgtype.UUID that
+// decodes from exactly one spelling, a JSON string of the canonical 8-4-4-4-12
+// form in lower-case hexadecimal -- which is also the only form MarshalJSON
+// emits, so one position has one spelling.
+//
+// pgtype.UUID alone is not strict enough to sit on the wire: its decoder
+// checks a string's length and not its type, so a 38-digit JSON number or a
+// 36-character token with an X where every hyphen belongs would be handed to
+// the query as a position. Spec §7.4 wants every value type-checked before it
+// is bound.
+type cursorUUID pgtype.UUID
+
+// MarshalJSON renders the canonical lower-case spelling, or null for a value
+// that is not valid -- which the decoder then refuses.
+func (u cursorUUID) MarshalJSON() ([]byte, error) {
+	return pgtype.UUID(u).MarshalJSON()
+}
+
+// UnmarshalJSON accepts a JSON string of 36 characters in the canonical
+// lower-case form and nothing else: not null, not a number, not a string
+// with an escape in it, not an upper-case digit.
+func (u *cursorUUID) UnmarshalJSON(b []byte) error {
+	bad := errors.New("cursor uuid: not a canonical lower-case UUID string")
+	if len(b) != 38 || b[0] != '"' || b[37] != '"' {
+		return bad
+	}
+	text := b[1:37]
+	for i, c := range text {
+		switch {
+		case i == 8 || i == 13 || i == 18 || i == 23:
+			if c != '-' {
+				return bad
+			}
+		case (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'):
+		default:
+			return bad
+		}
+	}
+	var parsed pgtype.UUID
+	if err := parsed.Scan(string(text)); err != nil {
+		return fmt.Errorf("cursor uuid: %w", err)
+	}
+	*u = cursorUUID(parsed)
+	return nil
 }
 
 // fingerprintArticleCursor pins the query shape a cursor for "article" is valid
@@ -148,8 +214,8 @@ const fingerprintArticleCursor = "438049d90cc210822a2f11aa70026b89"
 // the literal null, and both are invalid here -- a sort key is never
 // nullable (spec §3.3 rule 3), so a null has nothing it could mean.
 type keysArticleCursor struct {
-	CreatedAt *time.Time   `json:"created_at"`
-	ID        *pgtype.UUID `json:"id"`
+	CreatedAt *time.Time  `json:"created_at"`
+	ID        *cursorUUID `json:"id"`
 }
 
 // decodedArticleCursor is a decoded cursor for "article": the sort-key values of the last
@@ -184,7 +250,7 @@ func encodeArticleCursor(row *model.Article) (string, error) {
 		return "", fmt.Errorf("encode article cursor: nil row")
 	}
 	keyCreatedAt := row.CreatedAt.UTC()
-	keyID := row.ID
+	keyID := cursorUUID(row.ID)
 	return encodeCursor(fingerprintArticleCursor, keysArticleCursor{
 		CreatedAt: &keyCreatedAt,
 		ID:        &keyID,
@@ -195,16 +261,15 @@ func encodeArticleCursor(row *model.Article) (string, error) {
 // parameter carries it (spec §6.9.4).
 //
 // Strict, member by member, before anything is bound: the envelope's own
-// checks run in decodeCursorKeys, and then every key must be present, must
+// checks run in decodeCursorKeys, and then every key must be present and must
 // have decoded into its sort key's Go type -- encoding/json is what enforces
-// that, and it fails rather than coercing. Every failure wraps
-// ErrInvalidCursor, which httpapi answers with 400 "invalid_cursor" (spec
-// §7.4: a well-formed cursor carrying a string where a timestamp belongs is
-// a 400, not a pgx error surfacing as a 500).
-//
-// A pgtype value left in its invalid state is refused as well: it binds as
-// NULL, and a keyset comparison against NULL compares unknown, which is an
-// empty page rather than an error.
+// that, and it fails rather than coercing -- and into a VALUE of that type
+// the column can compare against: an enum member that was declared, a date
+// with no time of day, a string without a NUL byte, a uuid in its one
+// canonical spelling. Every failure wraps ErrInvalidCursor, which httpapi
+// answers with 400 "invalid_cursor" (spec §7.4: a well-formed cursor carrying
+// a string where a timestamp belongs is a 400, not a pgx error surfacing as a
+// 500).
 //
 // A rejected cursor returns the ZERO value, never the members that had
 // already checked out. A caller that mishandled the error would otherwise be
@@ -224,16 +289,7 @@ func decodeArticleCursor(encoded string) (decodedArticleCursor, error) {
 	if keys.ID == nil {
 		return decodedArticleCursor{}, fmt.Errorf("article cursor: %w: member %q is missing or null", ErrInvalidCursor, "id")
 	}
-	if !keys.ID.Valid {
-		// Unreachable while the member above is a pointer, and kept: the
-		// literal null sets that pointer to nil without pgtype's own
-		// Unmarshaler ever running, and pgtype's own Unmarshaler accepts
-		// null as a valid-less value. This is what stands between that
-		// value and a seek against NULL -- which compares unknown and
-		// returns an empty page -- if either half changes.
-		return decodedArticleCursor{}, fmt.Errorf("article cursor: %w: member %q did not decode to a usable value", ErrInvalidCursor, "id")
-	}
-	out.ID = *keys.ID
+	out.ID = pgtype.UUID(*keys.ID)
 
 	return out, nil
 }
@@ -262,7 +318,7 @@ const fingerprintUserCursor = "74268ab1fd0fbc2242fc024d25a62a11"
 // the literal null, and both are invalid here -- a sort key is never
 // nullable (spec §3.3 rule 3), so a null has nothing it could mean.
 type keysUserCursor struct {
-	ID *pgtype.UUID `json:"id"`
+	ID *cursorUUID `json:"id"`
 }
 
 // decodedUserCursor is a decoded cursor for "user": the sort-key values of the last
@@ -283,7 +339,7 @@ func encodeUserCursor(row *model.User) (string, error) {
 	if row == nil {
 		return "", fmt.Errorf("encode user cursor: nil row")
 	}
-	keyID := row.ID
+	keyID := cursorUUID(row.ID)
 	return encodeCursor(fingerprintUserCursor, keysUserCursor{
 		ID: &keyID,
 	})
@@ -293,16 +349,15 @@ func encodeUserCursor(row *model.User) (string, error) {
 // parameter carries it (spec §6.9.4).
 //
 // Strict, member by member, before anything is bound: the envelope's own
-// checks run in decodeCursorKeys, and then every key must be present, must
+// checks run in decodeCursorKeys, and then every key must be present and must
 // have decoded into its sort key's Go type -- encoding/json is what enforces
-// that, and it fails rather than coercing. Every failure wraps
-// ErrInvalidCursor, which httpapi answers with 400 "invalid_cursor" (spec
-// §7.4: a well-formed cursor carrying a string where a timestamp belongs is
-// a 400, not a pgx error surfacing as a 500).
-//
-// A pgtype value left in its invalid state is refused as well: it binds as
-// NULL, and a keyset comparison against NULL compares unknown, which is an
-// empty page rather than an error.
+// that, and it fails rather than coercing -- and into a VALUE of that type
+// the column can compare against: an enum member that was declared, a date
+// with no time of day, a string without a NUL byte, a uuid in its one
+// canonical spelling. Every failure wraps ErrInvalidCursor, which httpapi
+// answers with 400 "invalid_cursor" (spec §7.4: a well-formed cursor carrying
+// a string where a timestamp belongs is a 400, not a pgx error surfacing as a
+// 500).
 //
 // A rejected cursor returns the ZERO value, never the members that had
 // already checked out. A caller that mishandled the error would otherwise be
@@ -318,16 +373,7 @@ func decodeUserCursor(encoded string) (decodedUserCursor, error) {
 	if keys.ID == nil {
 		return decodedUserCursor{}, fmt.Errorf("user cursor: %w: member %q is missing or null", ErrInvalidCursor, "id")
 	}
-	if !keys.ID.Valid {
-		// Unreachable while the member above is a pointer, and kept: the
-		// literal null sets that pointer to nil without pgtype's own
-		// Unmarshaler ever running, and pgtype's own Unmarshaler accepts
-		// null as a valid-less value. This is what stands between that
-		// value and a seek against NULL -- which compares unknown and
-		// returns an empty page -- if either half changes.
-		return decodedUserCursor{}, fmt.Errorf("user cursor: %w: member %q did not decode to a usable value", ErrInvalidCursor, "id")
-	}
-	out.ID = *keys.ID
+	out.ID = pgtype.UUID(*keys.ID)
 
 	return out, nil
 }

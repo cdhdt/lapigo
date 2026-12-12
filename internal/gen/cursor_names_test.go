@@ -285,7 +285,7 @@ func TestCursorNames_AreInjective(t *testing.T) {
 			produced[name] = append(produced[name], nameOwner{family, g})
 		}
 	}
-	for _, fixed := range cursorFixedNames {
+	for _, fixed := range allCursorPackageLevelNames() {
 		produced[fixed] = append(produced[fixed], nameOwner{"fixed", ""})
 	}
 
@@ -371,7 +371,7 @@ func TestCursorFamilyPrefixes_AreLowerCaseWords(t *testing.T) {
 // name with an EMPTY middle (encodeCursor) is safe -- a Go name is never
 // empty -- and that is the one subtle case, so it is asserted by name.
 func TestCursorFixedNames_CannotBeDerived(t *testing.T) {
-	for _, fixed := range cursorFixedNames {
+	for _, fixed := range allCursorPackageLevelNames() {
 		for _, p := range cursorFamilyPrefixes() {
 			if !strings.HasPrefix(fixed, p) || !strings.HasSuffix(fixed, cursorNameSuffix) ||
 				len(fixed) < len(p)+len(cursorNameSuffix) {
@@ -385,7 +385,7 @@ func TestCursorFixedNames_CannotBeDerived(t *testing.T) {
 	}
 
 	found := false
-	for _, fixed := range cursorFixedNames {
+	for _, fixed := range allCursorPackageLevelNames() {
 		if fixed == "encodeCursor" {
 			found = true
 		}
@@ -393,4 +393,13 @@ func TestCursorFixedNames_CannotBeDerived(t *testing.T) {
 	if !found {
 		t.Error(`cursorFixedNames lacks "encodeCursor": the empty-middle case this test exists for is gone`)
 	}
+}
+
+// allCursorPackageLevelNames is every package-level name the cursor codec
+// declares independently of the entities: the fixed ones, and the uuid wire
+// type that is declared only when some entity sorts on a uuid. The collision
+// checks treat the conditional one as always present, which is the worst
+// case.
+func allCursorPackageLevelNames() []string {
+	return append(append([]string{}, cursorFixedNames...), cursorUUIDName)
 }

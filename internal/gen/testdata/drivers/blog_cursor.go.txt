@@ -1,0 +1,149 @@
+package store
+
+// This file is not Go source in this repository: it is the test driver
+// TestGeneratedCursor_Blog copies, as cursor_blog_test.go, into the store
+// package of the `blog` fixture's generated module, with
+// __MODEL_IMPORT_PATH__ replaced. The fixture's blog_post entity is the
+// corpus the `full` fixture does not reach: an ascending sort, an enum key, a
+// date key, a string key, and a two-word entity name.
+
+import (
+	"encoding/base64"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODEL_IMPORT_PATH__"
+)
+
+// blogFingerprint is sha256("lapigo-cursor-fingerprint-v1\nentity=blog_post\n
+// sort=+status,+published_on,+slug\nfilters=status:eq\n")[:16], computed
+// outside the generator. The descending spelling of the same sort hashes to
+// 2ad1fd4d0bcac8bf17f460a3d6fdf28e.
+const blogFingerprint = "a4c2c1776d4333932727684df94a9f61"
+
+func b64(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+
+func errString(err error) string {
+	if err == nil {
+		return "<nil>"
+	}
+	return err.Error()
+}
+
+// blogBody is a cursor payload under the given fingerprint with the three key
+// members replaced by the given JSON literals.
+func blogBody(fingerprint, status, publishedOn, slug string) string {
+	return `{"v":1,"f":"` + fingerprint + `","k":{"status":` + status +
+		`,"published_on":` + publishedOn + `,"slug":` + slug + `}}`
+}
+
+func sampleBlogPost() *model.BlogPost {
+	return &model.BlogPost{
+		ID:          pgtype.UUID{Bytes: [16]byte{1}, Valid: true},
+		Status:      model.BlogPostStatusPublished,
+		PublishedOn: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC),
+		Slug:        "hello-world",
+	}
+}
+
+func TestBlogPostCursor_RoundTrip(t *testing.T) {
+	row := sampleBlogPost()
+
+	cursor, err := encodeBlogPostCursor(row)
+	if err != nil {
+		t.Fatalf("encodeBlogPostCursor: %v", err)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		t.Fatalf("the cursor must be unpadded base64url: %v", err)
+	}
+	const wantPayload = `{"v":1,"f":"a4c2c1776d4333932727684df94a9f61","k":{` +
+		`"status":"published","published_on":"2026-01-02T00:00:00Z","slug":"hello-world"}}`
+	if string(raw) != wantPayload {
+		t.Errorf("payload =\n%s\nwant\n%s", raw, wantPayload)
+	}
+
+	got, err := decodeBlogPostCursor(cursor)
+	if err != nil {
+		t.Fatalf("decodeBlogPostCursor: %v", err)
+	}
+	want := decodedBlogPostCursor{Status: model.BlogPostStatusPublished, PublishedOn: row.PublishedOn, Slug: "hello-world"}
+	if got != want {
+		t.Errorf("decoded = %+v, want %+v", got, want)
+	}
+}
+
+// TestBlogPostCursor_DateIsNormalisedToUTC kills the mutation that drops
+// FieldTypeDate from the UTC normalisation: a date written with an offset
+// that lands on UTC midnight is the same position as the plain spelling, and
+// what reaches the query is in UTC.
+func TestBlogPostCursor_DateIsNormalisedToUTC(t *testing.T) {
+	got, err := decodeBlogPostCursor(b64(blogBody(blogFingerprint, `"published"`, `"2026-01-02T02:00:00+02:00"`, `"hello-world"`)))
+	if err != nil {
+		t.Fatalf("decodeBlogPostCursor: %v", err)
+	}
+	if want := "2026-01-02T00:00:00Z"; got.PublishedOn.Format(time.RFC3339Nano) != want {
+		t.Errorf("decoded published_on = %q, want %q", got.PublishedOn.Format(time.RFC3339Nano), want)
+	}
+	if got.PublishedOn.Location() != time.UTC {
+		t.Errorf("decoded published_on is in %v, want UTC", got.PublishedOn.Location())
+	}
+}
+
+func TestBlogPostCursor_NilRow(t *testing.T) {
+	_, err := encodeBlogPostCursor(nil)
+	if got, want := errString(err), "encode blog_post cursor: nil row"; got != want {
+		t.Errorf("encodeBlogPostCursor(nil) error = %q, want %q", got, want)
+	}
+}
+
+func TestBlogPostCursor_Rejects(t *testing.T) {
+	// The same keys, minted under the DESCENDING spelling of the same sort:
+	// nothing but the sort direction in the fingerprint can refuse it.
+	const descFingerprint = "2ad1fd4d0bcac8bf17f460a3d6fdf28e"
+
+	const p = "blog_post cursor: invalid cursor: "
+	const (
+		okStatus = `"published"`
+		okDate   = `"2026-01-02T00:00:00Z"`
+		okSlug   = `"hello-world"`
+	)
+
+	cases := []struct {
+		name   string
+		cursor string
+		want   string
+	}{
+		{"the descending spelling of the sort", b64(blogBody(descFingerprint, okStatus, okDate, okSlug)), p + "minted for another query shape"},
+		{"an enum value that is not declared", b64(blogBody(blogFingerprint, `"archived"`, okDate, okSlug)), p + `member "status" is not one of the declared values`},
+		{"an enum value in the wrong case", b64(blogBody(blogFingerprint, `"Published"`, okDate, okSlug)), p + `member "status" is not one of the declared values`},
+		{"an enum value that is empty", b64(blogBody(blogFingerprint, `""`, okDate, okSlug)), p + `member "status" is not one of the declared values`},
+		{"an enum as a number", b64(blogBody(blogFingerprint, `1`, okDate, okSlug)), p + `member "status" has the wrong JSON type (number)`},
+		{"a date with a time of day", b64(blogBody(blogFingerprint, okStatus, `"2026-01-02T13:14:15Z"`, okSlug)), p + `member "published_on" carries a time of day`},
+		{"a date with a fraction of a second", b64(blogBody(blogFingerprint, okStatus, `"2026-01-02T00:00:00.000001Z"`, okSlug)), p + `member "published_on" carries a time of day`},
+		{"a date at midnight in another zone", b64(blogBody(blogFingerprint, okStatus, `"2026-01-02T00:00:00+02:00"`, okSlug)), p + `member "published_on" carries a time of day`},
+		{"a NUL byte in the string key", b64(blogBody(blogFingerprint, okStatus, okDate, `"a\u0000b"`)), p + `member "slug" contains a NUL byte`},
+		{"a lone NUL as the string key", b64(blogBody(blogFingerprint, okStatus, okDate, `"\u0000"`)), p + `member "slug" contains a NUL byte`},
+		{"the string key as a number", b64(blogBody(blogFingerprint, okStatus, okDate, `7`)), p + `member "slug" has the wrong JSON type (number)`},
+	}
+
+	for _, c := range cases {
+		got, err := decodeBlogPostCursor(c.cursor)
+		if err == nil {
+			t.Errorf("%s: decoded without an error, giving %+v", c.name, got)
+			continue
+		}
+		if !errors.Is(err, ErrInvalidCursor) {
+			t.Errorf("%s: error %q does not wrap ErrInvalidCursor", c.name, err)
+		}
+		if err.Error() != c.want {
+			t.Errorf("%s: error text\n  %q\nwant\n  %q", c.name, err.Error(), c.want)
+		}
+		if got != (decodedBlogPostCursor{}) {
+			t.Errorf("%s: rejected but returned %+v, want the zero cursor", c.name, got)
+		}
+	}
+}

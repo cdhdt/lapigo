@@ -46,6 +46,11 @@ var goldenCases = []string{
 	// no_list has `list` absent while the four other endpoints are present
 	// -- the one state the two fixtures above do not reach between them.
 	"no_list",
+
+	// blog is the cursor codec's corpus fixture: an ascending sort, an enum,
+	// a date and a string among the sort keys, and an entity with a
+	// two-word name. See the fixture's own header for why each is there.
+	"blog",
 }
 
 // TestGolden_NoOrphanFixtures fails on a testdata/*.yaml that no case runs.
