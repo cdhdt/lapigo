@@ -1,0 +1,5 @@
+lapigo.yaml:8:7: primary key "blob" of entity "blob_ref" is a belongsTo; its type "json" comes from primary key "id" of entity "blob", which no URL path can carry
+   8 |       blob: { type: belongsTo, target: blob, pk: true }
+     |       ^^^^
+   a primary key travels in the path of `get`, `update` and `delete` (spec §6.9.1), and a json value has no form there (spec §6.9.4)
+   a belongsTo has no type to give: give the primary key `id` of entity `blob` a scalar type, or list `endpoints:` without `get`

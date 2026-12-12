@@ -2,8 +2,8 @@ entities:
   a:
     fields:
       id: { type: json, pk: true }
-    endpoints: [get]
+    endpoints: []
   b:
     fields:
       a: { type: belongsTo, target: a, pk: true }
-    endpoints: [list, get]
+    endpoints: [list]
