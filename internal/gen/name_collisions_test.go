@@ -106,8 +106,14 @@ type rejectedNameCase struct {
 	// generateError, when set, is the exact error Generate itself returns:
 	// the generator refuses the schema before anything is built.
 	generateError string
-	// build is the error lines of go build on the generated module, with the
-	// position (compiler errors) or the package (go list errors) stripped,
+	// pkg is the one generated package the collision breaks, the only one
+	// go build is run on: "model", "hooks" or "store". Building the whole
+	// module would make the expected errors depend on every other generated
+	// package, and the compiler stops at 10 errors per package without
+	// -gcflags=-e, so a store that gains an operation would change the list.
+	pkg string
+	// build is the error lines of go build -gcflags=-e on that package, with
+	// the position (compiler errors) or the package (go list errors) stripped,
 	// sorted and deduplicated.
 	build []string
 }
@@ -155,6 +161,7 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			diagnostics: []string{
 				`create input type "article.create" and entity "article_create_input" both produce Go identifier "ArticleCreateInput"`,
 			},
+			pkg:   "model",
 			build: []string{"ArticleCreateInput redeclared in this block", "other declaration of ArticleCreateInput"},
 		},
 		{
@@ -163,6 +170,7 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			diagnostics: []string{
 				`create input type "article.create" and enum value "article.create.input" both produce Go identifier "ArticleCreateInput"`,
 			},
+			pkg: "model",
 			build: []string{
 				"ArticleCreateInput (constant) is not a type",
 				"ArticleCreateInput redeclared in this block",
@@ -175,10 +183,10 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			diagnostics: []string{
 				`entity "abc" is written to file "abc.go", which differs only in case from file "aBc.go" of entity "aBc" in the generated model package`,
 			},
-			build: []string{
-				`case-insensitive file name collision: "aBc.go" and "abc.go"`,
-				`case-insensitive file name collision: "aBc_create.go" and "abc_create.go"`,
-			},
+			pkg: "model",
+			// The store package writes the same collision on aBc_create.go and
+			// abc_create.go; model's is the one the entity's own file makes.
+			build: []string{`case-insensitive file name collision: "aBc.go" and "abc.go"`},
 		},
 		{
 			name: "entity written to the hooks package's fixed file (#70)",
@@ -194,6 +202,7 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			diagnostics: []string{
 				`no-op hooks type "article" and hooks interface "noop_article" both produce Go identifier "NoopArticleHooks"`,
 			},
+			pkg:   "hooks",
 			build: []string{"NoopArticleHooks redeclared in this block", "other declaration of NoopArticleHooks"},
 		},
 		{
@@ -204,6 +213,7 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			},
 			// The entity has create, so its hooks file is skipped too, and the
 			// store package, which names both types, fails on each.
+			pkg:   "store",
 			build: []string{"undefined: hooks.LoadTestHooks", "undefined: hooks.NoopLoadTestHooks", "undefined: model.LoadTest"},
 		},
 		{
@@ -212,6 +222,7 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			diagnostics: []string{
 				fmt.Sprintf(`entity "event_%s" is written to file "event_%s.go", which the Go toolchain builds only for GOOS %q`, otherOS, otherOS, otherOS),
 			},
+			pkg: "store",
 			build: []string{
 				"undefined: hooks.Event" + otherOSWord + "Hooks",
 				"undefined: hooks.NoopEvent" + otherOSWord + "Hooks",
@@ -224,6 +235,7 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			diagnostics: []string{
 				fmt.Sprintf(`entity "job_%s" is written to file "job_%s.go", which the Go toolchain builds only for GOARCH %q`, otherArch, otherArch, otherArch),
 			},
+			pkg: "store",
 			build: []string{
 				"undefined: hooks.Job" + otherArchWord + "Hooks",
 				"undefined: hooks.NoopJob" + otherArchWord + "Hooks",
@@ -236,6 +248,7 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			diagnostics: []string{
 				`entity "_hidden" is written to file "_hidden.go", which the Go toolchain ignores`,
 			},
+			pkg:   "store",
 			build: []string{"undefined: model.Hidden"},
 		},
 	}
@@ -283,7 +296,9 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 				}
 			}
 
-			cmd := exec.Command("go", "build", "./"+sub+"/...")
+			// -e lifts the compiler's limit of 10 errors, so the output is
+			// every error of the package and not the first ten of them.
+			cmd := exec.Command("go", "build", "-gcflags=-e", "./"+sub+"/internal/gen/"+c.pkg)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "GOPROXY=off")
 			out, err := cmd.CombinedOutput()
