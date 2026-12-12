@@ -101,14 +101,12 @@ func (in *ArticleCreateInput) Validate() error {
 	if !in.Title.Present() || in.Title.IsNull() {
 		fields["title"] = "required"
 	} else if v, ok := in.Title.Get(); ok {
-
 		if utf8.RuneCountInString(v) > 200 {
 			fields["title"] = "must be at most 200 characters"
 		}
 	}
 
 	if v, ok := in.Summary.Get(); ok {
-
 		if utf8.RuneCountInString(v) > 280 {
 			fields["summary"] = "must be at most 280 characters"
 		}
@@ -117,7 +115,6 @@ func (in *ArticleCreateInput) Validate() error {
 	if !in.Status.Present() || in.Status.IsNull() {
 		fields["status"] = "required"
 	} else if v, ok := in.Status.Get(); ok {
-
 		switch v {
 		case ArticleStatusDraft, ArticleStatusInProgress, ArticleStatusPublished:
 		default:
@@ -136,7 +133,6 @@ func (in *ArticleCreateInput) Validate() error {
 	if in.Lang.IsNull() {
 		fields["lang"] = "must not be null"
 	} else if v, ok := in.Lang.Get(); ok {
-
 		if utf8.RuneCountInString(v) > 8 {
 			fields["lang"] = "must be at most 8 characters"
 		}
@@ -145,7 +141,6 @@ func (in *ArticleCreateInput) Validate() error {
 	if in.Visibility.IsNull() {
 		fields["visibility"] = "must not be null"
 	} else if v, ok := in.Visibility.Get(); ok {
-
 		switch v {
 		case ArticleVisibilityPublic, ArticleVisibilityPrivate:
 		default:
@@ -193,14 +188,12 @@ func (in *ArticleUpdateInput) Validate() error {
 	if in.Title.IsNull() {
 		fields["title"] = "required"
 	} else if v, ok := in.Title.Get(); ok {
-
 		if utf8.RuneCountInString(v) > 200 {
 			fields["title"] = "must be at most 200 characters"
 		}
 	}
 
 	if v, ok := in.Summary.Get(); ok {
-
 		if utf8.RuneCountInString(v) > 280 {
 			fields["summary"] = "must be at most 280 characters"
 		}
@@ -209,7 +202,6 @@ func (in *ArticleUpdateInput) Validate() error {
 	if in.Status.IsNull() {
 		fields["status"] = "required"
 	} else if v, ok := in.Status.Get(); ok {
-
 		switch v {
 		case ArticleStatusDraft, ArticleStatusInProgress, ArticleStatusPublished:
 		default:
@@ -228,7 +220,6 @@ func (in *ArticleUpdateInput) Validate() error {
 	if in.Lang.IsNull() {
 		fields["lang"] = "must not be null"
 	} else if v, ok := in.Lang.Get(); ok {
-
 		if utf8.RuneCountInString(v) > 8 {
 			fields["lang"] = "must be at most 8 characters"
 		}
@@ -237,7 +228,6 @@ func (in *ArticleUpdateInput) Validate() error {
 	if in.Visibility.IsNull() {
 		fields["visibility"] = "must not be null"
 	} else if v, ok := in.Visibility.Get(); ok {
-
 		switch v {
 		case ArticleVisibilityPublic, ArticleVisibilityPrivate:
 		default:

@@ -53,22 +53,26 @@ func (e *ValidationError) Error() string {
 }
 {{- end -}}
 
+{{- /*
+validate_value_check opens with a newline of its own (each check is a
+separate `if` on its own line), so the "{" that opens the block it sits in is
+written as {{"{"}} and the template is invoked on the same line: a literal "{"
+here would be followed by a newline from this file AND the one inside, a blank
+line first in every generated block.
+*/ -}}
 {{- define "model/validate_member" -}}
 {{- if .Mandatory}}
 	if {{if .IsCreate}}!in.{{.GoName}}.Present() || in.{{.GoName}}.IsNull(){{else}}in.{{.GoName}}.IsNull(){{end}} {
 		fields["{{.Column}}"] = "required"
-	}{{if or .HasMax .IsEnum}} else if v, ok := in.{{.GoName}}.Get(); ok {
-{{template "model/validate_value_check" .}}
+	}{{if or .HasMax .IsEnum}} else if v, ok := in.{{.GoName}}.Get(); ok {{"{"}}{{template "model/validate_value_check" .}}
 	}{{end}}
 {{- else if .NullCheck}}
 	if in.{{.GoName}}.IsNull() {
 		fields["{{.Column}}"] = "must not be null"
-	}{{if or .HasMax .IsEnum}} else if v, ok := in.{{.GoName}}.Get(); ok {
-{{template "model/validate_value_check" .}}
+	}{{if or .HasMax .IsEnum}} else if v, ok := in.{{.GoName}}.Get(); ok {{"{"}}{{template "model/validate_value_check" .}}
 	}{{end}}
 {{- else}}
-	if v, ok := in.{{.GoName}}.Get(); ok {
-{{template "model/validate_value_check" .}}
+	if v, ok := in.{{.GoName}}.Get(); ok {{"{"}}{{template "model/validate_value_check" .}}
 	}
 {{- end}}
 {{- end -}}

@@ -18,16 +18,23 @@ import (
 // method with some fixed name, and a field whose exported Go name is
 // "Validate" would redeclare it.
 //
-// internal/gen does not exist yet -- this package is built ahead of it, per
-// the phase 1 build order (spec §10: validator is step 3, templates are
-// steps 5-7) -- so this list cannot be derived from the templates it names;
-// it is asserted here from the spec text alone.
+// The list is asserted from the specification, not derived from the
+// templates, because deriving it is not possible (spec §5.6, "Linking the
+// table to the templates": a template is text/template text, not parseable
+// Go, and the identifier it emits depends on runtime data). What links it to
+// internal/gen instead is a test, in that package:
+// TestDeclarationSet_MethodsOnCoveredReceiversAreReserved renders the fixture
+// matrix, takes every method declarationSet predicts on a model,
+// CreateInput or UpdateInput receiver, and fails unless IsReservedMethodName
+// says it is reserved here. A method added to a template for one of those
+// receivers without an entry added here therefore fails the build instead of
+// producing a schema that validates clean and does not compile once
+// regenerated.
 //
-// This list MUST be kept in sync with internal/gen's templates once they
-// exist. A method added there without a matching entry added here is a
-// schema that validates clean today and fails to compile only once
-// regenerated against the real templates -- silently, since nothing but
-// this comment links the two.
+// The link is one-directional on purpose: this list is a superset of what is
+// emitted (it reserves Validate on the model, which is output-only, because
+// the same schema field becomes a Go field on all three types), so no test
+// asks that every entry here be emitted.
 var reservedMethodNames = []string{
 	"Validate",
 }
