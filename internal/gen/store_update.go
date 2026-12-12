@@ -84,6 +84,12 @@ type storeUpdateData struct {
 	ErrFormat       string
 	PanicMessage    string
 	EntityLiteral   string
+
+	// Copies are the members of the model that the copy handed to
+	// AfterUpdateCommitted must rebuild, in declaration order: the same list,
+	// from the same function, as Create's, so that the two committed hooks give
+	// the same guarantee.
+	Copies []storeCreateCopy
 }
 
 // planStoreUpdateEntity plans <entity>_update.go for an entity that declares
@@ -93,8 +99,19 @@ func planStoreUpdateEntity(e *ir.Entity, modulePath string) ([]OutputFile, error
 		return nil, nil
 	}
 
-	imports, err := storeImportsFor([]*ir.Field{e.PK},
-		"context", "errors", "fmt", "log/slog", pgxImport, modelImportPath(modulePath))
+	// The copy the committed hook is given is Create's (committedCopies): a
+	// decimal member names math/big, a json one slices.
+	copies := committedCopies(e)
+	base := []string{"context", "errors", "fmt", "log/slog", pgxImport, modelImportPath(modulePath)}
+	for _, c := range copies {
+		if c.Numeric {
+			base = append(base, "math/big")
+		}
+		if c.JSON {
+			base = append(base, "slices")
+		}
+	}
+	imports, err := storeImportsFor([]*ir.Field{e.PK}, base...)
 	if err != nil {
 		return nil, fmt.Errorf("gen: entity %q update: %w", e.Name, err)
 	}
@@ -105,6 +122,7 @@ func planStoreUpdateEntity(e *ir.Entity, modulePath string) ([]OutputFile, error
 		EntityName: e.Name,
 		PKType:     storeGoType(e.PK),
 		PKArg:      "id",
+		Copies:     copies,
 	}
 	data.StoreType, data.ScanFunc, _ = storeTypeIdents(e.GoName)
 	members, err := storeUpdateMembers(e)

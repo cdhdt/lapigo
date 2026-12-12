@@ -949,10 +949,11 @@ func updSeedAuthor(t *testing.T, c *pgx.Conn) {
 	}
 }
 
-// The hook is handed a copy of the row's struct, not a deep copy: a field it
-// ASSIGNS -- a value field or a pointer field alike -- is its own business and
-// never reaches the caller, whatever it puts there. Every pointer field of
-// model.Article is assigned, so that none can be the one this does not cover.
+// The hook is handed a copy of the row: a field it ASSIGNS -- a value field or
+// a pointer field alike -- is its own business and never reaches the caller,
+// whatever it puts there. Every pointer field of model.Article is assigned, so
+// that none can be the one this does not cover. (Writing THROUGH a pointer is
+// the next test's.)
 func TestArticleUpdate_CommittedHookAssigningAFieldCannotChangeTheResult(t *testing.T) {
 	c := testConn(t)
 	resetTables(t, c)
@@ -980,13 +981,14 @@ func TestArticleUpdate_CommittedHookAssigningAFieldCannotChangeTheResult(t *test
 	}
 }
 
-// ...but the copy is shallow, and the comment on the generated Update says so:
-// a pointer field of the hook's copy still points at the value of the row Update
-// returns, so a hook that writes THROUGH one changes the result (never the
-// database). One case per pointer field, because each has its own pointee: a
-// string, an int64, a float64, a pgtype.Numeric (whose digits are a *big.Int),
-// a time.Time, a json.RawMessage (a slice) and a pgtype.UUID.
-func TestArticleUpdate_CommittedHookWritingThroughAPointerChangesTheResult(t *testing.T) {
+// ...and the copy is deep, as Create's is: a pointer field of the hook's copy
+// points at memory of its own, so a hook that writes THROUGH one changes neither
+// the database nor the result. Update returns the row the database holds (spec
+// §7.5, rule 1), whatever an after-commit hook does to what it was handed. One
+// case per pointer field, because each has its own pointee: a string, an
+// int64, a float64, a pgtype.Numeric (whose digits are a *big.Int), a
+// time.Time, a json.RawMessage (a slice) and a pgtype.UUID.
+func TestArticleUpdate_CommittedHookWritingThroughAPointerCannotChangeTheResult(t *testing.T) {
 	cases := []struct {
 		field string
 		write func(a *model.Article)
@@ -1008,17 +1010,30 @@ func TestArticleUpdate_CommittedHookWritingThroughAPointerChangesTheResult(t *te
 			resetTables(t, c)
 			updSeedArticle(t, c, 1)
 			updSeedAuthor(t, c)
-			h := &updateArticleHooks{committed: func(_ context.Context, a *model.Article) { tc.write(a) }}
+			var wrote bool
+			h := &updateArticleHooks{committed: func(_ context.Context, a *model.Article) {
+				tc.write(a)
+				// The write took effect in the hook's own copy, so that the
+				// assertions below cannot pass because it wrote nothing.
+				wrote = tc.seen(a)
+			}}
 
 			got, err := (&ArticleStore{DB: c, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), updSetEveryPointerField(t), nil)
 			if err != nil {
 				t.Fatalf("Update: %v", err)
 			}
-			if !tc.seen(got) {
-				t.Errorf("a write through %s in AfterUpdateCommitted is not in the result %s: the copy is deeper than the generated comment says, and the comment must change with it", tc.field, asJSON(got))
+			if !wrote {
+				t.Fatalf("the hook's write through %s did not take effect in its own copy", tc.field)
 			}
-			if inDB := updReadArticle(t, c); tc.seen(inDB) {
+			inDB := updReadArticle(t, c)
+			if tc.seen(got) {
+				t.Errorf("a write through %s in AfterUpdateCommitted is in the result: %s", tc.field, asJSON(got))
+			}
+			if tc.seen(inDB) {
 				t.Errorf("a write through %s in AfterUpdateCommitted reached the database: %s", tc.field, asJSON(inDB))
+			}
+			if !reflect.DeepEqual(got, inDB) {
+				t.Errorf("Update returned\n%s\nwant the row the database holds\n%s", asJSON(got), asJSON(inDB))
 			}
 		})
 	}

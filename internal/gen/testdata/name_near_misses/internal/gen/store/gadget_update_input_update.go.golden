@@ -27,8 +27,10 @@ import (
 // The whole call is one transaction, bounded by queryTimeout: BeforeUpdate and
 // AfterUpdate run inside it and may abort it by returning an error, which comes
 // back wrapped (a *hooks.Error stays reachable with errors.As).
-// AfterUpdateCommitted runs after the commit with the caller's context; a
-// panic in it is logged and does not change the result.
+// AfterUpdateCommitted runs after the commit with the caller's context and a
+// deep copy of the row: nothing it writes, through a pointer member included,
+// reaches what Update returns. A panic in it is logged and does not change the
+// result.
 func (s *GadgetUpdateInputStore) Update(ctx context.Context, id pgtype.UUID, in *model.GadgetUpdateInputUpdateInput) (*model.GadgetUpdateInput, error) {
 	db, err := s.conn()
 	if err != nil {
@@ -79,17 +81,17 @@ func (s *GadgetUpdateInputStore) Update(ctx context.Context, id pgtype.UUID, in 
 
 	// The transaction is committed: nothing a hook does from here can undo
 	// it, so a panic must not turn it into an error the caller may retry.
-	// The hook is handed a copy of the row's struct: assigning one of its
-	// fields does not change what is returned. The copy is shallow, though --
-	// a pointer field still points at the returned row's value, and writing
-	// through it does change what is returned (never what was committed).
+	// The hook gets a copy, so that nothing it does reaches what the caller
+	// receives. The assignment copies every member that is a plain value; a
+	// member that is a pointer, or owns memory behind one, is rebuilt below, so
+	// the hook has none of the caller's memory to write to.
+	committed := row
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
 				slog.ErrorContext(callerCtx, "after update committed hook panicked", "entity", "gadget_update_input", "panic", r)
 			}
 		}()
-		committed := row
 		h.AfterUpdateCommitted(callerCtx, &committed)
 	}()
 	return &row, nil

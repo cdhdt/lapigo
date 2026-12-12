@@ -13,15 +13,22 @@ import (
 // nothing else, because the concern has no fixed file.
 //
 // Every entity of the fixtures that declare `update` has a uuid key, so the
-// set is the same for all of them; TestStoreUpdateEntityImports_Shapes pins
-// the shapes that differ (a key of another type, an entity with nothing to
-// set).
+// set is the same for all of them but for the copy the committed hook is
+// given, which names math/big for a decimal member and slices for a json one
+// (article and ledger have both); TestStoreUpdateEntityImports_Shapes pins the
+// shapes that differ (a key of another type, an entity with nothing to set).
 func wantUpdateImports(path, modulePath string) []string {
 	const (
 		pgx    = "github.com/jackc/pgx/v5"
 		pgtype = "github.com/jackc/pgx/v5/pgtype"
 	)
-	if strings.HasSuffix(path, "_update.go") {
+	switch {
+	case strings.HasSuffix(path, "/store/article_update.go"), strings.HasSuffix(path, "/store/ledger_update.go"):
+		// article has a decimal and a json member (nullable), ledger the same
+		// two required: the copy the committed hook is given names math/big
+		// and slices, as Create's does.
+		return []string{"context", "errors", modulePath + "/internal/gen/model", "fmt", pgx, pgtype, "log/slog", "math/big", "slices"}
+	case strings.HasSuffix(path, "_update.go"):
 		// In the order sort.Strings gives, which is the order the plan carries.
 		return []string{"context", "errors", modulePath + "/internal/gen/model", "fmt", pgx, pgtype, "log/slog"}
 	}
@@ -331,15 +338,15 @@ func TestPlanStoreUpdateEntity_RefusesABacktick(t *testing.T) {
 	}
 }
 
-// TestStoreUpdate_CommittedHookCopyIsDescribedAsShallow pins, whole, what the
-// generated Update tells its reader about the row AfterUpdateCommitted is
-// handed. `committed := row` copies the struct and nothing it points to, so
-// the comment must say that a pointer field still reaches the returned row. It
-// said the opposite once ("it cannot change what is returned either"), and the
-// driver that believed it only assigned a value field. The Postgres tier's
-// TestArticleUpdate_CommittedHookWritingThroughAPointerChangesTheResult is the
-// behaviour this text describes.
-func TestStoreUpdate_CommittedHookCopyIsDescribedAsShallow(t *testing.T) {
+// TestStoreUpdate_CommittedHookCopyIsDeep pins, whole, what the generated
+// Update does and says about the row AfterUpdateCommitted is handed, for the
+// entity that has a nullable member of every kind the copy must rebuild
+// (article: a pointer to a string, to an int, to a float, to a decimal, to a
+// time, to a json value, to a uuid). It was `committed := row`, a shallow copy
+// that a hook could write through to change what Update returns, while
+// Create's copy was deep; a write must return the row the database holds
+// whichever of the two it is (spec §7.5, rule 1).
+func TestStoreUpdate_CommittedHookCopyIsDeep(t *testing.T) {
 	files, err := Generate(loadFixture(t, "full"), testModulePath)
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
@@ -350,22 +357,109 @@ func TestStoreUpdate_CommittedHookCopyIsDescribedAsShallow(t *testing.T) {
 		if strings.HasPrefix(line, "\t// The transaction is committed:") {
 			start = i
 		}
+		if start >= 0 && line == "\treturn &row, nil" {
+			end = i
+			break
+		}
+	}
+	if start < 0 || end < 0 {
+		t.Fatalf("the committed hook's call was not found in:\n%s", files["internal/gen/store/article_update.go"])
+	}
+	got := strings.Join(lines[start:end], "\n")
+	want := "\t// The transaction is committed: nothing a hook does from here can undo\n" +
+		"\t// it, so a panic must not turn it into an error the caller may retry.\n" +
+		"\t// The hook gets a copy, so that nothing it does reaches what the caller\n" +
+		"\t// receives. The assignment copies every member that is a plain value; a\n" +
+		"\t// member that is a pointer, or owns memory behind one, is rebuilt below, so\n" +
+		"\t// the hook has none of the caller's memory to write to.\n" +
+		"\tcommitted := row\n" +
+		"\tif row.Body != nil {\n" +
+		"\t\tv := *row.Body\n" +
+		"\t\tcommitted.Body = &v\n" +
+		"\t}\n" +
+		"\tif row.Summary != nil {\n" +
+		"\t\tv := *row.Summary\n" +
+		"\t\tcommitted.Summary = &v\n" +
+		"\t}\n" +
+		"\tif row.Slug != nil {\n" +
+		"\t\tv := *row.Slug\n" +
+		"\t\tcommitted.Slug = &v\n" +
+		"\t}\n" +
+		"\tif row.Rank != nil {\n" +
+		"\t\tv := *row.Rank\n" +
+		"\t\tcommitted.Rank = &v\n" +
+		"\t}\n" +
+		"\tif row.Score != nil {\n" +
+		"\t\tv := *row.Score\n" +
+		"\t\tcommitted.Score = &v\n" +
+		"\t}\n" +
+		"\tif row.Price != nil {\n" +
+		"\t\tv := *row.Price\n" +
+		"\t\tif v.Int != nil {\n" +
+		"\t\t\tv.Int = new(big.Int).Set(v.Int)\n" +
+		"\t\t}\n" +
+		"\t\tcommitted.Price = &v\n" +
+		"\t}\n" +
+		"\tif row.DueOn != nil {\n" +
+		"\t\tv := *row.DueOn\n" +
+		"\t\tcommitted.DueOn = &v\n" +
+		"\t}\n" +
+		"\tif row.Metadata != nil {\n" +
+		"\t\tv := *row.Metadata\n" +
+		"\t\tv = slices.Clone(v)\n" +
+		"\t\tcommitted.Metadata = &v\n" +
+		"\t}\n" +
+		"\tif row.AuthorID != nil {\n" +
+		"\t\tv := *row.AuthorID\n" +
+		"\t\tcommitted.AuthorID = &v\n" +
+		"\t}\n" +
+		"\tfunc() {\n" +
+		"\t\tdefer func() {\n" +
+		"\t\t\tif r := recover(); r != nil {\n" +
+		"\t\t\t\tslog.ErrorContext(callerCtx, \"after update committed hook panicked\", \"entity\", \"article\", \"panic\", r)\n" +
+		"\t\t\t}\n" +
+		"\t\t}()\n" +
+		"\t\th.AfterUpdateCommitted(callerCtx, &committed)\n" +
+		"\t}()"
+	if got != want {
+		t.Errorf("the committed hook's copy in article_update.go is\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestStoreUpdate_CommittedHookCopyForRequiredMembers pins the copy for the
+// members the model holds by value but that still share memory: the required
+// json (a byte slice) and the required decimal (a *big.Int), and, for the
+// nullable enum, the pointer to a plain value, rebuilt as a string is.
+func TestStoreUpdate_CommittedHookCopyForRequiredMembers(t *testing.T) {
+	files, err := Generate(loadFixture(t, "store_copies"), testModulePath)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	lines := strings.Split(string(files["internal/gen/store/ledger_update.go"]), "\n")
+	start, end := -1, -1
+	for i, line := range lines {
+		if line == "\tcommitted := row" {
+			start = i
+		}
 		if start >= 0 && line == "\tfunc() {" {
 			end = i
 			break
 		}
 	}
 	if start < 0 || end < 0 {
-		t.Fatalf("the comment before AfterUpdateCommitted's call was not found in:\n%s", files["internal/gen/store/article_update.go"])
+		t.Fatalf("the committed hook's copy was not found in:\n%s", files["internal/gen/store/ledger_update.go"])
 	}
 	got := strings.Join(lines[start:end], "\n")
-	want := "\t// The transaction is committed: nothing a hook does from here can undo\n" +
-		"\t// it, so a panic must not turn it into an error the caller may retry.\n" +
-		"\t// The hook is handed a copy of the row's struct: assigning one of its\n" +
-		"\t// fields does not change what is returned. The copy is shallow, though --\n" +
-		"\t// a pointer field still points at the returned row's value, and writing\n" +
-		"\t// through it does change what is returned (never what was committed)."
+	want := "\tcommitted := row\n" +
+		"\tcommitted.Payload = slices.Clone(row.Payload)\n" +
+		"\tif row.Amount.Int != nil {\n" +
+		"\t\tcommitted.Amount.Int = new(big.Int).Set(row.Amount.Int)\n" +
+		"\t}\n" +
+		"\tif row.Kind != nil {\n" +
+		"\t\tv := *row.Kind\n" +
+		"\t\tcommitted.Kind = &v\n" +
+		"\t}"
 	if got != want {
-		t.Errorf("the comment before AfterUpdateCommitted is\n%s\nwant\n%s", got, want)
+		t.Errorf("the committed hook's copy in ledger_update.go is\n%s\nwant\n%s", got, want)
 	}
 }
