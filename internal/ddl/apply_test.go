@@ -75,7 +75,9 @@ func TestEmit_GoldenApplies(t *testing.T) {
 
 			// Fixture names are [a-z0-9_]+, so they embed in a schema name
 			// verbatim; quoting anyway, as the DDL itself does everywhere.
-			schema := "lapigo_apply_" + name
+			// The suffix is random: a name fixed per fixture made two runs
+			// against one database drop each other's schema (issue #93).
+			schema := uniqueSchemaName(t, "lapigo_apply_"+name)
 			if _, err := conn.Exec(ctx, fmt.Sprintf(
 				`DROP SCHEMA IF EXISTS %s CASCADE; CREATE SCHEMA %s; SET search_path TO %s;`,
 				QuoteIdent(schema), QuoteIdent(schema), QuoteIdent(schema),

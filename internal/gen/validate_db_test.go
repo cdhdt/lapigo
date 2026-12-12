@@ -80,12 +80,14 @@ func requireValidateDB(t *testing.T) string {
 	return url
 }
 
-// freshValidateSchema connects to url, creates the empty Postgres schema
-// pgSchema (dropping any leftover), applies the DDL internal/ddl emits for
-// schema into it, and returns the connection with its search_path pointing
-// there. The schema is dropped when the test ends.
-func freshValidateSchema(t *testing.T, url, pgSchema string, schema *ir.Schema) (context.Context, *pgx.Conn) {
+// freshValidateSchema connects to url, creates an empty Postgres schema named
+// after prefix plus a random suffix (so two runs against one database never
+// share one, issue #93), applies the DDL internal/ddl emits for schema into
+// it, and returns the connection with its search_path pointing there. The
+// schema is dropped when the test ends.
+func freshValidateSchema(t *testing.T, url, prefix string, schema *ir.Schema) (context.Context, *pgx.Conn) {
 	t.Helper()
+	pgSchema := uniqueSchemaName(t, prefix)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
 	conn, err := pgx.Connect(ctx, url)
