@@ -1,0 +1,175 @@
+package store
+
+// This file is not Go source in this repository: it is the update driver
+// TestGeneratedStore_Postgres copies, as update_test.go, into the store package
+// of the `store_shapes` fixture's generated module, with __MODULE__ replaced by
+// that module's path. What the `full` fixture's update driver does not reach:
+// a bigint version, an immutable field, a date and an enum with a default, and a
+// field the store itself mints (ref).
+//
+// Every identifier it declares starts with `upd`, so that the other drivers of
+// the package cannot collide with it.
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+	"time"
+
+	"__MODULE__/internal/gen/model"
+)
+
+const (
+	updTaskID  = "44444444-4444-4444-8444-444444444444"
+	updTaskRef = "55555555-5555-4555-8555-555555555555"
+	updNewRef  = "77777777-7777-4777-8777-777777777777"
+
+	updTaskCols = `"id", "priority", "due_on", "state", "owner", "ref", "note", "rev"`
+)
+
+func updSeedTask(t *testing.T, rev int64) {
+	t.Helper()
+	c := testConn(t)
+	resetTables(t, c)
+	if _, err := c.Exec(context.Background(), `INSERT INTO tasks (id, priority, due_on, state, owner, ref, note, rev)
+		VALUES ($1, 2, '2026-12-24', 'todo', 'ada', $2, 'remember', $3)`, updTaskID, updTaskRef, rev); err != nil {
+		t.Fatalf("seeding the task: %v", err)
+	}
+}
+
+// assertUpdateQueries compares the statements a recordingDB saw with want: the
+// text and the arguments, whole.
+func assertUpdateQueries(t *testing.T, got, want []recordedQuery) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%d statements were sent, want %d: %+v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i].SQL != want[i].SQL {
+			t.Errorf("statement %d is\n%s\nwant\n%s", i, got[i].SQL, want[i].SQL)
+		}
+		if !reflect.DeepEqual(got[i].Args, want[i].Args) {
+			t.Errorf("statement %d's arguments are %#v, want %#v", i, got[i].Args, want[i].Args)
+		}
+	}
+}
+
+// The update input of a task has no Owner member at all: `owner` is immutable,
+// so no request, and no hook, can ask for it to be written.
+func TestTaskUpdate_ImmutableHasNoMember(t *testing.T) {
+	typ := reflect.TypeOf(model.TaskUpdateInput{})
+	if _, ok := typ.FieldByName("Owner"); ok {
+		t.Fatal("TaskUpdateInput has an Owner member, but owner is immutable")
+	}
+	var got []string
+	for i := 0; i < typ.NumField(); i++ {
+		got = append(got, typ.Field(i).Name)
+	}
+	if want := []string{"Priority", "DueOn", "State", "Ref", "Note"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("TaskUpdateInput's members are %v, want %v", got, want)
+	}
+}
+
+// With a bigint version the If-Match is an *int64, the version is read and
+// bumped as one, and an update with the right one succeeds while the immutable
+// column keeps its value.
+func TestTaskUpdate_BigintVersion(t *testing.T) {
+	updSeedTask(t, 9000000000)
+	c := testConn(t)
+	id := mustUUID(t, updTaskID)
+	rec := &recordingDB{Inner: c}
+
+	in := &model.TaskUpdateInput{}
+	in.Priority.Set(7)
+	in.State.Set(model.TaskStateDone)
+	in.Note.SetNull()
+	got, err := (&TaskStore{DB: rec}).Update(context.Background(), id, in, ptr(int64(9000000000)))
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	assertUpdateQueries(t, rec.Queries, []recordedQuery{{
+		SQL:  `UPDATE "tasks" SET "priority" = $1, "state" = $2, "note" = $3, "rev" = "rev" + 1 WHERE "id" = $4 AND "rev" = $5 RETURNING ` + updTaskCols,
+		Args: []any{int32(7), model.TaskStateDone, nil, id, int64(9000000000)},
+	}})
+	want := &model.Task{
+		ID:       id,
+		Priority: 7,
+		DueOn:    time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC),
+		State:    model.TaskStateDone,
+		Owner:    "ada",
+		Ref:      mustUUID(t, updTaskRef),
+		Note:     nil,
+		Rev:      9000000001,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Update returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+}
+
+func TestTaskUpdate_BigintStaleIfMatch(t *testing.T) {
+	updSeedTask(t, 9000000000)
+	in := &model.TaskUpdateInput{}
+	in.Priority.Set(7)
+
+	// The same number truncated to 32 bits: a store that narrowed the version
+	// would take this for the row's.
+	_, err := (&TaskStore{DB: testConn(t)}).Update(context.Background(), mustUUID(t, updTaskID), in, ptr(int64(9000000000-1)))
+	if !errors.Is(err, ErrVersionConflict) || err.Error() != "task update: version conflict" {
+		t.Errorf("Update error = %v, want %q wrapping ErrVersionConflict", err, "task update: version conflict")
+	}
+}
+
+// A date is bound as the UTC calendar day of the instant it was given, whatever
+// zone that instant is written in, and the enum and the uuid a store may mint
+// are written when sent.
+func TestTaskUpdate_DateEnumAndUUID(t *testing.T) {
+	requireNonUTCLocal(t)
+	updSeedTask(t, 1)
+
+	in := &model.TaskUpdateInput{}
+	// 22:30 at UTC-5 on the 31st is 03:30 on 1 January in UTC.
+	in.DueOn.Set(time.Date(2026, 12, 31, 22, 30, 0, 0, time.FixedZone("UTC-5", -5*3600)))
+	in.Ref.Set(mustUUID(t, updNewRef))
+
+	got, err := (&TaskStore{DB: testConn(t)}).Update(context.Background(), mustUUID(t, updTaskID), in, nil)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if want := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC); !got.DueOn.Equal(want) || got.DueOn.Location() != time.UTC {
+		t.Errorf("DueOn is %v, want %v", got.DueOn, want)
+	}
+	if want := mustUUID(t, updNewRef); got.Ref != want {
+		t.Errorf("Ref is %v, want %v", got.Ref, want)
+	}
+	if got.State != model.TaskStateTodo || got.Owner != "ada" || got.Rev != 2 {
+		t.Errorf("the members that were not sent are (%q, %q, rev %d), want (\"todo\", \"ada\", rev 2)", got.State, got.Owner, got.Rev)
+	}
+}
+
+// An empty PATCH on a bigint-versioned entity: nothing written, the version
+// stays, and a stale one is a conflict.
+func TestTaskUpdate_EmptyPatch(t *testing.T) {
+	updSeedTask(t, 9000000000)
+	c := testConn(t)
+	id := mustUUID(t, updTaskID)
+	rec := &recordingDB{Inner: c}
+
+	got, err := (&TaskStore{DB: rec}).Update(context.Background(), id, &model.TaskUpdateInput{}, ptr(int64(9000000000)))
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	assertUpdateQueries(t, rec.Queries, []recordedQuery{{
+		SQL:  `SELECT ` + updTaskCols + ` FROM "tasks" WHERE "id" = $1 AND "rev" = $2 FOR UPDATE`,
+		Args: []any{id, int64(9000000000)},
+	}})
+	if got.Rev != 9000000000 {
+		t.Errorf("rev is %d after an empty patch, want 9000000000", got.Rev)
+	}
+
+	_, err = (&TaskStore{DB: c}).Update(context.Background(), id, &model.TaskUpdateInput{}, ptr(int64(1)))
+	if !errors.Is(err, ErrVersionConflict) {
+		t.Errorf("a stale empty patch gave %v, want one wrapping ErrVersionConflict", err)
+	}
+}

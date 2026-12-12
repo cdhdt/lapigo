@@ -1,0 +1,923 @@
+package store
+
+// This file is not Go source in this repository: it is the update driver
+// TestGeneratedStore_Postgres copies, as update_test.go, into the store package
+// of the `full` fixture's generated module, with __MODULE__ replaced by that
+// module's path. It exercises Update: the SET list chosen from Present(), the
+// version bump and the If-Match predicate, the empty PATCH, the transaction and
+// its hooks, and the errors a write maps.
+//
+// Every identifier it declares starts with `upd` or `Update`, so that the other
+// drivers of the package, written alongside it, cannot collide with it.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODULE__/internal/gen/hooks"
+	"__MODULE__/internal/gen/model"
+)
+
+const (
+	updArticleID = "11111111-1111-4111-8111-111111111111"
+	updAuthorID  = "22222222-2222-4222-8222-222222222222"
+	updMissingID = "33333333-3333-4333-8333-333333333333"
+	updUserID    = "44444444-4444-4444-8444-444444444444"
+	updUserID2   = "55555555-5555-4555-8555-555555555555"
+
+	// updArticleCols is the column list every statement of the article store
+	// selects and returns, written out in full.
+	updArticleCols = `"id", "title", "body", "summary", "status", "slug", "views", "rank", "score", "price", "featured", "lang", "visibility", "created_at", "due_on", "metadata", "author_id", "version"`
+
+	updArticleSeedTitle = "Seed title"
+)
+
+// updSeedArticle inserts one article at the given version, with every nullable
+// column NULL and every default taken.
+func updSeedArticle(t *testing.T, c *pgx.Conn, version int32) {
+	t.Helper()
+	if _, err := c.Exec(context.Background(), `INSERT INTO articles (id, title, status, views, featured, created_at, version)
+		VALUES ($1, $2, 'draft', 0, false, '2026-01-02 03:04:05+00', $3)`, updArticleID, updArticleSeedTitle, version); err != nil {
+		t.Fatalf("seeding the article: %v", err)
+	}
+}
+
+// updReadArticle reads the article back through the store's own Get, so that
+// what a test compares is the row as the database holds it.
+func updReadArticle(t *testing.T, c *pgx.Conn) *model.Article {
+	t.Helper()
+	got, err := (&ArticleStore{DB: c}).Get(context.Background(), mustUUID(t, updArticleID))
+	if err != nil {
+		t.Fatalf("reading the article back: %v", err)
+	}
+	return got
+}
+
+// updTitle is the smallest patch: one member.
+func updTitle(title string) *model.ArticleUpdateInput {
+	in := &model.ArticleUpdateInput{}
+	in.Title.Set(title)
+	return in
+}
+
+// updateArticleHooks records the hooks that ran, in order, and lets a test
+// decide what each does. It embeds the no-op implementation, which is how a
+// project writes hooks (spec §6.3).
+type updateArticleHooks struct {
+	hooks.NoopArticleHooks
+
+	events    []string
+	before    func(ctx context.Context, tx pgx.Tx, in *model.ArticleUpdateInput) error
+	after     func(ctx context.Context, tx pgx.Tx, a *model.Article) error
+	committed func(ctx context.Context, a *model.Article)
+	// seen is the row each hook after BeforeUpdate was given.
+	seen []model.Article
+}
+
+func (h *updateArticleHooks) BeforeUpdate(ctx context.Context, tx pgx.Tx, in *model.ArticleUpdateInput) error {
+	h.events = append(h.events, "BeforeUpdate")
+	if h.before != nil {
+		return h.before(ctx, tx, in)
+	}
+	return nil
+}
+
+func (h *updateArticleHooks) AfterUpdate(ctx context.Context, tx pgx.Tx, a *model.Article) error {
+	h.events = append(h.events, "AfterUpdate")
+	h.seen = append(h.seen, *a)
+	if h.after != nil {
+		return h.after(ctx, tx, a)
+	}
+	return nil
+}
+
+func (h *updateArticleHooks) AfterUpdateCommitted(ctx context.Context, a *model.Article) {
+	h.events = append(h.events, "AfterUpdateCommitted")
+	h.seen = append(h.seen, *a)
+	if h.committed != nil {
+		h.committed(ctx, a)
+	}
+}
+
+// --- the statement ---------------------------------------------------------
+
+// The statement is assembled from the members that are present, in the order
+// the entity declares them, and every value is an argument: the text of the two
+// cases below is the whole contract.
+func TestArticleUpdate_SQLText(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+	ctx := context.Background()
+	id := mustUUID(t, updArticleID)
+
+	t.Run("one member with an If-Match", func(t *testing.T) {
+		rec := &recordingDB{Inner: c}
+		if _, err := (&ArticleStore{DB: rec}).Update(ctx, id, updTitle("New title"), ptr(int32(1))); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		want := []recordedQuery{{
+			SQL:  `UPDATE "articles" SET "title" = $1, "version" = "version" + 1 WHERE "id" = $2 AND "version" = $3 RETURNING ` + updArticleCols,
+			Args: []any{"New title", id, int32(1)},
+		}}
+		assertUpdateQueries(t, rec.Queries, want)
+	})
+
+	t.Run("two members, one of them null, no If-Match", func(t *testing.T) {
+		rec := &recordingDB{Inner: c}
+		in := updTitle("Newer title")
+		in.Body.SetNull()
+		if _, err := (&ArticleStore{DB: rec}).Update(ctx, id, in, nil); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		want := []recordedQuery{{
+			SQL:  `UPDATE "articles" SET "title" = $1, "body" = $2, "version" = "version" + 1 WHERE "id" = $3 RETURNING ` + updArticleCols,
+			Args: []any{"Newer title", nil, id},
+		}}
+		assertUpdateQueries(t, rec.Queries, want)
+	})
+
+	t.Run("members are written in declaration order, not in the order they were set", func(t *testing.T) {
+		rec := &recordingDB{Inner: c}
+		in := &model.ArticleUpdateInput{}
+		in.AuthorID.SetNull()
+		in.Views.Set(5)
+		in.Title.Set("Ordered")
+		if _, err := (&ArticleStore{DB: rec}).Update(ctx, id, in, nil); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		want := []recordedQuery{{
+			SQL:  `UPDATE "articles" SET "title" = $1, "views" = $2, "author_id" = $3, "version" = "version" + 1 WHERE "id" = $4 RETURNING ` + updArticleCols,
+			Args: []any{"Ordered", int32(5), nil, id},
+		}}
+		assertUpdateQueries(t, rec.Queries, want)
+	})
+}
+
+// assertUpdateQueries compares the statements a recordingDB saw with want: the
+// text and the arguments, whole. The deadline is the one thing left out, which
+// TestArticleUpdate_TimeoutApplied pins on its own.
+func assertUpdateQueries(t *testing.T, got, want []recordedQuery) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%d statements were sent, want %d: %+v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i].SQL != want[i].SQL {
+			t.Errorf("statement %d is\n%s\nwant\n%s", i, got[i].SQL, want[i].SQL)
+		}
+		if !reflect.DeepEqual(got[i].Args, want[i].Args) {
+			t.Errorf("statement %d's arguments are %#v, want %#v", i, got[i].Args, want[i].Args)
+		}
+	}
+}
+
+// Every statement the store sends runs under the 5 s bound that covers the
+// whole transaction (spec §6.8).
+func TestArticleUpdate_TimeoutApplied(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+	rec := &recordingDB{Inner: c}
+
+	before := time.Now()
+	if _, err := (&ArticleStore{DB: rec}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("T"), nil); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	after := time.Now()
+	if len(rec.Queries) != 1 {
+		t.Fatalf("%d statements were sent, want 1", len(rec.Queries))
+	}
+	// The bound is set when the call begins, so it lies between the two clocks
+	// read around the call, each plus five seconds.
+	if d := rec.Queries[0].Deadline; d.Before(before.Add(5*time.Second)) || d.After(after.Add(5*time.Second)) {
+		t.Errorf("the statement's deadline is %v, want it 5s after a time in [%v, %v]", d, before, after)
+	}
+}
+
+// --- what is written and what is returned ----------------------------------
+
+// A patch that sets every member the update input has: each is written to its
+// column, the row is returned as the database holds it, and the version moved
+// by one.
+func TestArticleUpdate_EveryMember(t *testing.T) {
+	requireNonUTCLocal(t)
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 4)
+	ctx := context.Background()
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, updAuthorID); err != nil {
+		t.Fatalf("inserting the author: %v", err)
+	}
+
+	in := &model.ArticleUpdateInput{}
+	in.Title.Set("Every member")
+	in.Body.Set("A body")
+	in.Summary.Set("A summary")
+	in.Status.Set(model.ArticleStatusPublished)
+	in.Slug.Set("every-member")
+	in.Views.Set(11)
+	in.Rank.Set(9000000000)
+	in.Score.Set(1.5)
+	in.Price.Set(pgtype.Numeric{Int: big.NewInt(314), Exp: -2, Valid: true})
+	in.Featured.Set(true)
+	in.Lang.Set("de")
+	in.Visibility.Set(model.ArticleVisibilityPrivate)
+	// A hook sets a readonly member through Optional's Set. Seven hundred and
+	// eighty-nine thousand one hundred and twenty-three microseconds is all
+	// that survives: pgx truncates the rest of these nanoseconds on the way to
+	// the server, which is why Update returns the row the database holds and
+	// not the value it was given.
+	in.CreatedAt.Set(time.Date(2026, 3, 4, 5, 6, 7, 789123456, time.FixedZone("UTC+1", 3600)))
+	// 23:30 at UTC-5 is already the next day in UTC: a date column receives
+	// the UTC calendar day of the instant (plan B.11).
+	in.DueOn.Set(time.Date(2026, 1, 2, 23, 30, 0, 0, time.FixedZone("UTC-5", -5*3600)))
+	in.Metadata.Set(json.RawMessage(`{"a":1}`))
+	in.AuthorID.Set(mustUUID(t, updAuthorID))
+
+	got, err := (&ArticleStore{DB: c}).Update(ctx, mustUUID(t, updArticleID), in, ptr(int32(4)))
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+
+	want := &model.Article{
+		ID:         mustUUID(t, updArticleID),
+		Title:      "Every member",
+		Body:       ptr("A body"),
+		Summary:    ptr("A summary"),
+		Status:     model.ArticleStatusPublished,
+		Slug:       ptr("every-member"),
+		Views:      11,
+		Rank:       ptr(int64(9000000000)),
+		Score:      ptr(1.5),
+		Price:      &pgtype.Numeric{Int: big.NewInt(314), Exp: -2, Valid: true},
+		Featured:   true,
+		Lang:       "de",
+		Visibility: model.ArticleVisibilityPrivate,
+		CreatedAt:  time.Date(2026, 3, 4, 4, 6, 7, 789123000, time.UTC),
+		DueOn:      ptr(time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)),
+		Metadata:   ptr(json.RawMessage(`{"a": 1}`)),
+		AuthorID:   ptr(mustUUID(t, updAuthorID)),
+		Version:    5,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Update returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+	if got.CreatedAt.Location() != time.UTC {
+		t.Errorf("CreatedAt is in %v, want UTC", got.CreatedAt.Location())
+	}
+	if !reflect.DeepEqual(updReadArticle(t, c), want) {
+		t.Errorf("the row in the database is\n%s\nwant\n%s", asJSON(updReadArticle(t, c)), asJSON(want))
+	}
+}
+
+// An absent member leaves its column alone, and only the one that was sent
+// changes.
+func TestArticleUpdate_AbsentMembersAreUntouched(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+	if _, err := c.Exec(ctx, `INSERT INTO articles (id, title, body, status, views, featured, created_at, version)
+		VALUES ($1, 'Before', 'Keep me', 'draft', 3, true, '2026-01-02 03:04:05+00', 1)`, updArticleID); err != nil {
+		t.Fatalf("seeding the article: %v", err)
+	}
+
+	got, err := (&ArticleStore{DB: c}).Update(ctx, mustUUID(t, updArticleID), updTitle("After"), nil)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	want := &model.Article{
+		ID:         mustUUID(t, updArticleID),
+		Title:      "After",
+		Body:       ptr("Keep me"),
+		Status:     model.ArticleStatusDraft,
+		Views:      3,
+		Featured:   true,
+		Lang:       "en",
+		Visibility: model.ArticleVisibilityPublic,
+		CreatedAt:  time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		Version:    2,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Update returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+}
+
+// An explicit null writes NULL; the member that was never sent does not.
+func TestArticleUpdate_ExplicitNullWritesNull(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+	if _, err := c.Exec(ctx, `INSERT INTO articles (id, title, body, summary, status, views, featured, created_at, version)
+		VALUES ($1, 'T', 'Body', 'Summary', 'draft', 0, false, '2026-01-02 03:04:05+00', 1)`, updArticleID); err != nil {
+		t.Fatalf("seeding the article: %v", err)
+	}
+
+	in := &model.ArticleUpdateInput{}
+	in.Body.SetNull()
+	got, err := (&ArticleStore{DB: c}).Update(ctx, mustUUID(t, updArticleID), in, nil)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got.Body != nil {
+		t.Errorf("Body is %q after an explicit null, want NULL", *got.Body)
+	}
+	if got.Summary == nil || *got.Summary != "Summary" {
+		t.Errorf("Summary is %v, want it untouched (\"Summary\")", got.Summary)
+	}
+}
+
+// BeforeUpdate runs before the columns are chosen, so a member it sets -- here
+// the readonly one a client cannot send -- is written (spec §6.5).
+func TestArticleUpdate_HookSetsReadonly(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+	h := &updateArticleHooks{before: func(_ context.Context, _ pgx.Tx, in *model.ArticleUpdateInput) error {
+		in.Slug.Set("x")
+		return nil
+	}}
+
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("Hooked"), nil)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got.Slug == nil || *got.Slug != "x" {
+		t.Errorf("Slug is %v, want \"x\"", got.Slug)
+	}
+	if read := updReadArticle(t, c); read.Slug == nil || *read.Slug != "x" {
+		t.Errorf("the row's slug is %v, want \"x\"", read.Slug)
+	}
+}
+
+// --- If-Match and the version ----------------------------------------------
+
+func TestArticleUpdate_StaleIfMatch(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+
+	_, err := (&ArticleStore{DB: c}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("Lost"), ptr(int32(2)))
+	if !errors.Is(err, ErrVersionConflict) || err.Error() != "article update: version conflict" {
+		t.Errorf("Update error = %v, want %q wrapping ErrVersionConflict", err, "article update: version conflict")
+	}
+	got := updReadArticle(t, c)
+	if got.Title != updArticleSeedTitle || got.Version != 1 {
+		t.Errorf("the row is (%q, version %d) after a refused update, want (%q, version 1)", got.Title, got.Version, updArticleSeedTitle)
+	}
+}
+
+func TestArticleUpdate_MatchingIfMatchBumpsTheVersion(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 7)
+
+	got, err := (&ArticleStore{DB: c}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("Won"), ptr(int32(7)))
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got.Version != 8 || got.Title != "Won" {
+		t.Errorf("Update returned (%q, version %d), want (\"Won\", version 8)", got.Title, got.Version)
+	}
+}
+
+// `If-Match: *` is no precondition: nil matches whatever version the row has.
+func TestArticleUpdate_IfMatchStar(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 41)
+
+	got, err := (&ArticleStore{DB: c}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("Any version"), nil)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got.Version != 42 {
+		t.Errorf("version is %d, want 42", got.Version)
+	}
+}
+
+// A row that is not there is a conflict when the caller named a version (the
+// statement cannot tell it from a row that moved on) and not found when it did
+// not (plan B.6); the same for an entity with no version at all.
+func TestArticleUpdate_MissingRow(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+	missing := mustUUID(t, updMissingID)
+
+	_, err := (&ArticleStore{DB: c}).Update(ctx, missing, updTitle("x"), ptr(int32(1)))
+	if !errors.Is(err, ErrVersionConflict) || err.Error() != "article update: version conflict" {
+		t.Errorf("with an If-Match, error = %v, want %q wrapping ErrVersionConflict", err, "article update: version conflict")
+	}
+
+	_, err = (&ArticleStore{DB: c}).Update(ctx, missing, updTitle("x"), nil)
+	if !errors.Is(err, ErrNotFound) || err.Error() != "article update: not found" {
+		t.Errorf("without an If-Match, error = %v, want %q wrapping ErrNotFound", err, "article update: not found")
+	}
+
+	in := &model.UserUpdateInput{}
+	in.Email.Set("nobody@example.com")
+	_, err = (&UserStore{DB: c}).Update(ctx, missing, in)
+	if !errors.Is(err, ErrNotFound) || err.Error() != "user update: not found" {
+		t.Errorf("a user, error = %v, want %q wrapping ErrNotFound", err, "user update: not found")
+	}
+}
+
+// Two updates read the same version and race: the row lock is what serialises
+// them, and the loser, once the winner commits, no longer matches its
+// predicate. The first test holds the winner open inside its transaction so
+// that the loser is certain to be waiting on the row.
+func TestArticleUpdate_ConcurrentSameVersion(t *testing.T) {
+	seed := testConn(t)
+	resetTables(t, seed)
+	updSeedArticle(t, seed, 1)
+	id := mustUUID(t, updArticleID)
+
+	updated := make(chan struct{})
+	release := make(chan struct{})
+	winner := &updateArticleHooks{after: func(context.Context, pgx.Tx, *model.Article) error {
+		close(updated)
+		<-release
+		return nil
+	}}
+	winnerDB, loserDB := testConn(t), testConn(t)
+	winnerErr := make(chan error, 1)
+	go func() {
+		_, err := (&ArticleStore{DB: winnerDB, Hooks: winner}).Update(context.Background(), id, updTitle("winner"), ptr(int32(1)))
+		winnerErr <- err
+	}()
+	select {
+	case <-updated:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first update never reached AfterUpdate")
+	}
+
+	loserErr := make(chan error, 1)
+	go func() {
+		_, err := (&ArticleStore{DB: loserDB}).Update(context.Background(), id, updTitle("loser"), ptr(int32(1)))
+		loserErr <- err
+	}()
+	select {
+	case err := <-loserErr:
+		t.Fatalf("the second update returned (%v) while the first held the row's lock", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+
+	if err := <-winnerErr; err != nil {
+		t.Errorf("the first update failed: %v", err)
+	}
+	err := <-loserErr
+	if !errors.Is(err, ErrVersionConflict) {
+		t.Errorf("the second update's error is %v, want one wrapping ErrVersionConflict", err)
+	}
+	got := updReadArticle(t, seed)
+	if got.Title != "winner" || got.Version != 2 {
+		t.Errorf("the row is (%q, version %d), want (\"winner\", version 2)", got.Title, got.Version)
+	}
+}
+
+// Many updates at once, all with the version they read: exactly one wins.
+func TestArticleUpdate_ConcurrentSameVersionRace(t *testing.T) {
+	const workers = 8
+	seed := testConn(t)
+	resetTables(t, seed)
+	updSeedArticle(t, seed, 1)
+	id := mustUUID(t, updArticleID)
+
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	var ready, done sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		store := &ArticleStore{DB: testConn(t)}
+		ready.Add(1)
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			ready.Done()
+			<-start
+			_, err := store.Update(context.Background(), id, updTitle("racer"), ptr(int32(1)))
+			errs <- err
+		}()
+	}
+	ready.Wait()
+	close(start)
+	done.Wait()
+	close(errs)
+
+	wins, conflicts := 0, 0
+	for err := range errs {
+		switch {
+		case err == nil:
+			wins++
+		case errors.Is(err, ErrVersionConflict):
+			conflicts++
+		default:
+			t.Errorf("an update failed with %v, want success or ErrVersionConflict", err)
+		}
+	}
+	if wins != 1 || conflicts != workers-1 {
+		t.Errorf("%d updates won and %d conflicted, want 1 and %d", wins, conflicts, workers-1)
+	}
+	if got := updReadArticle(t, seed); got.Version != 2 {
+		t.Errorf("version is %d after the race, want 2", got.Version)
+	}
+}
+
+// --- the empty PATCH -------------------------------------------------------
+
+// A PATCH that sets nothing locks the row and returns it: the statement is a
+// SELECT ... FOR UPDATE, the version does not move, and the hooks run.
+func TestArticleUpdate_EmptyPatchKeepsVersion(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 3)
+	id := mustUUID(t, updArticleID)
+	rec := &recordingDB{Inner: c}
+	h := &updateArticleHooks{}
+
+	got, err := (&ArticleStore{DB: rec, Hooks: h}).Update(context.Background(), id, &model.ArticleUpdateInput{}, ptr(int32(3)))
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got.Version != 3 || got.Title != updArticleSeedTitle {
+		t.Errorf("Update returned (%q, version %d), want (%q, version 3)", got.Title, got.Version, updArticleSeedTitle)
+	}
+	assertUpdateQueries(t, rec.Queries, []recordedQuery{{
+		SQL:  `SELECT ` + updArticleCols + ` FROM "articles" WHERE "id" = $1 AND "version" = $2 FOR UPDATE`,
+		Args: []any{id, int32(3)},
+	}})
+	if want := []string{"BeforeUpdate", "AfterUpdate", "AfterUpdateCommitted"}; !reflect.DeepEqual(h.events, want) {
+		t.Errorf("hooks ran %v, want %v", h.events, want)
+	}
+	if read := updReadArticle(t, c); read.Version != 3 {
+		t.Errorf("the stored version is %d, want 3", read.Version)
+	}
+}
+
+// Without an If-Match the empty PATCH's statement has no version predicate.
+func TestArticleUpdate_EmptyPatchWithoutIfMatch(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 3)
+	id := mustUUID(t, updArticleID)
+	rec := &recordingDB{Inner: c}
+
+	if _, err := (&ArticleStore{DB: rec}).Update(context.Background(), id, &model.ArticleUpdateInput{}, nil); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	assertUpdateQueries(t, rec.Queries, []recordedQuery{{
+		SQL:  `SELECT ` + updArticleCols + ` FROM "articles" WHERE "id" = $1 FOR UPDATE`,
+		Args: []any{id},
+	}})
+}
+
+// An empty PATCH still checks its precondition: it must not confirm a stale
+// ETag.
+func TestArticleUpdate_EmptyPatchStaleIfMatch(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 3)
+	h := &updateArticleHooks{}
+
+	_, err := (&ArticleStore{DB: c, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), &model.ArticleUpdateInput{}, ptr(int32(2)))
+	if !errors.Is(err, ErrVersionConflict) || err.Error() != "article update: version conflict" {
+		t.Errorf("Update error = %v, want %q wrapping ErrVersionConflict", err, "article update: version conflict")
+	}
+	if want := []string{"BeforeUpdate"}; !reflect.DeepEqual(h.events, want) {
+		t.Errorf("hooks ran %v, want %v", h.events, want)
+	}
+}
+
+// An empty PATCH on a row that is not there is a 404 without an If-Match.
+func TestArticleUpdate_EmptyPatchMissingRow(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+
+	_, err := (&ArticleStore{DB: c}).Update(context.Background(), mustUUID(t, updMissingID), &model.ArticleUpdateInput{}, nil)
+	if !errors.Is(err, ErrNotFound) || err.Error() != "article update: not found" {
+		t.Errorf("Update error = %v, want %q wrapping ErrNotFound", err, "article update: not found")
+	}
+}
+
+// A patch that is empty on the wire but that BeforeUpdate fills is not empty:
+// whether there is a SET list is decided after the hook.
+func TestArticleUpdate_HookFillsAnEmptyPatch(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+	h := &updateArticleHooks{before: func(_ context.Context, _ pgx.Tx, in *model.ArticleUpdateInput) error {
+		in.Title.Set("Set by the hook")
+		return nil
+	}}
+
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), &model.ArticleUpdateInput{}, nil)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got.Title != "Set by the hook" || got.Version != 2 {
+		t.Errorf("Update returned (%q, version %d), want (\"Set by the hook\", version 2)", got.Title, got.Version)
+	}
+}
+
+// --- the transaction and its hooks -----------------------------------------
+
+func TestArticleUpdate_HookOrderAndRows(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+	h := &updateArticleHooks{}
+
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("Ordered"), nil)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if want := []string{"BeforeUpdate", "AfterUpdate", "AfterUpdateCommitted"}; !reflect.DeepEqual(h.events, want) {
+		t.Errorf("hooks ran %v, want %v", h.events, want)
+	}
+	// Both after-hooks are given the row as updated, not the one read before.
+	if len(h.seen) != 2 || h.seen[0].Title != "Ordered" || h.seen[0].Version != 2 || h.seen[1].Title != "Ordered" || h.seen[1].Version != 2 {
+		t.Errorf("the after-hooks saw %s, want the updated row twice", asJSON(h.seen))
+	}
+	if got.Title != "Ordered" || got.Version != 2 {
+		t.Errorf("Update returned (%q, version %d), want (\"Ordered\", version 2)", got.Title, got.Version)
+	}
+}
+
+// BeforeUpdate and AfterUpdate run in the one transaction the update commits:
+// a statement the first runs through tx is rolled back with everything else
+// when the second fails, and the failure comes back as the hook gave it.
+func TestArticleUpdate_AfterUpdateErrorRollsBack(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+	hookErr := hooks.NewValidationError("no", map[string]string{"title": "refused"})
+	h := &updateArticleHooks{
+		before: func(ctx context.Context, tx pgx.Tx, _ *model.ArticleUpdateInput) error {
+			_, err := tx.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'tx@example.com', 'tx')`, updUserID)
+			return err
+		},
+		after: func(context.Context, pgx.Tx, *model.Article) error { return hookErr },
+	}
+
+	_, err := (&ArticleStore{DB: c, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("Rolled back"), nil)
+	var he *hooks.Error
+	if !errors.As(err, &he) || he != hookErr {
+		t.Fatalf("Update error = %v, want the hook's own *hooks.Error", err)
+	}
+	if want := "article update: " + hookErr.Error(); err.Error() != want {
+		t.Errorf("Update error = %q, want %q", err.Error(), want)
+	}
+	if got := updReadArticle(t, c); got.Title != updArticleSeedTitle || got.Version != 1 {
+		t.Errorf("the row is (%q, version %d), want it untouched", got.Title, got.Version)
+	}
+	var users int
+	if err := c.QueryRow(context.Background(), `SELECT count(*) FROM users`).Scan(&users); err != nil {
+		t.Fatalf("counting users: %v", err)
+	}
+	if users != 0 {
+		t.Errorf("%d users exist, want 0: the hook's insert was committed", users)
+	}
+	if want := []string{"BeforeUpdate", "AfterUpdate"}; !reflect.DeepEqual(h.events, want) {
+		t.Errorf("hooks ran %v, want %v (AfterUpdateCommitted must not run)", h.events, want)
+	}
+}
+
+// A BeforeUpdate that refuses stops before any statement is sent.
+func TestArticleUpdate_BeforeUpdateErrorSendsNothing(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+	rec := &recordingDB{Inner: c}
+	hookErr := &hooks.Error{Status: 403, Code: "forbidden", Message: "not yours"}
+	h := &updateArticleHooks{before: func(context.Context, pgx.Tx, *model.ArticleUpdateInput) error { return hookErr }}
+
+	_, err := (&ArticleStore{DB: rec, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("x"), nil)
+	var he *hooks.Error
+	if !errors.As(err, &he) || he != hookErr {
+		t.Errorf("Update error = %v, want the hook's own *hooks.Error", err)
+	}
+	if len(rec.Queries) != 0 {
+		t.Errorf("%d statements were sent, want none: %+v", len(rec.Queries), rec.Queries)
+	}
+}
+
+// AfterUpdateCommitted runs after the commit with the caller's own context,
+// not the one the store bounded, and the row it is given is already durable.
+func TestArticleUpdate_CommittedHookContext(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+	type key struct{}
+	var inTx, committedDeadline bool
+	var committedValue any
+	var visible string
+	other := testConn(t)
+	h := &updateArticleHooks{
+		before: func(ctx context.Context, _ pgx.Tx, _ *model.ArticleUpdateInput) error {
+			_, inTx = ctx.Deadline()
+			return nil
+		},
+		committed: func(ctx context.Context, _ *model.Article) {
+			_, committedDeadline = ctx.Deadline()
+			committedValue = ctx.Value(key{})
+			// Read through another connection: the commit has happened.
+			_ = other.QueryRow(context.Background(), `SELECT title FROM articles WHERE id = $1`, updArticleID).Scan(&visible)
+		},
+	}
+
+	ctx := context.WithValue(context.Background(), key{}, "caller")
+	if _, err := (&ArticleStore{DB: c, Hooks: h}).Update(ctx, mustUUID(t, updArticleID), updTitle("Durable"), nil); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if !inTx {
+		t.Error("BeforeUpdate's context has no deadline, want the store's 5 s bound")
+	}
+	if committedDeadline {
+		t.Error("AfterUpdateCommitted's context has a deadline, want the caller's own context")
+	}
+	if committedValue != "caller" {
+		t.Errorf("AfterUpdateCommitted's context carries %v, want the caller's value", committedValue)
+	}
+	if visible != "Durable" {
+		t.Errorf("another connection read %q in AfterUpdateCommitted, want \"Durable\"", visible)
+	}
+}
+
+// A panic in AfterUpdateCommitted comes after the commit: it must not reach the
+// caller, who would take the update for a failure and send it again.
+func TestArticleUpdate_CommittedHookPanicIsRecovered(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+	h := &updateArticleHooks{committed: func(context.Context, *model.Article) { panic("boom") }}
+
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("Committed"), nil)
+	if err != nil {
+		t.Fatalf("Update returned %v after a panic past the commit, want the row", err)
+	}
+	if got.Title != "Committed" || got.Version != 2 {
+		t.Errorf("Update returned (%q, version %d), want (\"Committed\", version 2)", got.Title, got.Version)
+	}
+}
+
+// The hook is handed a copy: whatever it does to it, the caller gets the row
+// the database returned.
+func TestArticleUpdate_CommittedHookCannotChangeTheResult(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+	h := &updateArticleHooks{committed: func(_ context.Context, a *model.Article) { a.Title = "tampered" }}
+
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("Real"), nil)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if got.Title != "Real" {
+		t.Errorf("Update returned title %q, want \"Real\"", got.Title)
+	}
+}
+
+// --- errors ----------------------------------------------------------------
+
+func TestArticleUpdate_NilInputAndNilDB(t *testing.T) {
+	ctx := context.Background()
+	id := mustUUID(t, updArticleID)
+
+	_, err := (&ArticleStore{DB: failingDB{t}}).Update(ctx, id, nil, nil)
+	if err == nil || err.Error() != "article update: nil input" {
+		t.Errorf("a nil input gave %v, want %q", err, "article update: nil input")
+	}
+	_, err = (&ArticleStore{}).Update(ctx, id, updTitle("x"), nil)
+	if err == nil || err.Error() != "article store: nil DB" {
+		t.Errorf("a nil DB gave %v, want %q", err, "article store: nil DB")
+	}
+}
+
+// A value the database refuses as data is ErrInvalidValue and not a 500, and
+// the transaction is rolled back.
+func TestArticleUpdate_InvalidValue(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+
+	_, err := (&ArticleStore{DB: c}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("a\x00b"), nil)
+	if !errors.Is(err, ErrInvalidValue) {
+		t.Fatalf("Update error = %v, want one wrapping ErrInvalidValue", err)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "22021" {
+		t.Errorf("the wrapped driver error is %v, want SQLSTATE 22021", pgErr)
+	}
+	if got := updReadArticle(t, c); got.Title != updArticleSeedTitle || got.Version != 1 {
+		t.Errorf("the row is (%q, version %d), want it untouched", got.Title, got.Version)
+	}
+}
+
+// A foreign key that points nowhere is a conflict, and the row is unchanged.
+func TestArticleUpdate_ForeignKeyConflict(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+
+	in := &model.ArticleUpdateInput{}
+	in.AuthorID.Set(mustUUID(t, updMissingID))
+	_, err := (&ArticleStore{DB: c}).Update(context.Background(), mustUUID(t, updArticleID), in, nil)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("Update error = %v, want one wrapping ErrConflict", err)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+		t.Errorf("the wrapped driver error is %v, want SQLSTATE 23503", pgErr)
+	}
+	if got := updReadArticle(t, c); got.AuthorID != nil || got.Version != 1 {
+		t.Errorf("the row is (author %v, version %d), want it untouched", got.AuthorID, got.Version)
+	}
+}
+
+// --- an entity with no version ---------------------------------------------
+
+func TestUserUpdate_SQLTextHasNoVersion(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, updUserID); err != nil {
+		t.Fatalf("seeding the user: %v", err)
+	}
+	id := mustUUID(t, updUserID)
+	rec := &recordingDB{Inner: c}
+
+	in := &model.UserUpdateInput{}
+	in.Email.Set("grace@example.com")
+	got, err := (&UserStore{DB: rec}).Update(ctx, id, in)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	assertUpdateQueries(t, rec.Queries, []recordedQuery{{
+		SQL:  `UPDATE "users" SET "email" = $1 WHERE "id" = $2 RETURNING "id", "email", "handle"`,
+		Args: []any{"grace@example.com", id},
+	}})
+	// handle is immutable: the update input has no member for it, and it is
+	// what it was.
+	want := &model.User{ID: id, Email: "grace@example.com", Handle: "ada"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Update returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+}
+
+func TestUserUpdate_EmptyPatchHasNoVersionPredicate(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, updUserID); err != nil {
+		t.Fatalf("seeding the user: %v", err)
+	}
+	id := mustUUID(t, updUserID)
+	rec := &recordingDB{Inner: c}
+
+	got, err := (&UserStore{DB: rec}).Update(ctx, id, &model.UserUpdateInput{})
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	assertUpdateQueries(t, rec.Queries, []recordedQuery{{
+		SQL:  `SELECT "id", "email", "handle" FROM "users" WHERE "id" = $1 FOR UPDATE`,
+		Args: []any{id},
+	}})
+	if want := (&model.User{ID: id, Email: "ada@example.com", Handle: "ada"}); !reflect.DeepEqual(got, want) {
+		t.Errorf("Update returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+}
+
+func TestUserUpdate_UniqueConflict(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada'), ($2, 'grace@example.com', 'grace')`, updUserID, updUserID2); err != nil {
+		t.Fatalf("seeding the users: %v", err)
+	}
+
+	in := &model.UserUpdateInput{}
+	in.Email.Set("ada@example.com")
+	_, err := (&UserStore{DB: c}).Update(ctx, mustUUID(t, updUserID2), in)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("Update error = %v, want one wrapping ErrConflict", err)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+		t.Errorf("the wrapped driver error is %v, want SQLSTATE 23505", pgErr)
+	}
+	var email string
+	if err := c.QueryRow(ctx, `SELECT email FROM users WHERE id = $1`, updUserID2).Scan(&email); err != nil || email != "grace@example.com" {
+		t.Errorf("the second user's email is %q (%v), want it untouched", email, err)
+	}
+}
