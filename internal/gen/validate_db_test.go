@@ -37,7 +37,7 @@ import (
 
 func main() {
 	for _, name := range os.Args[1:] {
-		body, err := json.Marshal(map[string]string{"name": name, "status": "draft"})
+		body, err := json.Marshal(map[string]string{"name": name, "status": "draft", "code": "c"})
 		if err != nil {
 			panic(err)
 		}
@@ -143,7 +143,7 @@ func TestGeneratedValidate_MaxAgreesWithPostgres(t *testing.T) {
 
 	for i, c := range cases {
 		_, err := conn.Exec(ctx,
-			`INSERT INTO widgets (id, name, status, category) VALUES (gen_random_uuid(), $1, 'draft', 'general')`, c.name)
+			`INSERT INTO widgets (id, name, status, category, code, label, mode) VALUES (gen_random_uuid(), $1, 'draft', 'general', 'c', 'x', 'auto')`, c.name)
 		var db string
 		var pgErr *pgconn.PgError
 		switch {

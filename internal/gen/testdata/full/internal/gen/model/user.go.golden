@@ -13,8 +13,9 @@ import (
 // no field is omitempty -- a NULL column must serialise as null rather than
 // vanish from the object (spec §6.9.2).
 type User struct {
-	ID    pgtype.UUID `json:"id"`
-	Email string      `json:"email"`
+	ID     pgtype.UUID `json:"id"`
+	Email  string      `json:"email"`
+	Handle string      `json:"handle"`
 }
 
 // UserCreateInput is the generated request body for User's create
@@ -29,7 +30,8 @@ type User struct {
 // an inbound key for it -- but a hook may still set it through Optional[T]'s
 // Set/SetNull (spec §6.5, "off the wire, not out of the struct").
 type UserCreateInput struct {
-	Email Optional[string] `json:"email"`
+	Email  Optional[string] `json:"email"`
+	Handle Optional[string] `json:"handle"`
 }
 
 // Validate reports whether in satisfies spec §6.5's "Question 2"
@@ -44,6 +46,10 @@ func (in *UserCreateInput) Validate() error {
 
 	if !in.Email.Present() || in.Email.IsNull() {
 		fields["email"] = "required"
+	}
+
+	if !in.Handle.Present() || in.Handle.IsNull() {
+		fields["handle"] = "required"
 	}
 	if len(fields) != 0 {
 		return &ValidationError{Fields: fields}

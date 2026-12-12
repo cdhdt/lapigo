@@ -24,6 +24,15 @@ import (
 //     supplies it), but the column is still NOT NULL, so an explicit null
 //     must still be rejected (spec §3.1, §6.5's "default: means supplied at
 //     insert, not never settable").
+//   - code: required AND immutable -- mandatory on CreateInput, absent
+//     from UpdateInput altogether (spec §6.5's UpdateInputPresence row for
+//     immutable). The one shape on which the two accessors give different
+//     answers, so the one that tells createValidateMembers asking
+//     UpdateInputPresence from asking CreateInputPresence.
+//   - label: required with a default, max: 4 -- NullCheck (null rejected, the
+//     default supplies absence) AND a length check: the value check in the
+//     null-rejecting branch.
+//   - mode: required enum with a default -- NullCheck AND an enum check.
 //   - note: optional (nullable), max: 3 -- a length check with no
 //     mandatory or null-rejection test at all: null is a legitimate value.
 //   - body: optional (nullable), no max, not enum -- nothing to check,
@@ -33,14 +42,15 @@ import (
 //     (spec §6.5's decode-Validate-transaction-BeforeX order).
 //   - id: pk, version: the version column -- both Absent.
 //
-// The same Fields slice is reused for CreateInput and UpdateInput: nothing
-// here is immutable, so both input types project the same visible set, and
-// the only difference the two accessors must produce is IsCreate (spec
-// §6.5's differing "missing" test) and the entity's HasCreate/HasUpdate
-// gating, which is plan.go's concern, not this function's.
+// The same Fields slice is reused for CreateInput and UpdateInput. They
+// project the same visible set except for code, which is immutable, so
+// beyond that the differences the two accessors must produce are IsCreate
+// (spec §6.5's differing "missing" test) and the entity's HasCreate/
+// HasUpdate gating, which is plan.go's concern, not this function's.
 func widgetEntityForValidateTests() *ir.Entity {
 	maxName := 5
 	maxNote := 3
+	maxLabel := 4
 	return &ir.Entity{
 		Name:   "widget",
 		GoName: "Widget",
@@ -57,6 +67,16 @@ func widgetEntityForValidateTests() *ir.Entity {
 			},
 			{Name: at("category"), GoName: "Category", Column: "category", Type: ir.FieldTypeString, Nullable: false,
 				Default: &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: "general"}},
+			{Name: at("code"), GoName: "Code", Column: "code", Type: ir.FieldTypeString, Nullable: false, Immutable: true},
+			{Name: at("label"), GoName: "Label", Column: "label", Type: ir.FieldTypeString, Nullable: false, Max: &maxLabel,
+				Default: &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: "x"}},
+			{Name: at("mode"), GoName: "Mode", Column: "mode", Type: ir.FieldTypeEnum, Nullable: false,
+				EnumGoType: "WidgetMode",
+				EnumValues: []ir.EnumValue{
+					{Name: at("auto"), GoName: "Auto"},
+					{Name: at("manual"), GoName: "Manual"},
+				},
+				Default: &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: "auto"}},
 			{Name: at("note"), GoName: "Note", Column: "note", Type: ir.FieldTypeString, Nullable: true, Max: &maxNote},
 			{Name: at("body"), GoName: "Body", Column: "body", Type: ir.FieldTypeText, Nullable: true},
 			{Name: at("slug"), GoName: "Slug", Column: "slug", Type: ir.FieldTypeString, ReadOnly: true, Nullable: true},
@@ -92,6 +112,22 @@ func TestCreateValidateMembers(t *testing.T) {
 			GoName: "Category", Column: "category", IsCreate: true, Mandatory: false, NullCheck: true,
 		},
 		{
+			GoName: "Code", Column: "code", IsCreate: true, Mandatory: true,
+		},
+		{
+			GoName: "Label", Column: "label", IsCreate: true, Mandatory: false, NullCheck: true,
+			HasMax: true, Max: 4, MaxMessage: "must be at most 4 characters",
+		},
+		{
+			GoName: "Mode", Column: "mode", IsCreate: true, Mandatory: false, NullCheck: true,
+			IsEnum: true, EnumGoType: "WidgetMode",
+			EnumValues: []ir.EnumValue{
+				{Name: at("auto"), GoName: "Auto"},
+				{Name: at("manual"), GoName: "Manual"},
+			},
+			EnumMessage: "must be one of: auto, manual",
+		},
+		{
 			GoName: "Note", Column: "note", IsCreate: true, Mandatory: false, NullCheck: false,
 			HasMax: true, Max: 3, MaxMessage: "must be at most 3 characters",
 		},
@@ -102,11 +138,11 @@ func TestCreateValidateMembers(t *testing.T) {
 	}
 }
 
-// TestUpdateValidateMembers pins the same matrix for UpdateInput, whose only
-// difference from Create's is IsCreate -- the "missing" test's shape, spec
+// TestUpdateValidateMembers pins the same matrix for UpdateInput, whose
+// differences from Create's are IsCreate -- the "missing" test's shape, spec
 // §6.5's "!Present() || IsNull() on CreateInput; IsNull() alone on
-// UpdateInput". Nothing in widgetEntityForValidateTests is immutable, so the
-// visible set itself is identical between the two.
+// UpdateInput" -- and the absence of code, which is immutable and therefore
+// has no UpdateInput member to check.
 func TestUpdateValidateMembers(t *testing.T) {
 	got := updateValidateMembers(widgetEntityForValidateTests())
 
@@ -126,6 +162,19 @@ func TestUpdateValidateMembers(t *testing.T) {
 		},
 		{
 			GoName: "Category", Column: "category", IsCreate: false, Mandatory: false, NullCheck: true,
+		},
+		{
+			GoName: "Label", Column: "label", IsCreate: false, Mandatory: false, NullCheck: true,
+			HasMax: true, Max: 4, MaxMessage: "must be at most 4 characters",
+		},
+		{
+			GoName: "Mode", Column: "mode", IsCreate: false, Mandatory: false, NullCheck: true,
+			IsEnum: true, EnumGoType: "WidgetMode",
+			EnumValues: []ir.EnumValue{
+				{Name: at("auto"), GoName: "Auto"},
+				{Name: at("manual"), GoName: "Manual"},
+			},
+			EnumMessage: "must be one of: auto, manual",
 		},
 		{
 			GoName: "Note", Column: "note", IsCreate: false, Mandatory: false, NullCheck: false,
@@ -180,8 +229,13 @@ func TestValidateMembersFor_ExcludesFieldsWithNoCheckAtAll(t *testing.T) {
 //   - category: required with a default -- optional (the default supplies
 //     it at insert), but the column is NOT NULL, so an explicit null must
 //     still be rejected (spec §3.1, §6.5).
-//   - note: exists only so the schema is not suspiciously minimal; not
-//     exercised by name in the transcript.
+//   - code: required AND immutable -- mandatory on create, not a member of
+//     the update input at all.
+//   - label: required with a default, max: 4 -- the null-rejecting branch
+//     must still check the value it is given.
+//   - mode: required enum with a default -- same, for an enum.
+//   - note: optional (nullable), max: 3 -- a length check where a null is a
+//     legitimate value.
 //
 // It is parsed from inline YAML with the real pipeline (parse.Parse,
 // validate.Validate, Schema.Freeze) rather than a testdata/*.yaml fixture,
@@ -198,6 +252,9 @@ func validateRunSchema(t *testing.T) *ir.Schema {
       name:     { type: string, required: true, max: 5 }
       status:   { type: enum, values: [draft, published], required: true }
       category: { type: string, required: true, default: general }
+      code:     { type: string, required: true, immutable: true }
+      label:    { type: string, required: true, default: x, max: 4 }
+      mode:     { type: enum, values: [auto, manual], required: true, default: auto }
       note:     { type: string, max: 3 }
     endpoints: [create, update]
 `
@@ -286,34 +343,74 @@ func decodeUpdate(body string) *model.WidgetUpdateInput {
 
 func main() {
 	check("missing mandatory member",
-		decodeCreate(` + "`" + `{"status":"published"}` + "`" + `),
+		decodeCreate(` + "`" + `{"status":"published","code":"c"}` + "`" + `),
 		"map[name:required]")
 
+	check("missing mandatory member that is required and immutable",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft"}` + "`" + `),
+		"map[code:required]")
+
+	check("explicit null on a mandatory member",
+		decodeCreate(` + "`" + `{"name":null,"status":"draft","code":"c"}` + "`" + `),
+		"map[name:required]")
+
+	check("explicit null on a mandatory enum member",
+		decodeCreate(` + "`" + `{"name":"ok","status":null,"code":"c"}` + "`" + `),
+		"map[status:required]")
+
 	check("over-length string",
-		decodeCreate(` + "`" + `{"name":"toolong","status":"draft"}` + "`" + `),
+		decodeCreate(` + "`" + `{"name":"toolong","status":"draft","code":"c"}` + "`" + `),
 		"map[name:must be at most 5 characters]")
 
 	check("enum value outside the set",
-		decodeCreate(` + "`" + `{"name":"ok","status":"bogus"}` + "`" + `),
+		decodeCreate(` + "`" + `{"name":"ok","status":"bogus","code":"c"}` + "`" + `),
 		"map[status:must be one of: draft, published]")
 
 	check("explicit null on a non-nullable member",
-		decodeCreate(` + "`" + `{"name":"ok","status":"draft","category":null}` + "`" + `),
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","category":null}` + "`" + `),
 		"map[category:must not be null]")
+
+	check("over-length string on a member with a default",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","label":"toolong"}` + "`" + `),
+		"map[label:must be at most 4 characters]")
+
+	check("explicit null on a member with a default and a max",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","label":null}` + "`" + `),
+		"map[label:must not be null]")
+
+	check("enum value outside the set on a member with a default",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","mode":"bogus"}` + "`" + `),
+		"map[mode:must be one of: auto, manual]")
+
+	check("explicit null on a member with a default and an enum",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","mode":null}` + "`" + `),
+		"map[mode:must not be null]")
+
+	check("over-length string on an optional nullable member",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","note":"toolong"}` + "`" + `),
+		"map[note:must be at most 3 characters]")
+
+	check("explicit null on an optional nullable member",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","note":null}` + "`" + `),
+		"")
+
+	check("optional nullable member at its limit",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","note":"abc"}` + "`" + `),
+		"")
 
 	// A max counts characters, not bytes: varchar(n) limits characters
 	// (internal/ddl), and "é" is one character in two bytes. Five é is at the
 	// limit of 5 and must pass; six is over it and must not.
 	check("multi-byte string at the limit",
-		decodeCreate(` + "`" + `{"name":"ééééé","status":"draft"}` + "`" + `),
+		decodeCreate(` + "`" + `{"name":"ééééé","status":"draft","code":"c"}` + "`" + `),
 		"")
 
 	check("multi-byte string over the limit",
-		decodeCreate(` + "`" + `{"name":"éééééé","status":"draft"}` + "`" + `),
+		decodeCreate(` + "`" + `{"name":"éééééé","status":"draft","code":"c"}` + "`" + `),
 		"map[name:must be at most 5 characters]")
 
 	check("fully valid input",
-		decodeCreate(` + "`" + `{"name":"ok","status":"draft"}` + "`" + `),
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","label":"abcd","mode":"manual"}` + "`" + `),
 		"")
 
 	check("update: absence of a mandatory member is unchanged, not an error",
@@ -323,6 +420,46 @@ func main() {
 	check("update: explicit null on a mandatory member is rejected",
 		decodeUpdate(` + "`" + `{"name":null}` + "`" + `),
 		"map[name:required]")
+
+	check("update: explicit null on a mandatory enum member is rejected",
+		decodeUpdate(` + "`" + `{"status":null}` + "`" + `),
+		"map[status:required]")
+
+	check("update: over-length string",
+		decodeUpdate(` + "`" + `{"name":"toolong"}` + "`" + `),
+		"map[name:must be at most 5 characters]")
+
+	check("update: multi-byte string at the limit",
+		decodeUpdate(` + "`" + `{"name":"ééééé"}` + "`" + `),
+		"")
+
+	check("update: enum value outside the set",
+		decodeUpdate(` + "`" + `{"status":"bogus"}` + "`" + `),
+		"map[status:must be one of: draft, published]")
+
+	check("update: explicit null on a non-nullable member",
+		decodeUpdate(` + "`" + `{"category":null}` + "`" + `),
+		"map[category:must not be null]")
+
+	check("update: explicit null on a non-nullable enum member",
+		decodeUpdate(` + "`" + `{"mode":null}` + "`" + `),
+		"map[mode:must not be null]")
+
+	check("update: over-length string on a member with a default",
+		decodeUpdate(` + "`" + `{"label":"toolong"}` + "`" + `),
+		"map[label:must be at most 4 characters]")
+
+	check("update: enum value outside the set on a member with a default",
+		decodeUpdate(` + "`" + `{"mode":"bogus"}` + "`" + `),
+		"map[mode:must be one of: auto, manual]")
+
+	check("update: over-length string on an optional nullable member",
+		decodeUpdate(` + "`" + `{"note":"toolong"}` + "`" + `),
+		"map[note:must be at most 3 characters]")
+
+	check("update: explicit null on an optional nullable member",
+		decodeUpdate(` + "`" + `{"note":null}` + "`" + `),
+		"")
 
 	if !ok {
 		os.Exit(1)
@@ -356,14 +493,34 @@ func TestGeneratedValidate_Runs(t *testing.T) {
 
 	want := strings.Join([]string{
 		"missing mandatory member: ok, Fields = map[name:required]",
+		"missing mandatory member that is required and immutable: ok, Fields = map[code:required]",
+		"explicit null on a mandatory member: ok, Fields = map[name:required]",
+		"explicit null on a mandatory enum member: ok, Fields = map[status:required]",
 		"over-length string: ok, Fields = map[name:must be at most 5 characters]",
 		"enum value outside the set: ok, Fields = map[status:must be one of: draft, published]",
 		"explicit null on a non-nullable member: ok, Fields = map[category:must not be null]",
+		"over-length string on a member with a default: ok, Fields = map[label:must be at most 4 characters]",
+		"explicit null on a member with a default and a max: ok, Fields = map[label:must not be null]",
+		"enum value outside the set on a member with a default: ok, Fields = map[mode:must be one of: auto, manual]",
+		"explicit null on a member with a default and an enum: ok, Fields = map[mode:must not be null]",
+		"over-length string on an optional nullable member: ok, Fields = map[note:must be at most 3 characters]",
+		"explicit null on an optional nullable member: ok, Validate() = nil",
+		"optional nullable member at its limit: ok, Validate() = nil",
 		"multi-byte string at the limit: ok, Validate() = nil",
 		"multi-byte string over the limit: ok, Fields = map[name:must be at most 5 characters]",
 		"fully valid input: ok, Validate() = nil",
 		"update: absence of a mandatory member is unchanged, not an error: ok, Validate() = nil",
 		"update: explicit null on a mandatory member is rejected: ok, Fields = map[name:required]",
+		"update: explicit null on a mandatory enum member is rejected: ok, Fields = map[status:required]",
+		"update: over-length string: ok, Fields = map[name:must be at most 5 characters]",
+		"update: multi-byte string at the limit: ok, Validate() = nil",
+		"update: enum value outside the set: ok, Fields = map[status:must be one of: draft, published]",
+		"update: explicit null on a non-nullable member: ok, Fields = map[category:must not be null]",
+		"update: explicit null on a non-nullable enum member: ok, Fields = map[mode:must not be null]",
+		"update: over-length string on a member with a default: ok, Fields = map[label:must be at most 4 characters]",
+		"update: enum value outside the set on a member with a default: ok, Fields = map[mode:must be one of: auto, manual]",
+		"update: over-length string on an optional nullable member: ok, Fields = map[note:must be at most 3 characters]",
+		"update: explicit null on an optional nullable member: ok, Validate() = nil",
 		"",
 	}, "\n")
 	if string(out) != want {

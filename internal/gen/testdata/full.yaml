@@ -3,6 +3,14 @@
 # also the type-coverage fixture -- every scalar of spec §3.2 appears once,
 # nullable and non-nullable, so the model golden pins the whole Go type
 # mapping and the computed import set in one file.
+#
+# It also holds the three shapes of spec §6.5 that only Validate tells apart
+# and that no other fixture reaches: `required` + `immutable` (user.handle:
+# mandatory on create, no member at all on update), and `required` + `default`
+# carrying a `max:` (article.lang) or an enum (article.visibility), where the
+# explicit-null branch must still check the value it was given; and an optional
+# nullable string with a `max:` (article.summary), where null is legitimate and
+# only the length is checked.
 entities:
   article:
     table: articles
@@ -10,6 +18,7 @@ entities:
       id:         { type: uuid, pk: true }
       title:      { type: string, required: true, max: 200 }
       body:       { type: text }
+      summary:    { type: string, max: 280 }
       status:     { type: enum, values: [draft, in_progress, published], required: true }
       slug:       { type: string, unique: true, readonly: true }
       views:      { type: int, required: true }
@@ -17,6 +26,8 @@ entities:
       score:      { type: float }
       price:      { type: decimal }
       featured:   { type: bool, required: true }
+      lang:       { type: string, required: true, default: en, max: 8 }
+      visibility: { type: enum, values: [public, private], required: true, default: public }
       created_at: { type: timestamp, required: true, default: now, readonly: true }
       due_on:     { type: date }
       metadata:   { type: json }
@@ -29,4 +40,5 @@ entities:
     fields:
       id:    { type: uuid, pk: true }
       email: { type: string, required: true, unique: true }
+      handle: { type: string, required: true, immutable: true }
     endpoints: [list, get, create, update, delete]
