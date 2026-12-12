@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"math/big"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -711,6 +712,80 @@ func TestArticleUpdate_BeforeUpdateErrorSendsNothing(t *testing.T) {
 	}
 	if len(rec.Queries) != 0 {
 		t.Errorf("%d statements were sent, want none: %+v", len(rec.Queries), rec.Queries)
+	}
+}
+
+// A hook runs SQL through the transaction it is given, and the database may
+// refuse it: a unique violation in a write the hook made is a conflict exactly
+// as one in the store's own statement is, not an opaque failure (plan section
+// C: mapWriteError applies to the errors a hook's SQL produces). The hook here
+// returns the driver's error as it got it, which is what a hook that does not
+// think about errors does; the store maps it, in BeforeUpdate's path and in
+// AfterUpdate's, and the transaction is rolled back either way.
+func TestArticleUpdate_HookSQLErrorIsMapped(t *testing.T) {
+	// dupUser inserts a second user with the first one's email.
+	dupUser := func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'twin')`, updUserID2)
+		return err
+	}
+	for _, tc := range []struct {
+		name   string
+		hooks  func() *updateArticleHooks
+		events []string
+	}{
+		{
+			name: "BeforeUpdate",
+			hooks: func() *updateArticleHooks {
+				return &updateArticleHooks{before: func(ctx context.Context, tx pgx.Tx, _ *model.ArticleUpdateInput) error { return dupUser(ctx, tx) }}
+			},
+			events: []string{"BeforeUpdate"},
+		},
+		{
+			name: "AfterUpdate",
+			hooks: func() *updateArticleHooks {
+				return &updateArticleHooks{after: func(ctx context.Context, tx pgx.Tx, _ *model.Article) error { return dupUser(ctx, tx) }}
+			},
+			events: []string{"BeforeUpdate", "AfterUpdate"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testConn(t)
+			resetTables(t, c)
+			ctx := context.Background()
+			updSeedArticle(t, c, 1)
+			if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, updUserID); err != nil {
+				t.Fatalf("seeding the user: %v", err)
+			}
+			h := tc.hooks()
+
+			got, err := (&ArticleStore{DB: c, Hooks: h}).Update(ctx, mustUUID(t, updArticleID), updTitle("Rolled back"), nil)
+			if got != nil {
+				t.Errorf("Update returned %+v alongside an error", got)
+			}
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("Update error = %v, want one wrapping ErrConflict", err)
+			}
+			if !strings.HasPrefix(err.Error(), "article update: conflict: ") {
+				t.Errorf("error text = %q, want it to begin %q", err.Error(), "article update: conflict: ")
+			}
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) {
+				t.Fatalf("Update error = %v, want one carrying the *pgconn.PgError", err)
+			}
+			if pgErr.Code != "23505" || pgErr.ConstraintName != "users_email_key" {
+				t.Errorf("the driver error is (code %q, constraint %q), want (23505, users_email_key)", pgErr.Code, pgErr.ConstraintName)
+			}
+			if !reflect.DeepEqual(h.events, tc.events) {
+				t.Errorf("hooks ran %v, want %v", h.events, tc.events)
+			}
+			if row := updReadArticle(t, c); row.Title != updArticleSeedTitle || row.Version != 1 {
+				t.Errorf("the row is (%q, version %d), want it untouched", row.Title, row.Version)
+			}
+			var users int
+			if err := c.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&users); err != nil || users != 1 {
+				t.Errorf("users holds %d rows (%v), want 1", users, err)
+			}
+		})
 	}
 }
 
