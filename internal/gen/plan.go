@@ -208,7 +208,8 @@ func planModelFile(e *ir.Entity) (OutputFile, error) {
 // answers for both call sites without change.
 //
 // The import set also covers Validate: unicode/utf8 is in it exactly when the
-// file contains a length check (usesRuneCount).
+// file contains a length check (usesRuneCount), strings when it contains a NUL
+// search (usesStrings), and bytes when it walks a json document (usesBytes).
 //
 // It walks Fields, not Relations. A belongsTo produces both an ir.Field --
 // the foreign key scalar, whose Type is rewritten to the target primary
@@ -229,13 +230,20 @@ func modelImports(e *ir.Entity) ([]string, error) {
 		}
 	}
 
-	// unicode/utf8 is not a field type's import: it belongs to Validate's
-	// length check (validate.go), so it is added by asking whether this file
-	// has one, never by looking at a field's type -- a string field with no
-	// `max:`, or one on an entity with no create or update, needs none, and a
-	// surplus import is a file that does not compile.
+	// unicode/utf8, strings and bytes are not a field type's import: they
+	// belong to Validate's length check and NUL search (validate.go), so each
+	// is added by asking whether this file has the check that uses it, never
+	// by looking at a field's type -- a string field with no `max:`, or any
+	// field on an entity with no create or update, needs some of them or none,
+	// and a surplus import is a file that does not compile.
 	if usesRuneCount(e) {
 		seen["unicode/utf8"] = true
+	}
+	if usesStrings(e) {
+		seen["strings"] = true
+	}
+	if usesBytes(e) {
+		seen["bytes"] = true
 	}
 
 	out := make([]string, 0, len(seen))
