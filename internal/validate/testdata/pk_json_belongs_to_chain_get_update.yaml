@@ -1,0 +1,13 @@
+entities:
+  blob:
+    fields:
+      id: { type: json, pk: true }
+    endpoints: []
+  mid:
+    fields:
+      blob: { type: belongsTo, target: blob, pk: true }
+    endpoints: []
+  top:
+    fields:
+      mid: { type: belongsTo, target: mid, pk: true }
+    endpoints: [get, update]

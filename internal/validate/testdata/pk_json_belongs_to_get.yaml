@@ -1,0 +1,9 @@
+entities:
+  blob:
+    fields:
+      id: { type: json, pk: true }
+    endpoints: []
+  blob_ref:
+    fields:
+      blob: { type: belongsTo, target: blob, pk: true }
+    endpoints: [get]
