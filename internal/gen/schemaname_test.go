@@ -14,6 +14,10 @@ import (
 // drop a schema refuse a name that was typed instead of drawn.
 var issuedSchemas sync.Map
 
+// schemaSuffixBytes is what uniqueSchemaName appends to a prefix: an
+// underscore and 16 hex characters.
+const schemaSuffixBytes = 1 + 16
+
 // uniqueSchemaName returns prefix plus an underscore and 16 random hex
 // characters: the name of a Postgres schema no other run shares. Postgres
 // silently truncates an identifier at 63 bytes, which would make two long
@@ -25,8 +29,8 @@ func uniqueSchemaName(t *testing.T, prefix string) string {
 		t.Fatalf("random schema suffix: %v", err)
 	}
 	name := prefix + "_" + hex.EncodeToString(b[:])
-	if len(name) > 63 {
-		t.Fatalf("schema name %q is %d bytes: Postgres would truncate it at 63", name, len(name))
+	if len(name) > maxSchemaNameBytes {
+		t.Fatalf("schema name %q is %d bytes: Postgres would truncate it at %d", name, len(name), maxSchemaNameBytes)
 	}
 	issuedSchemas.Store(name, struct{}{})
 	return name
