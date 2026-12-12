@@ -180,7 +180,12 @@ func (k DefaultKind) String() string {
 // DefaultValue is a field's `default:` clause. A field carrying one is
 // excluded from create input (spec §6.5): the caller cannot set a value the
 // database or the generator will supply.
+//
+// Span is the extent of the value written after `default:` -- the keyword
+// `now` or `uuid`, or the literal, quotes included -- so a diagnostic about a
+// default blames the value rather than the field that carries it (issue #68).
 type DefaultValue struct {
 	Kind    DefaultKind
-	Literal string // populated only when Kind == DefaultLiteral
+	Literal string      // populated only when Kind == DefaultLiteral
+	Span    source.Span // the written value; zero only on a DefaultValue built by hand
 }
