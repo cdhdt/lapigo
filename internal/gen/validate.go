@@ -25,18 +25,20 @@ import (
 // EnumValues -- never built with fmt.Sprintf in the generated code.
 //
 // What a check needs beyond what CreateInput/UpdateInput already import is
-// three standard-library packages, each conditional:
+// two standard-library packages in the entity file, each conditional:
 //
 //   - unicode/utf8, for the length test: `max:` is a character limit
 //     (varchar(n), internal/ddl; Postgres counts characters, not bytes), so
 //     the generated code must count runes, and len(v) would refuse a string
 //     the database accepts;
-//   - strings, for the NUL search of a string, text or json member;
-//   - bytes, for the reader a json member's decoder walks.
+//   - strings, for the NUL search of a string or text member.
 //
-// usesRuneCount, usesStrings and usesBytes below are where the three
-// conditions live, so plan.go's authoritative import set (spec §5.2, §13) and
-// the template cannot disagree about them.
+// usesRuneCount and usesStrings below are where those conditions live, so
+// plan.go's authoritative import set (spec §5.2, §13) and the template cannot
+// disagree about them. A json member's checks are not inlined in the entity
+// file: they are one function, jsonbRefusal, declared once in model/
+// validate.go when some entity has a json member (jsonbHelperFor), and each
+// member's check is a call to it.
 type validateMember struct {
 	GoName string // input struct member name, e.g. "Title"
 	Column string // wire name; the map key a failure is filed under (spec §6.9.2)
@@ -90,29 +92,25 @@ type validateMember struct {
 	EnumValues  []ir.EnumValue
 	EnumMessage string
 
-	// CheckNUL, CheckJSONNUL and NULMessage carry issue #67's check: a NUL
-	// byte is refused by Postgres in every text-carrying column (SQLSTATE
-	// 22021, invalid byte sequence for encoding "UTF8": 0x00) and a \u0000
-	// escape is refused by jsonb in any string or key of a document
-	// (22P05), and neither SQLSTATE is mapped by spec §6.7, so a value the
-	// database is certain to reject must be a 422 here instead of a 500
-	// there -- the same reasoning as enum membership above.
-	//
-	// CheckNUL is a string or text member: the value is searched for a NUL
-	// byte. CheckJSONNUL is a json member: the document's tokens are walked
-	// and each decoded string (keys included) is searched, which is what
-	// tells a real \u0000 escape from the five characters of "\\u0000" (an
-	// escaped backslash followed by u0000), a difference no search of the raw
-	// text could make without re-implementing the JSON string grammar. The
-	// decoder runs with UseNumber: without it a number outside float64's
-	// range (1e400, which jsonb accepts) makes Token fail and the walk stop,
-	// so a NUL later in the document was never examined. The
-	// two are mutually exclusive, and an enum member has neither: its
-	// values exclude control characters at parse time (spec §13,
+	// CheckNUL and NULMessage carry issue #67's check for a string or text
+	// member: a NUL byte is refused by Postgres in every text-carrying column
+	// (SQLSTATE 22021, invalid byte sequence for encoding "UTF8": 0x00), and
+	// that SQLSTATE is not mapped by spec §6.7, so a value the database is
+	// certain to reject must be a 422 here instead of a 500 there -- the same
+	// reasoning as enum membership above. An enum member has no such check:
+	// its values exclude control characters at parse time (spec §13,
 	// 2026-08-22), so the membership switch already refuses a NUL.
-	CheckNUL     bool
-	CheckJSONNUL bool
-	NULMessage   string
+	CheckNUL   bool
+	NULMessage string
+
+	// CheckJSON is a json member: its value is handed to jsonbRefusal
+	// (model/validate.go), which refuses every document jsonb would -- one
+	// that is not JSON (a hook can set any bytes), invalid UTF-8 (22021), a
+	// \u0000 escape (22P05), an unpaired surrogate escape (22P02) or a number
+	// outside numeric's range (22003) -- with the message of the first it
+	// meets. Issue #83 widened it from #67's NUL search: each of those is a
+	// value Validate used to let through into an unmapped 500.
+	CheckJSON bool
 }
 
 // createValidateMembers returns e's CreateInput members that Validate must
@@ -166,8 +164,7 @@ func validateMembersFor(e *ir.Entity, presenceOf func(*ir.Field) ir.FieldPresenc
 			m.CheckNUL = true
 			m.NULMessage = nulMessage
 		case ir.FieldTypeJSON:
-			m.CheckJSONNUL = true
-			m.NULMessage = nulMessage
+			m.CheckJSON = true
 		}
 		if f.Type == ir.FieldTypeEnum {
 			m.IsEnum = true
@@ -176,7 +173,7 @@ func validateMembersFor(e *ir.Entity, presenceOf func(*ir.Field) ir.FieldPresenc
 			m.EnumMessage = "must be one of: " + enumValueList(f.EnumValues)
 		}
 
-		if !m.Mandatory && !m.NullCheck && !m.HasMax && !m.IsEnum && !m.CheckNUL && !m.CheckJSONNUL {
+		if !m.Mandatory && !m.NullCheck && !m.HasMax && !m.IsEnum && !m.CheckNUL && !m.CheckJSON {
 			continue
 		}
 		out = append(out, m)
@@ -196,10 +193,8 @@ func enumValueList(values []ir.EnumValue) string {
 	return strings.Join(names, ", ")
 }
 
-// nulMessage is what a client is told when a string, text or json member
-// carries a NUL. One sentence for all three: a json member's NUL arrives as
-// the escape \u0000 inside a string or a key, and the client's remedy is the
-// same.
+// nulMessage is what a client is told when a string or text member carries a
+// NUL. A json member's NUL has the same message, filed by jsonbRefusal.
 const nulMessage = "must not contain a NUL character"
 
 // validatedMembers returns every member of every input type e actually has
@@ -232,23 +227,68 @@ func usesRuneCount(e *ir.Entity) bool {
 
 // usesStrings reports whether e's generated model file contains a NUL search,
 // and therefore references strings.Contains: some validated member is a
-// string, text or json.
+// string or text.
 func usesStrings(e *ir.Entity) bool {
 	for _, m := range validatedMembers(e) {
-		if m.CheckNUL || m.CheckJSONNUL {
+		if m.CheckNUL {
 			return true
 		}
 	}
 	return false
 }
 
-// usesBytes reports whether e's generated model file walks a json document,
-// and therefore references bytes.NewReader: some validated member is a json.
-func usesBytes(e *ir.Entity) bool {
-	for _, m := range validatedMembers(e) {
-		if m.CheckJSONNUL {
-			return true
+// jsonbHelper is what model/validate.go's template needs to declare
+// jsonbRefusal: every message it can answer with, as complete literals, and
+// the numeric limits it holds a number to. It is nil, and the function is not
+// declared, when no entity has a json member that Validate checks -- an
+// unused unexported function is a staticcheck finding in the project that
+// receives it.
+type jsonbHelper struct {
+	NUL         string
+	InvalidJSON string
+	InvalidUTF8 string
+	Surrogate   string
+	Number      string
+
+	// MaxIntegerDigits and MaxScale are Postgres's numeric limits
+	// (src/include/utils/numeric.h), the same two internal/validate holds a
+	// json default to: 131072 digits before the decimal point, a scale of at
+	// most 16383. MaxExponent is the largest exponent numeric_in reads at
+	// all, INT_MAX/2, measured against PostgreSQL 17 (spec §13, 2026-12-12).
+	MaxIntegerDigits int
+	MaxScale         int
+	MaxExponent      int
+}
+
+// jsonbHelperFor returns the helper s needs, or nil when no entity of s has a
+// validated json member. It asks validatedMembers, the same question the
+// entity template's own member list answers, so the helper exists exactly
+// when some Validate calls it.
+func jsonbHelperFor(s *ir.Schema) *jsonbHelper {
+	for _, e := range s.Entities {
+		for _, m := range validatedMembers(e) {
+			if m.CheckJSON {
+				return &jsonbHelper{
+					NUL:              nulMessage,
+					InvalidJSON:      "must be valid JSON",
+					InvalidUTF8:      "must be valid UTF-8",
+					Surrogate:        "must not contain an unpaired UTF-16 surrogate escape",
+					Number:           "must not contain a number outside the supported range",
+					MaxIntegerDigits: 131072,
+					MaxScale:         16383,
+					MaxExponent:      1073741823,
+				}
+			}
 		}
 	}
-	return false
+	return nil
+}
+
+// imports returns the standard-library packages jsonbRefusal needs, which are
+// model/validate.go's whole import set; nil for a nil helper.
+func (h *jsonbHelper) imports() []string {
+	if h == nil {
+		return nil
+	}
+	return []string{"encoding/json", "strconv", "strings", "unicode/utf8"}
 }

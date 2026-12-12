@@ -69,6 +69,10 @@ type fileData struct {
 	Package string
 	Imports []string
 	Entity  *ir.Entity
+	// JSONB is set on model/validate.go only, and only when some entity has a
+	// json member that Validate checks: it carries what the template needs to
+	// declare jsonbRefusal (issue #83). Nil everywhere else.
+	JSONB *jsonbHelper
 }
 
 // plan computes the complete set of output files for s, in a deterministic
@@ -96,7 +100,7 @@ func plan(s *ir.Schema, modulePath string) ([]OutputFile, error) {
 		return nil, fmt.Errorf("gen: plan called on a nil schema")
 	}
 
-	files := []OutputFile{planModelOptionalFile(), planModelValidateFile()}
+	files := []OutputFile{planModelOptionalFile(), planModelValidateFile(s)}
 	for _, e := range s.Entities {
 		f, err := planModelFile(e)
 		if err != nil {
@@ -148,23 +152,34 @@ func planModelOptionalFile() OutputFile {
 
 // planModelValidateFile builds the OutputFile for model's other fixed
 // declaration, ValidationError (spec §6.5, §5.6's model fixed row; issue
-// #28). It needs no Entity and no imports: Error() returns a bare literal.
-// The per-entity Validate methods, which do import unicode/utf8 for their
-// length check, live in the entity files and get it from modelImports.
+// #28). It needs no Entity: Error() returns a bare literal. The per-entity
+// Validate methods, which do import unicode/utf8 for their length check,
+// live in the entity files and get it from modelImports.
 //
 // Always emitted, the same reasoning as planModelOptionalFile's: gating it
 // on HasCreate()/HasUpdate() across every entity would be a second,
 // drifting copy of the condition each per-entity Validate method already
 // applies on its own, and an unreferenced package-level type costs a
 // generated project nothing.
-func planModelValidateFile() OutputFile {
+//
+// One thing in it depends on the schema: jsonbRefusal, the function every
+// json member's Validate check calls (issue #83), and the imports it needs.
+// An unexported function nothing calls is a staticcheck finding in the
+// project that receives it, so it is declared exactly when jsonbHelperFor
+// finds a json member to call it; for a schema without one the file is
+// ValidationError alone, with no imports.
+func planModelValidateFile(s *ir.Schema) OutputFile {
+	jsonb := jsonbHelperFor(s)
+	imports := jsonb.imports()
 	return OutputFile{
 		Path:     genRoot + "/" + packageModel + "/validate.go",
 		Package:  packageModel,
-		Imports:  nil,
+		Imports:  imports,
 		Template: "model/validate.go",
 		Data: fileData{
 			Package: packageModel,
+			Imports: imports,
+			JSONB:   jsonb,
 		},
 	}
 }
@@ -208,8 +223,8 @@ func planModelFile(e *ir.Entity) (OutputFile, error) {
 // answers for both call sites without change.
 //
 // The import set also covers Validate: unicode/utf8 is in it exactly when the
-// file contains a length check (usesRuneCount), strings when it contains a NUL
-// search (usesStrings), and bytes when it walks a json document (usesBytes).
+// file contains a length check (usesRuneCount), and strings when it contains a
+// NUL search (usesStrings). A json member's checks live in model/validate.go.
 //
 // It walks Fields, not Relations. A belongsTo produces both an ir.Field --
 // the foreign key scalar, whose Type is rewritten to the target primary
@@ -230,20 +245,17 @@ func modelImports(e *ir.Entity) ([]string, error) {
 		}
 	}
 
-	// unicode/utf8, strings and bytes are not a field type's import: they
-	// belong to Validate's length check and NUL search (validate.go), so each
-	// is added by asking whether this file has the check that uses it, never
-	// by looking at a field's type -- a string field with no `max:`, or any
-	// field on an entity with no create or update, needs some of them or none,
-	// and a surplus import is a file that does not compile.
+	// unicode/utf8 and strings are not a field type's import: they belong to
+	// Validate's length check and NUL search (validate.go), so each is added
+	// by asking whether this file has the check that uses it, never by looking
+	// at a field's type -- a string field with no `max:`, or any field on an
+	// entity with no create or update, needs some of them or none, and a
+	// surplus import is a file that does not compile.
 	if usesRuneCount(e) {
 		seen["unicode/utf8"] = true
 	}
 	if usesStrings(e) {
 		seen["strings"] = true
-	}
-	if usesBytes(e) {
-		seen["bytes"] = true
 	}
 
 	out := make([]string, 0, len(seen))
