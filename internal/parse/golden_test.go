@@ -114,6 +114,9 @@ var goldenCases = []string{
 	"default_block_folded_strip",
 	"default_tag_str",
 	"default_anchor",
+	// Issue #94: `default: null` on a json field was the JSON null before
+	// #84; it is refused now, and the hint names the quoted form.
+	"default_null_json",
 }
 
 // successFixtures are the .yaml files under testdata/ that parse cleanly and
