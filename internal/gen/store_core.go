@@ -113,6 +113,21 @@ func storeImportsFor(fields []*ir.Field, base ...string) ([]string, error) {
 	return out, nil
 }
 
+// storeGoType is f's Go type as package store writes it. Field.GoType answers
+// for package model, where an enum's generated type is a bare name; the store
+// is another package, so that same type is model.<Name> there. Every other
+// type a field can have is a builtin or comes from an import the field's type
+// already brings (importsForFieldType), and reads the same in both packages.
+func storeGoType(f *ir.Field) string {
+	if f.Type != ir.FieldTypeEnum {
+		return f.GoType()
+	}
+	if f.Nullable {
+		return "*model." + f.EnumGoType
+	}
+	return "model." + f.EnumGoType
+}
+
 // needsSQLBuilder reports whether e builds a statement at run time, i.e.
 // whether sql.go has a caller: list assembles its filters, create its
 // column list and update its SET list (plan B.4).
@@ -224,7 +239,7 @@ func planStoreCoreEntity(e *ir.Entity, modulePath string) ([]OutputFile, error) 
 		if err != nil {
 			return nil, fmt.Errorf("entity %q get: %w", e.Name, err)
 		}
-		data.PKType = e.PK.GoType()
+		data.PKType = storeGoType(e.PK)
 		// Every time.Time the store binds is bound in UTC (plan B.11, spec
 		// §7.5 as amended): pgx encodes a date from the zone of the value it
 		// is given, so a key in the host's zone would name another calendar

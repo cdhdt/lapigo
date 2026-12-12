@@ -4,8 +4,9 @@ package store
 // TestGeneratedStore_Postgres copies, as core_test.go, into the store package
 // of the `store_shapes` fixture's generated module, with __MODULE__ replaced
 // by that module's path. What the `full` fixture's core driver does not reach:
-// a non-nullable date, a bigint version, an enum with a default, and a key
-// read from a table whose default name is not the entity's.
+// a non-nullable date, a bigint version, an enum with a default, a key
+// read from a table whose default name is not the entity's, and a key that is
+// itself an enum (kinded).
 
 import (
 	"context"
@@ -87,5 +88,46 @@ func TestTaskStore_NilDB(t *testing.T) {
 	_, err := (&TaskStore{}).Get(context.Background(), mustUUID(t, shapesTaskID))
 	if err == nil || err.Error() != "task store: nil DB" {
 		t.Errorf("Get error = %v, want %q", err, "task store: nil DB")
+	}
+}
+
+// TestKindedGet_EnumKey is the get-only entity whose primary key is an enum:
+// Get's key parameter is a model.KindedKind, so a caller has to name the type
+// from outside package model, and the row found is the one of that enum value.
+func TestKindedGet_EnumKey(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO kindeds (kind, label) VALUES ('a', 'first'), ('b', NULL)`); err != nil {
+		t.Fatalf("inserting the rows: %v", err)
+	}
+
+	got, err := (&KindedStore{DB: c}).Get(ctx, model.KindedKindB)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want := &model.Kinded{Kind: model.KindedKindB}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Get(b) returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+
+	got, err = (&KindedStore{DB: c}).Get(ctx, model.KindedKindA)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want = &model.Kinded{Kind: model.KindedKindA, Label: ptr("first")}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Get(a) returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+}
+
+func TestKindedGet_NotFound(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+
+	_, err := (&KindedStore{DB: c}).Get(context.Background(), model.KindedKindA)
+	if !errors.Is(err, ErrNotFound) || err.Error() != "kinded get: not found" {
+		t.Errorf("Get error = %v, want %q wrapping ErrNotFound", err, "kinded get: not found")
 	}
 }

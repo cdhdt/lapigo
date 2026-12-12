@@ -240,3 +240,57 @@ func TestStoreCoreDeclarations_Conditions(t *testing.T) {
 		})
 	}
 }
+
+// TestStoreGet_KeyParameterType pins the Go type of Get's key parameter, as
+// written in package store, for every type a get-only entity's primary key may
+// have (the validator exempts an entity without `create` from "the key is a
+// uuid"; internal/validate's pk.go).
+//
+// The enum row is the one that failed: Field.GoType answers for package model,
+// where the enum's type is a bare name, so copying it into the store produced
+// `id KindedKind` -- undefined there -- for a schema that validates. In
+// package store the type has to be model.KindedKind. Each case compares the
+// whole declaration line of the rendered file, not a fragment of it.
+func TestStoreGet_KeyParameterType(t *testing.T) {
+	cases := []struct {
+		name, key, want string
+	}{
+		{"uuid", "{ type: uuid, pk: true }", "pgtype.UUID"},
+		{"string", "{ type: string, pk: true, max: 20 }", "string"},
+		{"int", "{ type: int, pk: true }", "int32"},
+		{"bool", "{ type: bool, pk: true }", "bool"},
+		{"date", "{ type: date, pk: true }", "time.Time"},
+		{"timestamp", "{ type: timestamp, pk: true }", "time.Time"},
+		{"belongs_to", "{ type: belongsTo, target: owner, pk: true }", "pgtype.UUID"},
+		{"enum", "{ type: enum, values: [a, b], pk: true }", "model.KindedKind"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			schema := loadSchemaFromYAML(t, "entities:\n"+
+				"  owner:\n"+
+				"    fields:\n"+
+				"      id: { type: uuid, pk: true }\n"+
+				"    endpoints: [get]\n"+
+				"  kinded:\n"+
+				"    fields:\n"+
+				"      kind: "+c.key+"\n"+
+				"      label: { type: string }\n"+
+				"    endpoints: [get]\n")
+			files, err := Generate(schema, testModulePath)
+			if err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			src := string(files["internal/gen/store/kinded_store.go"])
+			want := "func (s *KindedStore) Get(ctx context.Context, id " + c.want + ") (*model.Kinded, error) {"
+			var got string
+			for _, line := range strings.Split(src, "\n") {
+				if strings.HasPrefix(line, "func (s *KindedStore) Get(") {
+					got = line
+				}
+			}
+			if got != want {
+				t.Errorf("Get is declared as\n%s\nwant\n%s", got, want)
+			}
+		})
+	}
+}
