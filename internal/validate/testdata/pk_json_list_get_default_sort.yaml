@@ -1,0 +1,6 @@
+entities:
+  blob:
+    fields:
+      id: { type: json, pk: true }
+      slug: { type: string, required: true, unique: true, immutable: true }
+    endpoints: [list, get]

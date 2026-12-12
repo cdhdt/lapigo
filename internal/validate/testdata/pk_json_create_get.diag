@@ -1,0 +1,10 @@
+lapigo.yaml:4:7: primary key "id" of entity "blob" has type "json", which no URL path can carry
+   4 |       id: { type: json, pk: true }
+     |       ^^
+   a primary key travels in the path of `get`, `update` and `delete` (spec §6.9.1), and a json value has no form there (spec §6.9.4)
+   give `id` a scalar type, or list `endpoints:` without `get`
+
+lapigo.yaml:4:7: primary key "id" of entity "blob" must be of type uuid, because "blob" declares `create`
+   4 |       id: { type: json, pk: true }
+     |       ^^
+   phase 1 mints primary keys client-side, and only for uuid (spec §3.2); use `type: uuid`, or list `endpoints:` without `create` (identity and client-supplied keys are tracked in #76)
