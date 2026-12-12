@@ -7,24 +7,36 @@ import (
 	"github.com/cdhdt/lapigo/internal/ir"
 )
 
+// keyRelationTarget returns the entity e's primary key is a belongsTo onto
+// (the relation whose column is the key's column), or nil when the key is a
+// field of e's own or the target has no key to follow.
+func keyRelationTarget(e *ir.Entity) *ir.Entity {
+	if e.PK == nil {
+		return nil
+	}
+	for _, r := range e.Relations {
+		if r.Column == e.PK.Column {
+			if r.Target == nil || r.Target.PK == nil {
+				return nil
+			}
+			return r.Target
+		}
+	}
+	return nil
+}
+
 // enumKeyOwner follows e's primary key through the belongsTo relations that
-// are the key (the relation whose column is the key's column) and returns the
-// entity at the end of the chain: the one whose primary key is declared as a
-// field and not taken from another entity. It is e itself when e's key is a
-// field of its own. A chain that returns to an entity it has visited ends
-// there, so a cycle of relation keys cannot loop here.
+// are the key and returns the entity at the end of the chain: the one whose
+// primary key is declared as a field and not taken from another entity. It is
+// e itself when e's key is a field of its own. A chain that returns to an
+// entity it has visited ends there, so a cycle of relation keys cannot loop
+// here.
 func enumKeyOwner(e *ir.Entity) *ir.Entity {
 	seen := map[*ir.Entity]bool{}
-	for e.PK != nil && !seen[e] {
+	for !seen[e] {
 		seen[e] = true
-		var next *ir.Entity
-		for _, r := range e.Relations {
-			if r.Column == e.PK.Column {
-				next = r.Target
-				break
-			}
-		}
-		if next == nil || next.PK == nil {
+		next := keyRelationTarget(e)
+		if next == nil {
 			return e
 		}
 		e = next
@@ -68,8 +80,17 @@ func validateRelations(e *ir.Entity, file string, diags *diag.Diagnostics) {
 			owner := enumKeyOwner(rel.Target)
 			chain := ""
 			if owner != rel.Target {
-				chain = fmt.Sprintf("the primary key %q of %q is a relation onto %q, which owns the enum: ",
-					rel.Target.PK.Name.Value, rel.Target.Name, owner.Name)
+				// Name the next hop of the target's own key, not the end of
+				// the chain: from three levels they differ, and the target's
+				// key is a relation onto the hop.
+				hop := keyRelationTarget(rel.Target)
+				if hop == owner {
+					chain = fmt.Sprintf("the primary key %q of %q is a relation onto %q, which owns the enum: ",
+						rel.Target.PK.Name.Value, rel.Target.Name, hop.Name)
+				} else {
+					chain = fmt.Sprintf("the primary key %q of %q is a relation onto %q, whose key takes its type, through relation keys, from %q, which owns the enum: ",
+						rel.Target.PK.Name.Value, rel.Target.Name, hop.Name, owner.Name)
+				}
 			}
 			diags.Add(diag.Diagnostic{
 				Severity:  diag.Error,
