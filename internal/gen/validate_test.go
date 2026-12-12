@@ -35,8 +35,12 @@ import (
 //   - mode: required enum with a default -- NullCheck AND an enum check.
 //   - note: optional (nullable), max: 3 -- a length check with no
 //     mandatory or null-rejection test at all: null is a legitimate value.
-//   - body: optional (nullable), no max, not enum -- nothing to check,
-//     and therefore absent from the returned slice entirely.
+//   - body: optional (nullable) text, no max, not enum -- the NUL check
+//     alone (issue #67).
+//   - meta: optional (nullable) json -- the NUL check on a document's
+//     strings and keys (issue #67).
+//   - views: optional (nullable) int -- nothing to check, and therefore
+//     absent from the returned slice entirely.
 //   - slug: readonly -- Hidden, off the wire entirely; must never
 //     contribute a member, since Validate runs before any hook could set it
 //     (spec §6.5's decode-Validate-transaction-BeforeX order).
@@ -79,6 +83,8 @@ func widgetEntityForValidateTests() *ir.Entity {
 				Default: &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: "auto"}},
 			{Name: at("note"), GoName: "Note", Column: "note", Type: ir.FieldTypeString, Nullable: true, Max: &maxNote},
 			{Name: at("body"), GoName: "Body", Column: "body", Type: ir.FieldTypeText, Nullable: true},
+			{Name: at("meta"), GoName: "Meta", Column: "meta", Type: ir.FieldTypeJSON, Nullable: true},
+			{Name: at("views"), GoName: "Views", Column: "views", Type: ir.FieldTypeInt, Nullable: true},
 			{Name: at("slug"), GoName: "Slug", Column: "slug", Type: ir.FieldTypeString, ReadOnly: true, Nullable: true},
 			{Name: at("version"), GoName: "Version", Column: "version", Type: ir.FieldTypeInt, Version: true, Nullable: false},
 		},
@@ -98,6 +104,7 @@ func TestCreateValidateMembers(t *testing.T) {
 		{
 			GoName: "Name", Column: "name", IsCreate: true, Mandatory: true,
 			HasMax: true, Max: 5, MaxMessage: "must be at most 5 characters",
+			CheckNUL: true, NULMessage: "must not contain a NUL character",
 		},
 		{
 			GoName: "Status", Column: "status", IsCreate: true, Mandatory: true,
@@ -110,13 +117,16 @@ func TestCreateValidateMembers(t *testing.T) {
 		},
 		{
 			GoName: "Category", Column: "category", IsCreate: true, Mandatory: false, NullCheck: true,
+			CheckNUL: true, NULMessage: "must not contain a NUL character",
 		},
 		{
 			GoName: "Code", Column: "code", IsCreate: true, Mandatory: true,
+			CheckNUL: true, NULMessage: "must not contain a NUL character",
 		},
 		{
 			GoName: "Label", Column: "label", IsCreate: true, Mandatory: false, NullCheck: true,
 			HasMax: true, Max: 4, MaxMessage: "must be at most 4 characters",
+			CheckNUL: true, NULMessage: "must not contain a NUL character",
 		},
 		{
 			GoName: "Mode", Column: "mode", IsCreate: true, Mandatory: false, NullCheck: true,
@@ -130,6 +140,15 @@ func TestCreateValidateMembers(t *testing.T) {
 		{
 			GoName: "Note", Column: "note", IsCreate: true, Mandatory: false, NullCheck: false,
 			HasMax: true, Max: 3, MaxMessage: "must be at most 3 characters",
+			CheckNUL: true, NULMessage: "must not contain a NUL character",
+		},
+		{
+			GoName: "Body", Column: "body", IsCreate: true,
+			CheckNUL: true, NULMessage: "must not contain a NUL character",
+		},
+		{
+			GoName: "Meta", Column: "meta", IsCreate: true,
+			CheckJSONNUL: true, NULMessage: "must not contain a NUL character",
 		},
 	}
 
@@ -150,6 +169,7 @@ func TestUpdateValidateMembers(t *testing.T) {
 		{
 			GoName: "Name", Column: "name", IsCreate: false, Mandatory: true,
 			HasMax: true, Max: 5, MaxMessage: "must be at most 5 characters",
+			CheckNUL: true, NULMessage: "must not contain a NUL character",
 		},
 		{
 			GoName: "Status", Column: "status", IsCreate: false, Mandatory: true,
@@ -162,10 +182,12 @@ func TestUpdateValidateMembers(t *testing.T) {
 		},
 		{
 			GoName: "Category", Column: "category", IsCreate: false, Mandatory: false, NullCheck: true,
+			CheckNUL: true, NULMessage: "must not contain a NUL character",
 		},
 		{
 			GoName: "Label", Column: "label", IsCreate: false, Mandatory: false, NullCheck: true,
 			HasMax: true, Max: 4, MaxMessage: "must be at most 4 characters",
+			CheckNUL: true, NULMessage: "must not contain a NUL character",
 		},
 		{
 			GoName: "Mode", Column: "mode", IsCreate: false, Mandatory: false, NullCheck: true,
@@ -179,6 +201,15 @@ func TestUpdateValidateMembers(t *testing.T) {
 		{
 			GoName: "Note", Column: "note", IsCreate: false, Mandatory: false, NullCheck: false,
 			HasMax: true, Max: 3, MaxMessage: "must be at most 3 characters",
+			CheckNUL: true, NULMessage: "must not contain a NUL character",
+		},
+		{
+			GoName: "Body", Column: "body", IsCreate: false,
+			CheckNUL: true, NULMessage: "must not contain a NUL character",
+		},
+		{
+			GoName: "Meta", Column: "meta", IsCreate: false,
+			CheckJSONNUL: true, NULMessage: "must not contain a NUL character",
 		},
 	}
 
@@ -205,16 +236,18 @@ func TestValidateMembersFor_SkipsHiddenAndAbsentMembers(t *testing.T) {
 	}
 }
 
-// TestValidateMembersFor_ExcludesFieldsWithNoCheckAtAll pins that "body" --
-// optional, nullable, no max, not enum -- contributes no entry: there is
-// nothing Validate could ever say about it, so the member list, and
-// therefore the generated method, carries no dead branch for it.
+// TestValidateMembersFor_ExcludesFieldsWithNoCheckAtAll pins that "views" --
+// optional, nullable, an int -- contributes no entry: there is nothing
+// Validate could ever say about it, so the member list, and therefore the
+// generated method, carries no dead branch for it. (It used to be "body", an
+// optional text; issue #67 gave every string, text and json member a NUL
+// check, so body is a member now.)
 func TestValidateMembersFor_ExcludesFieldsWithNoCheckAtAll(t *testing.T) {
 	e := widgetEntityForValidateTests()
 	for _, members := range [][]validateMember{createValidateMembers(e), updateValidateMembers(e)} {
 		for _, m := range members {
-			if m.GoName == "Body" {
-				t.Errorf("validateMembersFor produced a member for \"Body\", which has nothing to check")
+			if m.GoName == "Views" {
+				t.Errorf("validateMembersFor produced a member for \"Views\", which has nothing to check")
 			}
 		}
 	}
@@ -236,6 +269,19 @@ func TestValidateMembersFor_ExcludesFieldsWithNoCheckAtAll(t *testing.T) {
 //   - mode: required enum with a default -- same, for an enum.
 //   - note: optional (nullable), max: 3 -- a length check where a null is a
 //     legitimate value.
+//   - body: optional (nullable) text with no max -- before issue #67 it
+//     had nothing to check; now it carries the NUL check alone.
+//   - meta: optional (nullable) json -- the NUL check on the strings and
+//     keys of a document (jsonb refuses \u0000, SQLSTATE 22P05).
+//
+// and a second entity, gadget, for the two json shapes widget's optional
+// meta does not reach -- the two branches of validate_member that the NUL
+// check had to be added to, and where the template's condition and
+// usesBytes/usesStrings (plan.go) must agree for the file to compile:
+//
+//   - doc: required json -- the Mandatory branch (`required` / value check).
+//   - extra: required json with a default -- the NullCheck branch (`must not be
+//     null` / value check).
 //
 // It is parsed from inline YAML with the real pipeline (parse.Parse,
 // validate.Validate, Schema.Freeze) rather than a testdata/*.yaml fixture,
@@ -256,6 +302,14 @@ func validateRunSchema(t *testing.T) *ir.Schema {
       label:    { type: string, required: true, default: x, max: 4 }
       mode:     { type: enum, values: [auto, manual], required: true, default: auto }
       note:     { type: string, max: 3 }
+      body:     { type: text }
+      meta:     { type: json }
+    endpoints: [create, update]
+  gadget:
+    fields:
+      id:    { type: uuid, pk: true }
+      doc:   { type: json, required: true }
+      extra: { type: json, required: true, default: "{}" }
     endpoints: [create, update]
 `
 	f := source.File{Name: "lapigo.yaml", Src: []byte(yaml)}
@@ -335,6 +389,22 @@ func decodeCreate(body string) *model.WidgetCreateInput {
 
 func decodeUpdate(body string) *model.WidgetUpdateInput {
 	var in model.WidgetUpdateInput
+	if err := json.Unmarshal([]byte(body), &in); err != nil {
+		panic(err)
+	}
+	return &in
+}
+
+func decodeGadgetCreate(body string) *model.GadgetCreateInput {
+	var in model.GadgetCreateInput
+	if err := json.Unmarshal([]byte(body), &in); err != nil {
+		panic(err)
+	}
+	return &in
+}
+
+func decodeGadgetUpdate(body string) *model.GadgetUpdateInput {
+	var in model.GadgetUpdateInput
 	if err := json.Unmarshal([]byte(body), &in); err != nil {
 		panic(err)
 	}
@@ -461,6 +531,210 @@ func main() {
 		decodeUpdate(` + "`" + `{"note":null}` + "`" + `),
 		"")
 
+	check("NUL in a mandatory string with a max",
+		decodeCreate(` + "`" + `{"name":"a\u0000b","status":"draft","code":"c"}` + "`" + `),
+		"map[name:must not contain a NUL character]")
+
+	check("NUL in a string that is also over its max",
+		decodeCreate(` + "`" + `{"name":"toolong\u0000","status":"draft","code":"c"}` + "`" + `),
+		"map[name:must not contain a NUL character]")
+
+	check("NUL in a mandatory string with no max",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c\u0000"}` + "`" + `),
+		"map[code:must not contain a NUL character]")
+
+	check("NUL in a string with a default",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","category":"a\u0000"}` + "`" + `),
+		"map[category:must not contain a NUL character]")
+
+	check("NUL in a string with a default and a max",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","label":"a\u0000"}` + "`" + `),
+		"map[label:must not contain a NUL character]")
+
+	check("NUL in an optional nullable string with a max",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","note":"a\u0000"}` + "`" + `),
+		"map[note:must not contain a NUL character]")
+
+	check("NUL in an optional text",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","body":"a\u0000b"}` + "`" + `),
+		"map[body:must not contain a NUL character]")
+
+	check("NUL at the very start of a text",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","body":"\u0000"}` + "`" + `),
+		"map[body:must not contain a NUL character]")
+
+	check("NUL in an enum value is reported as an enum error",
+		decodeCreate(` + "`" + `{"name":"ok","status":"dra\u0000ft","code":"c"}` + "`" + `),
+		"map[status:must be one of: draft, published]")
+
+	check("NULs in two members are both reported",
+		decodeCreate(` + "`" + `{"name":"a\u0000","status":"draft","code":"c","body":"b\u0000"}` + "`" + `),
+		"map[body:must not contain a NUL character name:must not contain a NUL character]")
+
+	check("an escaped backslash before u0000 is not a NUL in a text",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","body":"a\\u0000b"}` + "`" + `),
+		"")
+
+	check("json: NUL in a string value",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","meta":{"a":"x\u0000y"}}` + "`" + `),
+		"map[meta:must not contain a NUL character]")
+
+	check("json: NUL in an object key",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","meta":{"x\u0000y":1}}` + "`" + `),
+		"map[meta:must not contain a NUL character]")
+
+	check("json: NUL in a string nested in arrays and objects",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","meta":[{"a":["ok","\u0000"]}]}` + "`" + `),
+		"map[meta:must not contain a NUL character]")
+
+	check("json: NUL in a top-level string",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","meta":"\u0000"}` + "`" + `),
+		"map[meta:must not contain a NUL character]")
+
+	check("json: an escaped backslash before u0000 is not a NUL",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","meta":{"a":"x\\u0000y"}}` + "`" + `),
+		"")
+
+	check("json: other control escapes and plain values are fine",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","meta":{"a":"\u0001\n","b":[1,2.5,true,null]}}` + "`" + `),
+		"")
+
+	check("json: an explicit null is not a document",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","meta":null}` + "`" + `),
+		"")
+
+	check("update: NUL in a mandatory string with a max",
+		decodeUpdate(` + "`" + `{"name":"a\u0000b"}` + "`" + `),
+		"map[name:must not contain a NUL character]")
+
+	check("update: NUL in a string with a default",
+		decodeUpdate(` + "`" + `{"category":"a\u0000"}` + "`" + `),
+		"map[category:must not contain a NUL character]")
+
+	check("update: NUL in a string with a default and a max",
+		decodeUpdate(` + "`" + `{"label":"a\u0000"}` + "`" + `),
+		"map[label:must not contain a NUL character]")
+
+	check("update: NUL in an optional nullable string with a max",
+		decodeUpdate(` + "`" + `{"note":"a\u0000"}` + "`" + `),
+		"map[note:must not contain a NUL character]")
+
+	check("update: NUL in an optional text",
+		decodeUpdate(` + "`" + `{"body":"a\u0000b"}` + "`" + `),
+		"map[body:must not contain a NUL character]")
+
+	check("update: NUL in an enum value is reported as an enum error",
+		decodeUpdate(` + "`" + `{"status":"dra\u0000ft"}` + "`" + `),
+		"map[status:must be one of: draft, published]")
+
+	check("update: json NUL in a string value",
+		decodeUpdate(` + "`" + `{"meta":{"a":"x\u0000y"}}` + "`" + `),
+		"map[meta:must not contain a NUL character]")
+
+	check("update: json NUL in an object key",
+		decodeUpdate(` + "`" + `{"meta":{"x\u0000y":1}}` + "`" + `),
+		"map[meta:must not contain a NUL character]")
+
+	check("update: an escaped backslash before u0000 is not a NUL",
+		decodeUpdate(` + "`" + `{"body":"a\\u0000b","meta":{"a":"x\\u0000y"}}` + "`" + `),
+		"")
+
+	check("update: a text without NUL is fine",
+		decodeUpdate(` + "`" + `{"body":"fine"}` + "`" + `),
+		"")
+
+	check("json: an out-of-range number does not hide a later NUL",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","meta":{"a":1e400,"b":"\u0000"}}` + "`" + `),
+		"map[meta:must not contain a NUL character]")
+
+	check("json: a negative out-of-range number does not hide a later NUL key",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","meta":[-1e309,{"k\u0000":1}]}` + "`" + `),
+		"map[meta:must not contain a NUL character]")
+
+	check("json: an out-of-range number alone is fine",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","meta":{"a":1e400}}` + "`" + `),
+		"")
+
+	check("update: json: an out-of-range number does not hide a later NUL",
+		decodeUpdate(` + "`" + `{"meta":{"a":1e400,"b":"\u0000"}}` + "`" + `),
+		"map[meta:must not contain a NUL character]")
+
+	check("gadget: missing mandatory json",
+		decodeGadgetCreate(` + "`" + `{}` + "`" + `),
+		"map[doc:required]")
+
+	check("gadget: explicit null on a mandatory json",
+		decodeGadgetCreate(` + "`" + `{"doc":null}` + "`" + `),
+		"map[doc:required]")
+
+	check("gadget: mandatory json, NUL in a string value",
+		decodeGadgetCreate(` + "`" + `{"doc":{"a":"x\u0000y"}}` + "`" + `),
+		"map[doc:must not contain a NUL character]")
+
+	check("gadget: mandatory json, NUL in an object key",
+		decodeGadgetCreate(` + "`" + `{"doc":{"x\u0000y":1}}` + "`" + `),
+		"map[doc:must not contain a NUL character]")
+
+	check("gadget: mandatory json, NUL after an out-of-range number",
+		decodeGadgetCreate(` + "`" + `{"doc":[1e400,"\u0000"]}` + "`" + `),
+		"map[doc:must not contain a NUL character]")
+
+	check("gadget: mandatory json, an escaped backslash before u0000 is not a NUL",
+		decodeGadgetCreate(` + "`" + `{"doc":{"a":"x\\u0000y"}}` + "`" + `),
+		"")
+
+	check("gadget: json with a default, explicit null",
+		decodeGadgetCreate(` + "`" + `{"doc":{},"extra":null}` + "`" + `),
+		"map[extra:must not be null]")
+
+	check("gadget: json with a default, NUL in a string value",
+		decodeGadgetCreate(` + "`" + `{"doc":{},"extra":{"a":"\u0000"}}` + "`" + `),
+		"map[extra:must not contain a NUL character]")
+
+	check("gadget: json with a default, NUL in an object key",
+		decodeGadgetCreate(` + "`" + `{"doc":{},"extra":{"\u0000":1}}` + "`" + `),
+		"map[extra:must not contain a NUL character]")
+
+	check("gadget: json with a default, NUL after an out-of-range number",
+		decodeGadgetCreate(` + "`" + `{"doc":{},"extra":[-1e309,"\u0000"]}` + "`" + `),
+		"map[extra:must not contain a NUL character]")
+
+	check("gadget: json with a default, absent is fine",
+		decodeGadgetCreate(` + "`" + `{"doc":{}}` + "`" + `),
+		"")
+
+	check("gadget: both json members carry a NUL",
+		decodeGadgetCreate(` + "`" + `{"doc":"\u0000","extra":"\u0000"}` + "`" + `),
+		"map[doc:must not contain a NUL character extra:must not contain a NUL character]")
+
+	check("gadget update: absence is unchanged",
+		decodeGadgetUpdate(` + "`" + `{}` + "`" + `),
+		"")
+
+	check("gadget update: explicit null on a mandatory json",
+		decodeGadgetUpdate(` + "`" + `{"doc":null}` + "`" + `),
+		"map[doc:required]")
+
+	check("gadget update: explicit null on a json with a default",
+		decodeGadgetUpdate(` + "`" + `{"extra":null}` + "`" + `),
+		"map[extra:must not be null]")
+
+	check("gadget update: mandatory json, NUL in a string value",
+		decodeGadgetUpdate(` + "`" + `{"doc":{"a":"\u0000"}}` + "`" + `),
+		"map[doc:must not contain a NUL character]")
+
+	check("gadget update: json with a default, NUL in an object key",
+		decodeGadgetUpdate(` + "`" + `{"extra":{"x\u0000":1}}` + "`" + `),
+		"map[extra:must not contain a NUL character]")
+
+	check("gadget update: json with a default, NUL after an out-of-range number",
+		decodeGadgetUpdate(` + "`" + `{"extra":[1e400,"\u0000"]}` + "`" + `),
+		"map[extra:must not contain a NUL character]")
+
+	check("gadget update: valid documents",
+		decodeGadgetUpdate(` + "`" + `{"doc":{"a":[1,"b"]},"extra":{}}` + "`" + `),
+		"")
+
 	if !ok {
 		os.Exit(1)
 	}
@@ -521,6 +795,57 @@ func TestGeneratedValidate_Runs(t *testing.T) {
 		"update: enum value outside the set on a member with a default: ok, Fields = map[mode:must be one of: auto, manual]",
 		"update: over-length string on an optional nullable member: ok, Fields = map[note:must be at most 3 characters]",
 		"update: explicit null on an optional nullable member: ok, Validate() = nil",
+		"NUL in a mandatory string with a max: ok, Fields = map[name:must not contain a NUL character]",
+		"NUL in a string that is also over its max: ok, Fields = map[name:must not contain a NUL character]",
+		"NUL in a mandatory string with no max: ok, Fields = map[code:must not contain a NUL character]",
+		"NUL in a string with a default: ok, Fields = map[category:must not contain a NUL character]",
+		"NUL in a string with a default and a max: ok, Fields = map[label:must not contain a NUL character]",
+		"NUL in an optional nullable string with a max: ok, Fields = map[note:must not contain a NUL character]",
+		"NUL in an optional text: ok, Fields = map[body:must not contain a NUL character]",
+		"NUL at the very start of a text: ok, Fields = map[body:must not contain a NUL character]",
+		"NUL in an enum value is reported as an enum error: ok, Fields = map[status:must be one of: draft, published]",
+		"NULs in two members are both reported: ok, Fields = map[body:must not contain a NUL character name:must not contain a NUL character]",
+		"an escaped backslash before u0000 is not a NUL in a text: ok, Validate() = nil",
+		"json: NUL in a string value: ok, Fields = map[meta:must not contain a NUL character]",
+		"json: NUL in an object key: ok, Fields = map[meta:must not contain a NUL character]",
+		"json: NUL in a string nested in arrays and objects: ok, Fields = map[meta:must not contain a NUL character]",
+		"json: NUL in a top-level string: ok, Fields = map[meta:must not contain a NUL character]",
+		"json: an escaped backslash before u0000 is not a NUL: ok, Validate() = nil",
+		"json: other control escapes and plain values are fine: ok, Validate() = nil",
+		"json: an explicit null is not a document: ok, Validate() = nil",
+		"update: NUL in a mandatory string with a max: ok, Fields = map[name:must not contain a NUL character]",
+		"update: NUL in a string with a default: ok, Fields = map[category:must not contain a NUL character]",
+		"update: NUL in a string with a default and a max: ok, Fields = map[label:must not contain a NUL character]",
+		"update: NUL in an optional nullable string with a max: ok, Fields = map[note:must not contain a NUL character]",
+		"update: NUL in an optional text: ok, Fields = map[body:must not contain a NUL character]",
+		"update: NUL in an enum value is reported as an enum error: ok, Fields = map[status:must be one of: draft, published]",
+		"update: json NUL in a string value: ok, Fields = map[meta:must not contain a NUL character]",
+		"update: json NUL in an object key: ok, Fields = map[meta:must not contain a NUL character]",
+		"update: an escaped backslash before u0000 is not a NUL: ok, Validate() = nil",
+		"update: a text without NUL is fine: ok, Validate() = nil",
+		"json: an out-of-range number does not hide a later NUL: ok, Fields = map[meta:must not contain a NUL character]",
+		"json: a negative out-of-range number does not hide a later NUL key: ok, Fields = map[meta:must not contain a NUL character]",
+		"json: an out-of-range number alone is fine: ok, Validate() = nil",
+		"update: json: an out-of-range number does not hide a later NUL: ok, Fields = map[meta:must not contain a NUL character]",
+		"gadget: missing mandatory json: ok, Fields = map[doc:required]",
+		"gadget: explicit null on a mandatory json: ok, Fields = map[doc:required]",
+		"gadget: mandatory json, NUL in a string value: ok, Fields = map[doc:must not contain a NUL character]",
+		"gadget: mandatory json, NUL in an object key: ok, Fields = map[doc:must not contain a NUL character]",
+		"gadget: mandatory json, NUL after an out-of-range number: ok, Fields = map[doc:must not contain a NUL character]",
+		"gadget: mandatory json, an escaped backslash before u0000 is not a NUL: ok, Validate() = nil",
+		"gadget: json with a default, explicit null: ok, Fields = map[extra:must not be null]",
+		"gadget: json with a default, NUL in a string value: ok, Fields = map[extra:must not contain a NUL character]",
+		"gadget: json with a default, NUL in an object key: ok, Fields = map[extra:must not contain a NUL character]",
+		"gadget: json with a default, NUL after an out-of-range number: ok, Fields = map[extra:must not contain a NUL character]",
+		"gadget: json with a default, absent is fine: ok, Validate() = nil",
+		"gadget: both json members carry a NUL: ok, Fields = map[doc:must not contain a NUL character extra:must not contain a NUL character]",
+		"gadget update: absence is unchanged: ok, Validate() = nil",
+		"gadget update: explicit null on a mandatory json: ok, Fields = map[doc:required]",
+		"gadget update: explicit null on a json with a default: ok, Fields = map[extra:must not be null]",
+		"gadget update: mandatory json, NUL in a string value: ok, Fields = map[doc:must not contain a NUL character]",
+		"gadget update: json with a default, NUL in an object key: ok, Fields = map[extra:must not contain a NUL character]",
+		"gadget update: json with a default, NUL after an out-of-range number: ok, Fields = map[extra:must not contain a NUL character]",
+		"gadget update: valid documents: ok, Validate() = nil",
 		"",
 	}, "\n")
 	if string(out) != want {

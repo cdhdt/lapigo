@@ -4,8 +4,9 @@ package model
 
 // ValidationError is returned by a generated Validate method when it rejects
 // a request: a missing mandatory member, a string over its declared max
-// length, a value outside a declared enum, or an explicit null against a
-// member whose column does not accept one (spec §6.5, §3.1, §6.6). Fields is
+// length, a value outside a declared enum, an explicit null against a
+// member whose column does not accept one, or a NUL character in a string,
+// text or json member (spec §6.5, §3.1, §6.6). Fields is
 // keyed by wire name -- Field.Column, the same vocabulary used everywhere
 // else a field is named on the wire (spec §6.9.2) -- and its values are
 // short, client-facing reasons such as "required" or "must be one of: draft,
