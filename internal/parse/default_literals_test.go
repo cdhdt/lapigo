@@ -26,6 +26,8 @@ func TestBuildDefault_QuotedKeywordIsText(t *testing.T) {
 		{"double-quoted uuid", `{ type: text, default: "uuid" }`, ir.DefaultLiteral, "uuid"},
 		{"single-quoted uuid", `{ type: text, default: 'uuid' }`, ir.DefaultLiteral, "uuid"},
 		{"enum member now", `{ type: enum, values: [now, later], default: 'now' }`, ir.DefaultLiteral, "now"},
+		{"double-quoted null is the text", `{ type: text, default: "null" }`, ir.DefaultLiteral, "null"},
+		{"single-quoted tilde is the text", `{ type: text, default: '~' }`, ir.DefaultLiteral, "~"},
 		{"quoted keyword with a blank is text too", `{ type: text, default: "now " }`, ir.DefaultLiteral, "now "},
 	}
 	for _, tc := range tests {
@@ -94,6 +96,57 @@ func TestBuildDefault_RejectedForms(t *testing.T) {
 			want: "lapigo.yaml:5:33: field `x` `default` must be a scalar, found a sequence\n" +
 				"   5 |       x: { type: text, default: [a] }\n" +
 				"     |                                 ^",
+		},
+		{
+			// Spec §3.1.1 and §13 say an alias is refused. On the base it was
+			// read as the literal `*`; the refusal had no test of its own.
+			name:  "alias",
+			field: `{ type: text, default: *c }`,
+			want: "lapigo.yaml:5:33: field `x` `default` must be a scalar, found an alias (not supported in a lapigo schema)\n" +
+				"   5 |       x: { type: text, default: *c }\n" +
+				"     |                                 ^",
+		},
+		{
+			// A YAML null is not a value. Read as written it stored the text
+			// `~` (or `null`) in every row that left the field out.
+			name:  "null as a tilde",
+			field: `{ type: text, default: ~ }`,
+			want: "lapigo.yaml:5:33: field `x` `default` must not be null\n" +
+				"   5 |       x: { type: text, default: ~ }\n" +
+				"     |                                 ^\n" +
+				"   remove `default:` if the field has no default; to default to the text, quote it, e.g. `default: \"null\"`",
+		},
+		{
+			name:  "null spelled null on a bounded string",
+			field: `{ type: string, max: 10, default: null }`,
+			want: "lapigo.yaml:5:44: field `x` `default` must not be null\n" +
+				"   5 |       x: { type: string, max: 10, default: null }\n" +
+				"     |                                            ^^^^\n" +
+				"   remove `default:` if the field has no default; to default to the text, quote it, e.g. `default: \"null\"`",
+		},
+		{
+			name:  "null spelled Null",
+			field: `{ type: text, default: Null }`,
+			want: "lapigo.yaml:5:33: field `x` `default` must not be null\n" +
+				"   5 |       x: { type: text, default: Null }\n" +
+				"     |                                 ^^^^\n" +
+				"   remove `default:` if the field has no default; to default to the text, quote it, e.g. `default: \"null\"`",
+		},
+		{
+			name:  "null spelled NULL",
+			field: `{ type: text, default: NULL }`,
+			want: "lapigo.yaml:5:33: field `x` `default` must not be null\n" +
+				"   5 |       x: { type: text, default: NULL }\n" +
+				"     |                                 ^^^^\n" +
+				"   remove `default:` if the field has no default; to default to the text, quote it, e.g. `default: \"null\"`",
+		},
+		{
+			name:  "a default: with nothing after it",
+			field: `{ type: text, default: }`,
+			want: "lapigo.yaml:5:32: field `x` `default` must not be null\n" +
+				"   5 |       x: { type: text, default: }\n" +
+				"     |                                ^\n" +
+				"   remove `default:` if the field has no default; to default to the text, quote it, e.g. `default: \"null\"`",
 		},
 	}
 	for _, tc := range tests {

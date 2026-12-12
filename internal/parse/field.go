@@ -298,7 +298,7 @@ func (r *resolver) buildEnumValues(n ast.Node, fieldName string) []ir.EnumValue 
 // two reserved keywords (spec §3.2) or a literal.
 //
 // A string's literal is the node's value -- the text after quotes and escapes
-// are decoded -- and every other accepted scalar (a number, a boolean, null)
+// are decoded -- and every other accepted scalar (a number, a boolean)
 // carries its text as written, which is what the validator's number grammar
 // is stated against (§3.1.1: `0x10`, `1_000` and `+5` are refused as integers
 // *because* they are read as written).
@@ -310,10 +310,13 @@ func (r *resolver) buildEnumValues(n ast.Node, fieldName string) []ir.EnumValue 
 // is only visible on the token's type.
 //
 // What is not accepted is refused, not interpreted (§13, same row): a block
-// scalar (`|`, `>-`), a tag (`!!str`), an anchor or an alias. Each is a
-// scalar whose source token is not its value -- the token is `|`, `!!str`,
-// `&`, `*` -- and reading the token was the defect: `default: |` stored the
-// default `|`, which Postgres accepts for a varchar(3).
+// scalar (`|`, `>-`), a tag (`!!str`), an anchor, an alias, and a YAML null
+// (`~`, `null`, `Null`, `NULL`, or nothing after `default:`). In each the
+// source token is not a value -- it is `|`, `!!str`, `&`, `*` or `~` -- and
+// reading the token was the defect: `default: |` stored the default `|`,
+// which Postgres accepts for a varchar(3). A null has no text to read at all;
+// a field with no default is written by leaving `default:` out, and the text
+// `null` by quoting it.
 func (r *resolver) buildDefault(n ast.Node, fieldName string) *ir.DefaultValue {
 	start, end := spanOf(n.GetToken())
 	span := source.NewSpan(start, end)
@@ -328,8 +331,12 @@ func (r *resolver) buildDefault(n ast.Node, fieldName string) *ir.DefaultValue {
 			}
 		}
 		return &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: v.Value, Span: span}
-	case *ast.IntegerNode, *ast.FloatNode, *ast.BoolNode, *ast.NullNode, *ast.InfinityNode, *ast.NanNode:
+	case *ast.IntegerNode, *ast.FloatNode, *ast.BoolNode, *ast.InfinityNode, *ast.NanNode:
 		return &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: n.GetToken().Value, Span: span}
+	case *ast.NullNode:
+		r.addNode(n, "remove `default:` if the field has no default; to default to the text, quote it, e.g. `default: \"null\"`",
+			"%s `default` must not be null", fieldContext(fieldName))
+		return nil
 	case *ast.LiteralNode:
 		r.addNode(n, "write the text as a quoted scalar, using \\n for a line break, e.g. `default: \"first line\\nsecond line\"`",
 			"%s `default` must not be a block scalar", fieldContext(fieldName))
