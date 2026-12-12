@@ -1,0 +1,5 @@
+entities:
+  article:
+    fields:
+      id: { type: uuid, pk: true }
+      owner: { type: belongsTo, target: !<tag:yaml.org,2002:str> user }

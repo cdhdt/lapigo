@@ -117,6 +117,36 @@ var goldenCases = []string{
 	// Issue #94: `default: null` on a json field was the JSON null before
 	// #84; it is refused now, and the hint names the quoted form.
 	"default_null_json",
+
+	// Issue #95. Everything below was either goccy's raw "unexpected scalar
+	// value type" with the caret one past the value, or a caret one column
+	// wide under an anchor or alias.
+	//
+	// A tag with no value, or a verbatim tag in a flow mapping, makes goccy
+	// fail before lapigo sees a node, so those are translated from the
+	// syntax error (tagDiagnostic); a verbatim tag in a block mapping parses,
+	// and reaches buildDefault like `!!str abcd` does. All three word the
+	// refusal the same way. default_tag_non_ascii pins the column in runes,
+	// and default_tag_empty_comment that a comment between the tag and what
+	// follows does not hide the tag.
+	"default_tag_empty",
+	"default_tag_null",
+	"default_tag_verbatim_flow",
+	"default_tag_verbatim_block",
+	"default_tag_empty_block",
+	"default_tag_empty_comment",
+	"default_tag_non_ascii",
+	// The key a refused tag sits on is named whichever way it is quoted.
+	"default_tag_double_quoted_key",
+	"default_tag_single_quoted_key",
+	// default_alias is default_anchor's sibling: the caret now spans `*c`,
+	// not only the `*`.
+	"default_alias",
+	// The same raw error was reachable from every value position, not only
+	// `default:`: a number, a sequence entry, a relation's target.
+	"tag_empty_max",
+	"tag_empty_sequence_entry",
+	"tag_verbatim_target",
 }
 
 // successFixtures are the .yaml files under testdata/ that parse cleanly and

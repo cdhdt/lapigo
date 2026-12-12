@@ -1,0 +1,4 @@
+lapigo.yaml:8:13: a value must not carry a tag (`!!str`)
+   8 |           - !!str
+     |             ^^^^^
+   remove the tag; lapigo reads every value as written
