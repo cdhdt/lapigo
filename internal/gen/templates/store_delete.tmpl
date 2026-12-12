@@ -1,8 +1,109 @@
 {{- /*
-The delete concern's stub (step 7 plan, task 0): the per-entity
-<entity>_delete.go renders the header and the package clause and nothing else.
-Task 7 gives it its body.
+The delete concern's template (step 7 plan, task 7): the per-entity
+<entity>_delete.go, Delete and nothing else.
+
+Nearly logic-free, per spec §5.1: every identifier, statement and quoted
+literal arrives already decided in storeDeleteEntityData (store_delete.go),
+and the only control flow is the {{if}} that gives a versioned entity its
+ifMatch parameter and second statement.
+
+Order of a delete (plan C, "Transactions et hooks"): timeout, Begin, deferred
+Rollback, BeforeDelete, DELETE ... RETURNING, AfterDelete, Commit,
+AfterDeleteCommitted. BeforeDelete gets the key and no row: the store does not
+SELECT ... FOR UPDATE first (spec §6.3).
 */ -}}
 {{- define "store/entity_delete.go" -}}
 {{template "header" .}}
+
+// Delete removes the row whose key is id and returns it as it was.
+//
+// It runs in one transaction: the hooks' BeforeDelete, the statement, then
+// AfterDelete, which is handed the deleted row, and an error from either hook
+// takes the delete back. AfterDeleteCommitted runs once the transaction has
+// committed, under the caller's own context and not the store's timeout, and a
+// panic in it is logged and does not change the result: the row is gone, and a
+// caller that saw an error would retry.
+{{- if .HasVersion}}
+//
+// ifMatch is the version the caller read. When it is not nil the row is
+// deleted only if it still has that version; nil deletes whatever version the
+// row has (If-Match: *). A row that is missing and a row at another version
+// cannot be told apart by the statement, and both are reported as
+// ErrVersionConflict. Without ifMatch, a missing row is ErrNotFound.
+{{- else}}
+//
+// A missing row is ErrNotFound.
+{{- end}}
+//
+// A foreign key that still points at the row, or any other unique or foreign
+// key violation, is ErrConflict; the driver's own error stays in the chain for
+// a log.
+func (s *{{.StoreType}}) Delete(ctx context.Context, id {{.PKType}}{{if .HasVersion}}, ifMatch *{{.VersionType}}{{end}}) (*model.{{.GoName}}, error) {
+	db, err := s.conn()
+	if err != nil {
+		return nil, err
+	}
+	// ctx stays the caller's, for AfterDeleteCommitted; txCtx has the deadline
+	// and is what the transaction's work runs under.
+	txCtx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	h := s.hooksOrNoop()
+{{- if .NormalizeKey}}
+	// pgx encodes a date from the zone of the value it is given, so the key is
+	// bound in UTC; converted here, BeforeDelete is handed the key the
+	// statement deletes by and not the caller's own value in another zone.
+	id = id.UTC()
+{{- end}}
+
+	tx, err := db.Begin(txCtx)
+	if err != nil {
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+	// Rolling back after Commit reports the transaction closed, which is not an
+	// error here. If txCtx has expired by the time a failure rolls back, pgx
+	// closes the connection instead, which a pool replaces.
+	defer func() { _ = tx.Rollback(txCtx) }()
+
+	if err := h.BeforeDelete(txCtx, tx, id); err != nil {
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+
+{{if .HasVersion -}}
+	query, args := {{.SQL}}, []any{id}
+	if ifMatch != nil {
+		query, args = {{.VersionedSQL}}, []any{id, *ifMatch}
+	}
+	row, err := {{.ScanFunc}}(tx.QueryRow(txCtx, query, args...))
+{{- else -}}
+	row, err := {{.ScanFunc}}(tx.QueryRow(txCtx, {{.SQL}}, id))
+{{- end}}
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+{{- if .HasVersion}}
+			if ifMatch != nil {
+				return nil, fmt.Errorf({{.ErrFormat}}, ErrVersionConflict)
+			}
+{{- end}}
+			return nil, fmt.Errorf({{.ErrFormat}}, ErrNotFound)
+		}
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+
+	if err := h.AfterDelete(txCtx, tx, &row); err != nil {
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+	if err := tx.Commit(txCtx); err != nil {
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.ErrorContext(ctx, {{.LogMessage}}, "entity", {{.EntityLiteral}}, "panic", r)
+			}
+		}()
+		h.AfterDeleteCommitted(ctx, &row)
+	}()
+	return &row, nil
+}
 {{- end -}}

@@ -1,0 +1,275 @@
+package store
+
+// This file is not Go source in this repository: it is the timestamps driver
+// TestGeneratedStore_Postgres copies, as timestamps_test.go, into the store
+// package of the `full` fixture's generated module, with __MODULE__ replaced
+// by that module's path. It exercises what spec §7.5 asks of a timestamp that
+// is a sort key: the cursor carries the value the database holds, to the
+// microsecond and in UTC (rules 1 and 2), and the cursor's bytes do not depend
+// on the zone of the process that minted it (rule 3).
+
+import (
+	"context"
+	"encoding/base64"
+	"fmt"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODULE__/internal/gen/model"
+)
+
+const (
+	tsClock = "2006-01-02T15:04:05.999999999Z07:00"
+
+	// tsArticleFingerprint is the fingerprint of article's query shape, the
+	// one its cursors carry (it is also in the generated cursor.go).
+	tsArticleFingerprint = "438049d90cc210822a2f11aa70026b89"
+)
+
+// tsInsert inserts an article with the columns that are not null and nothing
+// else. createdAt is sent as the parameter it is: a Go time.Time, which pgx
+// encodes.
+func tsInsert(t *testing.T, c *pgx.Conn, id string, createdAt time.Time) {
+	t.Helper()
+
+	if _, err := c.Exec(context.Background(), `INSERT INTO articles (id, title, status, views, featured, version, created_at)
+		VALUES ($1, 't', 'draft', 0, false, 1, $2)`, id, createdAt); err != nil {
+		t.Fatalf("inserting article %s: %v", id, err)
+	}
+}
+
+// tsText renders u the way the database does.
+func tsText(u pgtype.UUID) string {
+	b := u.Bytes
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// tsTexts renders the ids of a page.
+func tsTexts(items []model.Article) []string {
+	out := make([]string, 0, len(items))
+	for _, a := range items {
+		out = append(out, tsText(a.ID))
+	}
+	return out
+}
+
+// tsPageIDs reads the whole listing of q page by page and returns the ids in
+// the order they came. It stops the test if the listing does not end.
+func tsPageIDs(t *testing.T, s *ArticleStore, limit int) []string {
+	t.Helper()
+
+	q := ArticleListQuery{Limit: limit}
+	var ids []string
+	for pages := 1; ; pages++ {
+		if pages > 100 {
+			t.Fatalf("the listing has not ended after %d pages: the cursor does not advance", pages-1)
+		}
+		items, next, err := s.List(context.Background(), q)
+		if err != nil {
+			t.Fatalf("List page %d: %v", pages, err)
+		}
+		ids = append(ids, tsTexts(items)...)
+		if next == nil {
+			return ids
+		}
+		q.After = *next
+	}
+}
+
+// Rows whose sort values differ by one microsecond, and rows that share one,
+// are told apart by a cursor with no loss at the boundary: a pager that kept a
+// millisecond, a rounded value or a string reformatting of the time would
+// return a row twice or skip one.
+//
+// The newest row is sent from Go with 999 nanoseconds more than the
+// microsecond it ends up at: pgx truncates what timestamptz cannot hold, and
+// the row must come back at the truncated value (rule 1).
+func TestArticleList_MicrosecondNeighbours(t *testing.T) {
+	requireNonUTCLocal(t)
+	c := testConn(t)
+	resetTables(t, c)
+
+	const (
+		newest = "00000000-0000-4000-8000-00000000000a" // smallest id, newest time
+		tieLow = "00000000-0000-4000-8000-00000000000b"
+		tieHi  = "00000000-0000-4000-8000-00000000000c"
+		oldest = "00000000-0000-4000-8000-00000000000d" // largest id, oldest time
+	)
+	t0 := time.Date(2026, 9, 11, 12, 34, 56, 789012000, time.UTC)
+	tsInsert(t, c, newest, t0.Add(2*time.Microsecond+999*time.Nanosecond))
+	tsInsert(t, c, tieLow, t0.Add(time.Microsecond))
+	tsInsert(t, c, tieHi, t0.Add(time.Microsecond))
+	tsInsert(t, c, oldest, t0)
+
+	var stored time.Time
+	if err := c.QueryRow(context.Background(), `SELECT created_at FROM articles WHERE id = $1`, newest).Scan(&stored); err != nil {
+		t.Fatalf("reading the newest row's created_at: %v", err)
+	}
+	if got, want := stored.UTC().Format(tsClock), "2026-09-11T12:34:56.789014Z"; got != want {
+		t.Fatalf("a time sent with 999 extra nanoseconds is stored as %s, want %s (truncated, not rounded)", got, want)
+	}
+
+	want := []string{newest, tieHi, tieLow, oldest}
+	s := &ArticleStore{DB: c}
+	for _, limit := range []int{1, 2, 3, 4} {
+		if got := tsPageIDs(t, s, limit); !reflect.DeepEqual(got, want) {
+			t.Errorf("limit %d: the pages returned\n %v\nwant\n %v", limit, got, want)
+		}
+	}
+
+	// The values the pages return are the stored ones, and in UTC.
+	items, _, err := s.List(context.Background(), ArticleListQuery{Limit: 4})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var times []string
+	for _, a := range items {
+		if a.CreatedAt.Location() != time.UTC {
+			t.Errorf("row %s: created_at is in %s, want UTC", tsText(a.ID), a.CreatedAt.Location())
+		}
+		times = append(times, a.CreatedAt.Format(tsClock))
+	}
+	wantTimes := []string{
+		"2026-09-11T12:34:56.789014Z",
+		"2026-09-11T12:34:56.789013Z",
+		"2026-09-11T12:34:56.789013Z",
+		"2026-09-11T12:34:56.789012Z",
+	}
+	if !reflect.DeepEqual(times, wantTimes) {
+		t.Errorf("the pages returned the times\n %v\nwant\n %v", times, wantTimes)
+	}
+}
+
+// The cursor a page returns names the row's created_at as the database holds
+// it: to the microsecond, in UTC, whatever zone the row was written in and
+// whatever zone the connection reads it back in.
+func TestArticleCursor_FromScannedValue(t *testing.T) {
+	requireNonUTCLocal(t)
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	const (
+		first  = "44444444-4444-4444-8444-444444444444"
+		second = "55555555-5555-4555-8555-555555555555"
+	)
+	if _, err := c.Exec(ctx, `INSERT INTO articles (id, title, status, views, featured, version, created_at) VALUES
+		($1, 't', 'draft', 0, false, 1, '2026-09-11 12:34:56.789012+02'),
+		($2, 't', 'draft', 0, false, 1, '2026-09-11 12:34:56.789011+02')`, first, second); err != nil {
+		t.Fatalf("inserting the rows: %v", err)
+	}
+
+	// What the database holds for the first row, read the way any pgx client
+	// reads it: in the process's zone.
+	var scanned time.Time
+	if err := c.QueryRow(ctx, `SELECT created_at FROM articles WHERE id = $1`, first).Scan(&scanned); err != nil {
+		t.Fatalf("reading created_at: %v", err)
+	}
+	if _, offset := scanned.Zone(); offset == 0 {
+		t.Fatalf("pgx scanned created_at as %v, already UTC: the test could not tell a cursor that normalises from one that does not", scanned)
+	}
+
+	s := &ArticleStore{DB: c}
+	items, next, err := s.List(ctx, ArticleListQuery{Limit: 1})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(items) != 1 || tsText(items[0].ID) != first || next == nil {
+		t.Fatalf("List returned %d rows (next set: %v), want the row %s and a cursor", len(items), next != nil, first)
+	}
+
+	cur, err := decodeArticleCursor(*next)
+	if err != nil {
+		t.Fatalf("the cursor does not decode: %v", err)
+	}
+	if !cur.CreatedAt.Equal(scanned) {
+		t.Errorf("the cursor holds %s, the database holds %s", cur.CreatedAt.Format(tsClock), scanned.Format(tsClock))
+	}
+	if got, want := cur.CreatedAt.Format(tsClock), "2026-09-11T10:34:56.789012Z"; got != want {
+		t.Errorf("the cursor's created_at is %s, want %s", got, want)
+	}
+	if cur.CreatedAt.Location() != time.UTC {
+		t.Errorf("the decoded created_at is in %s, want UTC", cur.CreatedAt.Location())
+	}
+	if got := tsText(cur.ID); got != first {
+		t.Errorf("the cursor's id is %s, want %s", got, first)
+	}
+
+	// The bytes themselves, as the client receives them.
+	raw, err := base64.RawURLEncoding.DecodeString(*next)
+	if err != nil {
+		t.Fatalf("the cursor is not unpadded base64url: %v", err)
+	}
+	want := `{"v":1,"f":"` + tsArticleFingerprint + `","k":{"created_at":"2026-09-11T10:34:56.789012Z","id":"` + first + `"}}`
+	if string(raw) != want {
+		t.Errorf("the cursor reads\n %s\nwant\n %s", raw, want)
+	}
+
+	// And resuming from it lands on the next row, not on the same one.
+	rest, last, err := s.List(ctx, ArticleListQuery{Limit: 1, After: *next})
+	if err != nil {
+		t.Fatalf("List after the cursor: %v", err)
+	}
+	if len(rest) != 1 || tsText(rest[0].ID) != second || last != nil {
+		t.Errorf("List after the cursor returned %v (next set: %v), want only %s", tsTexts(rest), last != nil, second)
+	}
+}
+
+// The cursor of a fixed page of fixed rows, printed for the generator's test
+// of §7.5 rule 3, which runs this test in two processes of different zones
+// and requires the same bytes from both. The rows straddle a daylight-saving
+// change of the zones it uses, so that the local offset of the value that
+// ends the page is not the offset of the first row's.
+//
+// It prints with fmt, not t.Log: the parent reads whole lines off the
+// output, and t.Log indents them. It reads through a connection with no
+// codec configured, as a store's connection is until step 9 sets one.
+func TestArticleCursor_PrintForTZ(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	const (
+		a = "66666666-6666-4666-8666-666666666666"
+		b = "77777777-7777-4777-8777-777777777777"
+		d = "88888888-8888-4888-8888-888888888888"
+	)
+	if _, err := c.Exec(ctx, `INSERT INTO articles (id, title, status, views, featured, version, created_at) VALUES
+		($1, 't', 'draft', 0, false, 1, '2026-09-11 12:34:56.789012+00'),
+		($2, 't', 'draft', 0, false, 1, '2026-01-15 03:04:05.000001+00'),
+		($3, 't', 'draft', 0, false, 1, '2025-12-31 23:59:59.999999+00')`, a, b, d); err != nil {
+		t.Fatalf("inserting the rows: %v", err)
+	}
+
+	items, next, err := (&ArticleStore{DB: c}).List(ctx, ArticleListQuery{Limit: 2})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if got, want := tsTexts(items), []string{a, b}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("the first page is %v, want %v", got, want)
+	}
+	if next == nil {
+		t.Fatal("the first page has no cursor")
+	}
+
+	raw, err := base64.RawURLEncoding.DecodeString(*next)
+	if err != nil {
+		t.Fatalf("the cursor is not unpadded base64url: %v", err)
+	}
+	want := `{"v":1,"f":"` + tsArticleFingerprint + `","k":{"created_at":"2026-01-15T03:04:05.000001Z","id":"` + b + `"}}`
+	if string(raw) != want {
+		t.Errorf("the cursor reads\n %s\nwant\n %s", raw, want)
+	}
+
+	// The zone this process runs in, as an offset at a date that is summer in
+	// the northern hemisphere: the parent checks it, because a TZ the host
+	// cannot load is silently UTC, and a comparison of two UTC runs proves
+	// nothing.
+	_, offset := time.Date(2026, 9, 11, 12, 0, 0, 0, time.Local).Zone()
+	fmt.Printf("LOCALOFFSET=%d\n", offset)
+	fmt.Printf("CURSOR=%s\n", *next)
+}

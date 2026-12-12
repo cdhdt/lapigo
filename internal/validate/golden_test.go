@@ -41,6 +41,14 @@ var goldenCases = []string{
 	"fixed_file_validate",
 	"fixed_file_case_insensitive",
 	"fixed_name_and_file_optional",
+	// fixed_name_hint_json_member is issue #110: the same collision as the
+	// fixture above, on an entity that also has a json member, which makes the
+	// model package declare the conditional helpers jsonbNumberFits,
+	// jsonbRefusal and jsonbUnit. No schema can take one of those names (they
+	// are unexported; a schema-derived name is not), so the hint of a
+	// collision with Optional must be the one the fixture above renders, not
+	// one that changes because of an unrelated json field.
+	"fixed_name_hint_json_member",
 	"sort_key_nullable",
 	"sort_key_decimal",
 	"sort_key_json",

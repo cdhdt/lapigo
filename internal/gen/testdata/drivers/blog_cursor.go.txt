@@ -10,6 +10,7 @@ package store
 import (
 	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,20 +77,57 @@ func TestBlogPostCursor_RoundTrip(t *testing.T) {
 	}
 }
 
-// TestBlogPostCursor_DateIsNormalisedToUTC kills the mutation that drops
-// FieldTypeDate from the UTC normalisation: a date written with an offset
-// that lands on UTC midnight is the same position as the plain spelling, and
-// what reaches the query is in UTC.
-func TestBlogPostCursor_DateIsNormalisedToUTC(t *testing.T) {
+// TestBlogPostCursor_DateWithAnOffsetIsNotCanonical: a date written with an
+// offset that lands on UTC midnight is the same position as the plain
+// spelling, and the decoder used to normalise it. It now refuses it, because
+// the encoder never mints it and one position has one cursor (spec §7.4,
+// issue #71).
+func TestBlogPostCursor_DateWithAnOffsetIsNotCanonical(t *testing.T) {
 	got, err := decodeBlogPostCursor(b64(blogBody(blogFingerprint, `"published"`, `"2026-01-02T02:00:00+02:00"`, `"hello-world"`)))
-	if err != nil {
-		t.Fatalf("decodeBlogPostCursor: %v", err)
+	if want := "blog_post cursor: invalid cursor: not in canonical form"; errString(err) != want {
+		t.Errorf("decodeBlogPostCursor error = %q, want %q", errString(err), want)
 	}
-	if want := "2026-01-02T00:00:00Z"; got.PublishedOn.Format(time.RFC3339Nano) != want {
-		t.Errorf("decoded published_on = %q, want %q", got.PublishedOn.Format(time.RFC3339Nano), want)
+	if got != (decodedBlogPostCursor{}) {
+		t.Errorf("decodeBlogPostCursor returned %+v, want the zero cursor", got)
 	}
-	if got.PublishedOn.Location() != time.UTC {
-		t.Errorf("decoded published_on is in %v, want UTC", got.PublishedOn.Location())
+}
+
+// TestBlogPostCursor_RoundTripEscapedSlug pins the other direction of the
+// canonical form for a string key: what the encoder writes for a character
+// encoding/json escapes ('<', '>', '&', U+2028) decodes and re-encodes to the
+// same bytes, so a cursor the store minted is never refused by the store.
+func TestBlogPostCursor_RoundTripEscapedSlug(t *testing.T) {
+	for _, c := range []struct{ slug, wantEscaped string }{
+		{"a<b>&c", `"a\u003cb\u003e\u0026c"`},
+		{"a\u2028b", `"a\u2028b"`},
+		{"caf\u00e9", `"café"`},
+		{"quo\"te\\", `"quo\"te\\"`},
+		{"tab\tnl\n", `"tab\tnl\n"`},
+		{"emoji 😀", `"emoji 😀"`},
+	} {
+		slug, wantEscaped := c.slug, c.wantEscaped
+		row := sampleBlogPost()
+		row.Slug = slug
+		cursor, err := encodeBlogPostCursor(row)
+		if err != nil {
+			t.Fatalf("encodeBlogPostCursor(%q): %v", slug, err)
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(cursor)
+		if err != nil {
+			t.Fatalf("decoding the cursor of %q: %v", slug, err)
+		}
+		want := blogBody(blogFingerprint, `"published"`, `"2026-01-02T00:00:00Z"`, wantEscaped)
+		if string(raw) != want {
+			t.Errorf("payload of %q =\n%s\nwant\n%s", slug, raw, want)
+		}
+		got, err := decodeBlogPostCursor(cursor)
+		if err != nil {
+			t.Errorf("decodeBlogPostCursor refused the cursor it minted for %q: %v", slug, err)
+			continue
+		}
+		if got.Slug != slug {
+			t.Errorf("decoded slug = %q, want %q", got.Slug, slug)
+		}
 	}
 }
 
@@ -106,6 +144,7 @@ func TestBlogPostCursor_Rejects(t *testing.T) {
 	const descFingerprint = "2ad1fd4d0bcac8bf17f460a3d6fdf28e"
 
 	const p = "blog_post cursor: invalid cursor: "
+	const canonical = p + "not in canonical form"
 	const (
 		okStatus = `"published"`
 		okDate   = `"2026-01-02T00:00:00Z"`
@@ -128,6 +167,22 @@ func TestBlogPostCursor_Rejects(t *testing.T) {
 		{"a NUL byte in the string key", b64(blogBody(blogFingerprint, okStatus, okDate, `"a\u0000b"`)), p + `member "slug" contains a NUL byte`},
 		{"a lone NUL as the string key", b64(blogBody(blogFingerprint, okStatus, okDate, `"\u0000"`)), p + `member "slug" contains a NUL byte`},
 		{"the string key as a number", b64(blogBody(blogFingerprint, okStatus, okDate, `7`)), p + `member "slug" has the wrong JSON type (number)`},
+
+		// Positions the encoder could have minted, in a spelling it would not
+		// (spec §7.4, issue #71): the decoder re-encodes what it decoded and
+		// compares bytes.
+		{"the string key with an escaped letter", b64(blogBody(blogFingerprint, okStatus, okDate, `"hello-w\u006frld"`)), canonical},
+		{"the string key with an escaped solidus", b64(blogBody(blogFingerprint, okStatus, okDate, `"hello\/world"`)), canonical},
+		{"the string key with a raw '<'", b64(blogBody(blogFingerprint, okStatus, okDate, `"a<b"`)), canonical},
+		{"the string key with an escaped accent", b64(blogBody(blogFingerprint, okStatus, okDate, `"caf\u00e9"`)), canonical},
+		{"the string key with an invalid UTF-8 byte", b64(blogBody(blogFingerprint, okStatus, okDate, "\"a\xffb\"")), canonical},
+		{"the string key with a lone surrogate", b64(blogBody(blogFingerprint, okStatus, okDate, `"a\ud800b"`)), canonical},
+		{"the enum with an escaped letter", b64(blogBody(blogFingerprint, `"p\u0075blished"`, okDate, okSlug)), canonical},
+		{"a date with a zero fraction", b64(blogBody(blogFingerprint, okStatus, `"2026-01-02T00:00:00.0Z"`, okSlug)), canonical},
+		{"a date as -00:00", b64(blogBody(blogFingerprint, okStatus, `"2026-01-02T00:00:00-00:00"`, okSlug)), canonical},
+		{"a date as +00:00", b64(blogBody(blogFingerprint, okStatus, `"2026-01-02T00:00:00+00:00"`, okSlug)), canonical},
+		{"the key members in the other order", b64(`{"v":1,"f":"` + blogFingerprint + `","k":{"slug":` + okSlug + `,"status":` + okStatus + `,"published_on":` + okDate + `}}`), canonical},
+		{"a member name in upper case", b64(strings.Replace(blogBody(blogFingerprint, okStatus, okDate, okSlug), `"slug":`, `"SLUG":`, 1)), canonical},
 	}
 
 	for _, c := range cases {
@@ -146,4 +201,53 @@ func TestBlogPostCursor_Rejects(t *testing.T) {
 			t.Errorf("%s: rejected but returned %+v, want the zero cursor", c.name, got)
 		}
 	}
+}
+
+// FuzzDecodeBlogPostCursor is the decoder's property over any input, for the
+// key types the `full` fixture's fuzz target does not reach: an enum, a date
+// and a string, whose JSON spellings (escapes, invalid UTF-8, lone surrogates)
+// are where the canonical form has the most to refuse. For any string the
+// decoder never panics, and either fails with an error wrapping
+// ErrInvalidCursor and returns the zero position, or succeeds and the cursor
+// it was given is, byte for byte, the cursor the encoder mints for the
+// position it returned (spec §7.4, issue #71). Run as an ordinary test it runs
+// its seeds; TestStoreCursor_Fuzz runs it under -fuzz.
+func FuzzDecodeBlogPostCursor(f *testing.F) {
+	const (
+		okStatus = `"published"`
+		okDate   = `"2026-01-02T00:00:00Z"`
+	)
+	minted, err := encodeBlogPostCursor(sampleBlogPost())
+	if err != nil {
+		f.Fatalf("encodeBlogPostCursor: %v", err)
+	}
+	f.Add(minted)
+	f.Add(b64(blogBody(blogFingerprint, okStatus, okDate, `"a\u003cb\u0026c"`)))
+	f.Add(b64(blogBody(blogFingerprint, okStatus, okDate, `"a<b"`)))
+	f.Add(b64(blogBody(blogFingerprint, okStatus, okDate, `"caf\u00e9"`)))
+	f.Add(b64(blogBody(blogFingerprint, okStatus, okDate, "\"a\xffb\"")))
+	f.Add(b64(blogBody(blogFingerprint, okStatus, okDate, `"a\ud800b"`)))
+	f.Add(b64(blogBody(blogFingerprint, okStatus, `"2026-01-02T00:00:00+00:00"`, `"x"`)))
+	f.Add(b64(blogBody(blogFingerprint, `"p\u0075blished"`, okDate, `"x"`)))
+	f.Add(b64(`{"v":1,"f":"` + blogFingerprint + `","k":{"slug":"x","status":"draft","published_on":"2026-01-02T00:00:00Z"}}`))
+
+	f.Fuzz(func(t *testing.T, input string) {
+		got, err := decodeBlogPostCursor(input)
+		if err != nil {
+			if !errors.Is(err, ErrInvalidCursor) {
+				t.Fatalf("decodeBlogPostCursor(%q) error %q does not wrap ErrInvalidCursor", input, err)
+			}
+			if got != (decodedBlogPostCursor{}) {
+				t.Fatalf("decodeBlogPostCursor(%q) failed with %q but returned the position %+v", input, err, got)
+			}
+			return
+		}
+		again, err := encodeBlogPostCursor(&model.BlogPost{Status: got.Status, PublishedOn: got.PublishedOn, Slug: got.Slug})
+		if err != nil {
+			t.Fatalf("decodeBlogPostCursor(%q) accepted a position that does not encode: %v", input, err)
+		}
+		if again != input {
+			t.Fatalf("decodeBlogPostCursor accepted %q, the position %+v, whose one cursor is %q", input, got, again)
+		}
+	})
 }

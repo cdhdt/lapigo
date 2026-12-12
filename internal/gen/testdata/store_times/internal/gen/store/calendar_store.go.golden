@@ -8,18 +8,23 @@ import (
 	"fmt"
 	"time"
 
+	"example.com/lapigotest/internal/gen/hooks"
 	"example.com/lapigotest/internal/gen/model"
 	"github.com/jackc/pgx/v5"
 )
 
 // CalendarStore is the store of entity "calendar": the typed way to read
-// its rows.
+// and write its rows.
 //
 // It has no constructor; fill the exported fields. A store holds no state of
 // its own, so it is safe for concurrent use exactly when its DB is.
 type CalendarStore struct {
 	// DB runs the store's statements. It must not be nil.
 	DB DB
+
+	// Hooks is run inside each write's transaction (and after its commit); nil
+	// means hooks.NoopCalendarHooks{}.
+	Hooks hooks.CalendarHooks
 }
 
 // conn returns the DB, or an error when the store was built without one, so
@@ -29,6 +34,15 @@ func (s *CalendarStore) conn() (DB, error) {
 		return nil, errors.New("calendar store: nil DB")
 	}
 	return s.DB, nil
+}
+
+// hooksOrNoop returns the store's hooks, or the no-op implementation when it
+// has none.
+func (s *CalendarStore) hooksOrNoop() hooks.CalendarHooks {
+	if s.Hooks == nil {
+		return hooks.NoopCalendarHooks{}
+	}
+	return s.Hooks
 }
 
 // scanCalendar reads one row, in the column order of the statements that

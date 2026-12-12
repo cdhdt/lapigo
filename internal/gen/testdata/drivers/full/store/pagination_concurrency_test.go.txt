@@ -1,0 +1,448 @@
+package store
+
+// This file is not Go source in this repository: it is the concurrency driver
+// TestGeneratedStore_Postgres copies, as pagination_concurrency_test.go, into
+// the store package of the `full` fixture's generated module, with __MODULE__
+// replaced by that module's path. It reads a listing page by page while other
+// connections insert rows into it, which is the one situation an offset pager
+// gets wrong and a keyset pager is for (spec §7.7).
+//
+// The same test runs a second time under -race (TestStorePagination_Race in
+// the generator's own tests). Two goroutines call the store at once, each
+// through an ArticleStore of its own on a connection of its own; the writers
+// use plain SQL. The two readers share nothing but the database, the channels
+// and the store's package-level state, so a data race the detector reports is
+// in that state: it is what a store method shares between calls.
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+// concUUID is the n-th uuid of a deterministic sequence whose order is not the
+// order of n: the leading digits are scrambled, so that rows inserted in order
+// of n are not in order of id.
+func concUUID(n int) string {
+	return fmt.Sprintf("%08x-0000-4000-8000-%012x", uint32(n)*2654435761, n)
+}
+
+// concText renders u the way the database does.
+func concText(u pgtype.UUID) string {
+	b := u.Bytes
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// concInsert inserts one article with the columns that are not null and
+// nothing else, and reports whether the row went in. A key that is already
+// taken is not an error: the writers derive ids from the position a cursor
+// names, and two positions can derive the same id.
+func concInsert(c *pgx.Conn, id pgtype.UUID, createdAt time.Time) (bool, error) {
+	tag, err := c.Exec(context.Background(), `INSERT INTO articles (id, title, status, views, featured, version, created_at)
+		VALUES ($1, 'w', 'draft', 0, false, 1, $2) ON CONFLICT (id) DO NOTHING`, id, createdAt)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// concNeighbour returns an id that sorts, bytewise as the database orders
+// uuids, just above (above=true) or just below (above=false) id: the first
+// byte that can move is moved by one. Inserted at the very timestamp of a
+// cursor, the row lands on one side of it or the other, which is the tie that
+// only the last sort key breaks.
+func concNeighbour(id pgtype.UUID, above bool) pgtype.UUID {
+	out := id
+	for i := range out.Bytes {
+		if above && out.Bytes[i] != 0xff {
+			out.Bytes[i]++
+			return out
+		}
+		if !above && out.Bytes[i] != 0x00 {
+			out.Bytes[i]--
+			return out
+		}
+	}
+	return out
+}
+
+// concAfter reports whether (at, id) sorts after (prevAt, prevID) in the
+// entity's sort, which is descending on both keys.
+func concAfter(at time.Time, id pgtype.UUID, prevAt time.Time, prevID pgtype.UUID) bool {
+	if !at.Equal(prevAt) {
+		return at.Before(prevAt)
+	}
+	return bytes.Compare(id.Bytes[:], prevID.Bytes[:]) < 0
+}
+
+// Where a writer put a row, relative to the reader.
+const (
+	concFree  = "free"  // anywhere in the listing's time range
+	concBelow = "below" // at a cursor's timestamp, id just below the cursor's: ahead of the reader
+	concAbove = "above" // at a cursor's timestamp, id just above the cursor's: behind the reader
+)
+
+// concWriters records the rows the writers put into the listing, and where,
+// to tell them from the rows that were there to begin with and to tell which
+// of them the reader was bound to return.
+type concWriters struct {
+	mu   sync.Mutex
+	kind map[string]string
+}
+
+func (w *concWriters) add(id pgtype.UUID, kind string) {
+	w.mu.Lock()
+	w.kind[concText(id)] = kind
+	w.mu.Unlock()
+}
+
+func (w *concWriters) kindOf(id string) string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.kind[id]
+}
+
+func (w *concWriters) count() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.kind)
+}
+
+// ids returns the rows of one kind.
+func (w *concWriters) ids(kind string) []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var out []string
+	for id, k := range w.kind {
+		if k == kind {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// A listing read in pages of ten, while two other connections insert rows
+// into it and a second reader pages through it as well, returns every row that
+// was there when it began exactly once, no row twice, and always in the sort's
+// order.
+//
+// One writer is aimed: after each page it inserts two rows at the very
+// timestamp of the cursor that page returned, one whose id is just below the
+// cursor's (in the descending sort that row is ahead of the reader) and one
+// just above (behind it). The reader waits for both inserts to be committed
+// before it reads the next page, so the test knows on which side of the
+// reader each of them lies: every row just below a cursor must be returned,
+// by the next page, and no row just above one may ever be. (Were
+// the reader to start the next page without waiting, the insert would commit
+// after that page's snapshot, and the next page after that: the row would
+// then be behind the reader's cursor, not ahead of it, and the boundary would
+// go untested without any failure.) The other
+// writer inserts rows anywhere in the listing's time range for as long as the
+// reader reads, which is where a row appears or not while a page is being
+// read.
+//
+// The second reader lists the whole table with a page size of its own, on its
+// own connection and its own ArticleStore, and is held to the same account of
+// the rows that were there to begin with. It is also what makes the race run
+// worth anything: it is the second goroutine to go through the store.
+func TestArticleList_ConcurrentInsertsNeverSkipOrDuplicate(t *testing.T) {
+	reader := testConn(t)
+	resetTables(t, reader)
+
+	const (
+		baseRows = 1000
+		values   = 100
+		limit    = 10
+		// The second reader's page size: not the first's, so that the two
+		// do not ask the same question at the same moment.
+		shadowLimit = 7
+	)
+	base := time.Date(2026, 3, 1, 8, 0, 0, 0, time.UTC)
+	baseIDs := make(map[string]bool, baseRows)
+	for n := 0; n < baseRows; n++ {
+		id := mustUUID(t, concUUID(n))
+		if _, err := concInsert(reader, id, base.Add(time.Duration(n%values)*time.Hour)); err != nil {
+			t.Fatalf("inserting base row %d: %v", n, err)
+		}
+		baseIDs[concText(id)] = true
+	}
+	if len(baseIDs) != baseRows {
+		t.Fatalf("%d distinct base ids, want %d", len(baseIDs), baseRows)
+	}
+
+	writers := &concWriters{kind: map[string]string{}}
+	var goroutineErrs []error
+	var errMu sync.Mutex
+	fail := func(err error) {
+		errMu.Lock()
+		goroutineErrs = append(goroutineErrs, err)
+		errMu.Unlock()
+	}
+
+	// positions carries the cursor of each page to the aimed writer, which
+	// answers on acks once its rows are in.
+	positions := make(chan decodedArticleCursor)
+	acks := make(chan struct{})
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+
+	aimed := testConn(t)
+	var justBelow, justAbove atomic.Int64
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for pos := range positions {
+			below := concNeighbour(pos.ID, false)
+			if ok, err := concInsert(aimed, below, pos.CreatedAt); err != nil {
+				fail(fmt.Errorf("aimed insert just below a cursor: %w", err))
+			} else if ok {
+				writers.add(below, concBelow)
+				justBelow.Add(1)
+			}
+			above := concNeighbour(pos.ID, true)
+			if ok, err := concInsert(aimed, above, pos.CreatedAt); err != nil {
+				fail(fmt.Errorf("aimed insert just above a cursor: %w", err))
+			} else if ok {
+				writers.add(above, concAbove)
+				justAbove.Add(1)
+			}
+			acks <- struct{}{}
+		}
+	}()
+
+	free := testConn(t)
+	var freeInserted atomic.Int64
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		rng := rand.New(rand.NewPCG(1, 2))
+		for n := uint32(0); ; n++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			// The last four bytes are a counter, so no two ids of this
+			// writer are equal; the rest is random.
+			var id pgtype.UUID
+			for i := 0; i < 12; i++ {
+				id.Bytes[i] = byte(rng.UintN(256))
+			}
+			id.Bytes[12], id.Bytes[13], id.Bytes[14], id.Bytes[15] = byte(n>>24), byte(n>>16), byte(n>>8), byte(n)
+			id.Valid = true
+			at := base.Add(time.Duration(rng.IntN(values*60)) * time.Minute)
+			ok, err := concInsert(free, id, at)
+			if err != nil {
+				fail(fmt.Errorf("free insert: %w", err))
+				return
+			}
+			if ok {
+				writers.add(id, concFree)
+				freeInserted.Add(1)
+			}
+		}
+	}()
+
+	// The second reader. It keeps its findings to itself until the others
+	// have stopped, and is read after wg.Wait.
+	shadow := testConn(t)
+	shadowSeen := make(map[string]bool)
+	shadowPages := 0
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ss := &ArticleStore{DB: shadow}
+		sq := ArticleListQuery{Limit: shadowLimit}
+		var prevAt time.Time
+		var prevID pgtype.UUID
+		havePrev := false
+		for {
+			shadowPages++
+			if shadowPages > 5000 {
+				fail(fmt.Errorf("the second reader's listing has not ended after %d pages", shadowPages-1))
+				return
+			}
+			items, next, err := ss.List(context.Background(), sq)
+			if err != nil {
+				fail(fmt.Errorf("second reader, List page %d: %w", shadowPages, err))
+				return
+			}
+			for _, a := range items {
+				id := concText(a.ID)
+				if shadowSeen[id] {
+					fail(fmt.Errorf("second reader, page %d returned row %s a second time", shadowPages, id))
+				}
+				shadowSeen[id] = true
+				if havePrev && !concAfter(a.CreatedAt, a.ID, prevAt, prevID) {
+					fail(fmt.Errorf("second reader, page %d: row (%s, %s) comes after (%s, %s) in the listing but does not sort after it",
+						shadowPages, a.CreatedAt.Format(time.RFC3339Nano), id, prevAt.Format(time.RFC3339Nano), concText(prevID)))
+				}
+				prevAt, prevID, havePrev = a.CreatedAt, a.ID, true
+			}
+			if next == nil {
+				return
+			}
+			sq.After = *next
+		}
+	}()
+
+	s := &ArticleStore{DB: reader}
+	seen := make(map[string]bool)
+	var prevAt time.Time
+	var prevID pgtype.UUID
+	havePrev := false
+	q := ArticleListQuery{Limit: limit}
+	pages := 0
+	inflight := false
+	waitAimed := func() {
+		if !inflight {
+			return
+		}
+		select {
+		case <-acks:
+			inflight = false
+		case <-time.After(30 * time.Second):
+			t.Fatalf("the aimed writer did not finish its inserts")
+		}
+	}
+	for {
+		pages++
+		if pages > 5000 {
+			t.Fatalf("the listing has not ended after %d pages", pages-1)
+		}
+		// The aimed writer's rows for the cursor the previous page returned
+		// are committed before this page is read: the one just below that
+		// cursor is the first row this page must return.
+		waitAimed()
+		items, next, err := s.List(context.Background(), q)
+		if err != nil {
+			t.Fatalf("List page %d: %v", pages, err)
+		}
+		for _, a := range items {
+			id := concText(a.ID)
+			if seen[id] {
+				t.Errorf("page %d returned row %s a second time", pages, id)
+			}
+			seen[id] = true
+			if havePrev && !concAfter(a.CreatedAt, a.ID, prevAt, prevID) {
+				t.Errorf("page %d: row (%s, %s) comes after (%s, %s) in the listing but does not sort after it",
+					pages, a.CreatedAt.Format(time.RFC3339Nano), id, prevAt.Format(time.RFC3339Nano), concText(prevID))
+			}
+			prevAt, prevID, havePrev = a.CreatedAt, a.ID, true
+		}
+		if next == nil {
+			break
+		}
+		cur, err := decodeArticleCursor(*next)
+		if err != nil {
+			t.Fatalf("the cursor of page %d does not decode: %v", pages, err)
+		}
+		q.After = *next
+		select {
+		case positions <- cur:
+			inflight = true
+		case <-time.After(30 * time.Second):
+			t.Fatalf("the aimed writer did not take the position after page %d", pages)
+		}
+	}
+	close(done)
+	close(positions)
+	wg.Wait()
+
+	for _, err := range goroutineErrs {
+		t.Error(err)
+	}
+
+	missed := 0
+	for id := range baseIDs {
+		if !seen[id] {
+			missed++
+			if missed <= 5 {
+				t.Errorf("base row %s was never returned", id)
+			}
+		}
+	}
+	if missed != 0 {
+		t.Errorf("%d of %d base rows were skipped", missed, baseRows)
+	}
+	shadowMissed := 0
+	for id := range baseIDs {
+		if !shadowSeen[id] {
+			shadowMissed++
+		}
+	}
+	if shadowMissed != 0 {
+		t.Errorf("the second reader skipped %d of %d base rows in %d pages", shadowMissed, baseRows, shadowPages)
+	}
+
+	// The boundary the aimed writer exists for. A row written at a cursor's
+	// timestamp with an id just below the cursor's is ahead of the reader
+	// and must come back; one with an id just above is behind it and must
+	// not. Counted by where each row landed, not by whether its INSERT
+	// succeeded: an insert that went in on the wrong side of the reader
+	// would count the same.
+	belowIDs, aboveIDs := writers.ids(concBelow), writers.ids(concAbove)
+	belowReturned, aboveReturned := 0, 0
+	for _, id := range belowIDs {
+		if seen[id] {
+			belowReturned++
+		}
+	}
+	for _, id := range aboveIDs {
+		if seen[id] {
+			aboveReturned++
+		}
+	}
+	if belowReturned != len(belowIDs) {
+		t.Errorf("%d of the %d rows inserted just below a cursor were returned, want all of them", belowReturned, len(belowIDs))
+	}
+	if aboveReturned != 0 {
+		t.Errorf("%d of the %d rows inserted just above a cursor were returned, want none", aboveReturned, len(aboveIDs))
+	}
+	returnedNew := 0
+	for id := range seen {
+		if baseIDs[id] {
+			continue
+		}
+		returnedNew++
+		if writers.kindOf(id) == "" {
+			t.Errorf("row %s was returned and is neither a base row nor one a writer inserted", id)
+		}
+	}
+
+	// The test would pass for the wrong reason if the writers never ran
+	// alongside the reader, or if the reader saw none of what they wrote
+	// (it read a snapshot), or all of it (it read rows behind its cursor).
+	//
+	// One position per page but the last. An insert is skipped only when the
+	// id it derives is already a row's (the id just above the one just below
+	// a cursor is the cursor's own, when that page ended on an inserted row),
+	// so nearly every position yields both rows.
+	if got, min := justBelow.Load(), int64(pages-1)*9/10; got < min {
+		t.Errorf("the aimed writer put %d rows just below a cursor in %d pages, want at least %d", got, pages, min)
+	}
+	if got, min := justAbove.Load(), int64(pages-1)*9/10; got < min {
+		t.Errorf("the aimed writer put %d rows just above a cursor in %d pages, want at least %d", got, pages, min)
+	}
+	if freeInserted.Load() == 0 {
+		t.Errorf("the free writer inserted nothing")
+	}
+	if returnedNew == 0 {
+		t.Errorf("none of the %d rows inserted meanwhile was returned: the reader saw a snapshot, not a listing", writers.count())
+	}
+	if returnedNew >= writers.count() {
+		t.Errorf("all %d rows inserted meanwhile were returned: rows behind the reader's cursor came back", writers.count())
+	}
+	t.Logf("%d pages over %d base rows; %d rows inserted meanwhile (%d just below a cursor, %d just above), %d of them returned (%d just below, %d just above); the second reader read %d pages",
+		pages, baseRows, writers.count(), len(belowIDs), len(aboveIDs), returnedNew, belowReturned, aboveReturned, shadowPages)
+}

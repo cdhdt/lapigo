@@ -162,6 +162,14 @@ var defaultCorpus = []defaultCase{
 	// A zero is judged on the width of its exponent alone (whyZeroExponent).
 	{decimalDecl, "0e9999999", true, ""},
 	{decimalDecl, "0e99999999", false, whyZeroExponent},
+	// The bounds spec §3.1.1 states (issue #110): Postgres stores a zero with
+	// a positive exponent up to 1073741823 and refuses the rest, a negative
+	// exponent of this width included, with `value overflows numeric format`.
+	// Only the first row is stricter than the server.
+	{decimalDecl, "0e1073741823", false, whyZeroExponent},
+	{decimalDecl, "0e1073741824", false, ""},
+	{decimalDecl, "0e9999999999", false, ""},
+	{decimalDecl, "0e-99999999", false, ""},
 	{decimalDecl, "0e-16383", true, ""},
 	{decimalDecl, "0e-16384", false, ""},
 	{decimalDecl, longDigits(131072), true, ""},

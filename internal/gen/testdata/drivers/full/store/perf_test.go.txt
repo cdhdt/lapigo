@@ -1,0 +1,373 @@
+package store
+
+// This file is not Go source in this repository: it is the perf driver
+// TestStoreList_BufferInvariance copies, as perf_test.go, into the store
+// package of the `full` fixture's generated module, with __MODULE__ replaced
+// by that module's path. It is the measuring half of the §8.1 assertion; the
+// judging half, and the reasoning behind every threshold, is
+// internal/gen/store_perf_test.go.
+//
+// It seeds 500 000 articles, runs the statements List really sends under
+// EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON), page 1 and a deep page, and prints
+// each plan as a line the parent reads:
+//
+//	PLAN <scenario> <mode> <depth> <the plan's JSON, on one line>
+//
+// It decides nothing itself. It is not part of TestGeneratedStore_Postgres's
+// run, which takes every driver: it costs half a minute, so a run names it
+// (see optInDrivers in pgtest_test.go).
+//
+// Each scenario is measured twice. "custom" is EXPLAIN with the arguments
+// bound, which Postgres always plans for those very values. "generic" is the
+// plan a prepared statement settles on after five executions, which pgx's
+// default statement cache reaches: it is measured through PREPARE and EXECUTE
+// under plan_cache_mode = force_generic_plan, because EXPLAIN with bound
+// parameters cannot show it.
+//
+// Three more scenarios, "control_*", measure statements that are broken on
+// purpose: the parent requires each to be refused.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODULE__/internal/gen/model"
+)
+
+const (
+	// perfRows is the number of articles seeded.
+	perfRows = 500000
+	// perfPageSize is the page size every measured List asks for.
+	perfPageSize = 20
+)
+
+// perfSeed fills the empty articles and users tables.
+//
+// The data is deterministic (hashint4, md5, generate_series: no random()), so
+// two runs measure the same table, and it is shaped to make a wrong plan show:
+//
+//   - the ids are md5 digests, so insertion order is not id order and the heap
+//     is not in sort order, as in a real table;
+//   - created_at takes 2 000 distinct values, 250 rows each, so the first sort
+//     key is massively tied and the unique second key decides every position.
+//     It also makes a direction mismatch expensive: the incremental sort that
+//     results has to read a whole group of 250 equal timestamps;
+//   - status is 0.2 % draft, 69.8 % published, 30 % in_progress, so one filter
+//     value is rare and one is common;
+//   - author_id has 50 values and NULL.
+func perfSeed(t *testing.T, c *pgx.Conn) {
+	t.Helper()
+
+	ctx := context.Background()
+	for _, stmt := range []string{
+		`INSERT INTO users (id, email, handle)
+		 SELECT md5('user' || g)::uuid, 'u' || g || '@example.com', 'h' || g FROM generate_series(0, 49) g`,
+		`INSERT INTO articles (id, title, status, views, featured, version, created_at, author_id)
+		 SELECT md5('article' || g)::uuid,
+		        't',
+		        CASE WHEN abs(hashint4(g)::bigint) % 1000 < 2 THEN 'draft'
+		             WHEN abs(hashint4(g)::bigint) % 1000 < 700 THEN 'published'
+		             ELSE 'in_progress' END,
+		        0, false, 1,
+		        '2026-01-01 00:00:00+00'::timestamptz + ((g::bigint * 7919) % 2000) * interval '1 minute',
+		        CASE WHEN abs(hashint4(g + 1)::bigint) % 51 = 50 THEN NULL
+		             ELSE md5('user' || (abs(hashint4(g + 1)::bigint) % 51))::uuid END
+		 FROM generate_series(1, 500000) g`,
+		// Statistics, and the visibility map an index-only plan reads.
+		`VACUUM ANALYZE articles`,
+	} {
+		if _, err := c.Exec(ctx, stmt); err != nil {
+			t.Fatalf("seeding: %v\n%s", err, stmt)
+		}
+	}
+
+	var rows int
+	if err := c.QueryRow(ctx, `SELECT count(*) FROM articles`).Scan(&rows); err != nil {
+		t.Fatalf("counting the seeded rows: %v", err)
+	}
+	if rows != perfRows {
+		t.Fatalf("seeded %d articles, want %d", rows, perfRows)
+	}
+	fmt.Printf("SEED rows=%d\n", rows)
+}
+
+// perfDB is what the measuring needs of a connection or a transaction.
+type perfDB interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// perfPlan runs one EXPLAIN statement and returns its JSON plan on one line.
+// args are bound by the extended protocol, or, when simple is set, written
+// into the text by pgx (which is how EXECUTE gets literal values).
+func perfPlan(t *testing.T, db perfDB, sql string, args []any, simple bool) string {
+	t.Helper()
+
+	all := args
+	if simple {
+		all = append([]any{pgx.QueryExecModeSimpleProtocol}, args...)
+	}
+	rows, err := db.Query(context.Background(), sql, all...)
+	if err != nil {
+		t.Fatalf("explain: %v\n%s", err, sql)
+	}
+	defer rows.Close()
+	var plan string
+	if !rows.Next() {
+		t.Fatalf("explain returned no row: %v\n%s", rows.Err(), sql)
+	}
+	if err := rows.Scan(&plan); err != nil {
+		t.Fatalf("explain: scanning the plan: %v", err)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	var one bytes.Buffer
+	if err := json.Compact(&one, []byte(plan)); err != nil {
+		t.Fatalf("explain: the plan is not JSON: %v", err)
+	}
+	return one.String()
+}
+
+const perfExplain = `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) `
+
+// perfCustomPlan is the plan Postgres makes for q's own argument values.
+func perfCustomPlan(t *testing.T, db perfDB, q recordedQuery) string {
+	t.Helper()
+	return perfPlan(t, db, perfExplain+q.SQL, q.Args, false)
+}
+
+// perfGenericPlan is the plan of q as a prepared statement planned without
+// its argument values.
+func perfGenericPlan(t *testing.T, db perfDB, q recordedQuery) string {
+	t.Helper()
+
+	ctx := context.Background()
+	for _, stmt := range []string{`SET plan_cache_mode = force_generic_plan`, `PREPARE perf_stmt AS ` + q.SQL} {
+		if _, err := db.Exec(ctx, stmt); err != nil {
+			t.Fatalf("generic plan: %v\n%s", err, stmt)
+		}
+	}
+	defer func() {
+		for _, stmt := range []string{`DEALLOCATE perf_stmt`, `RESET plan_cache_mode`} {
+			if _, err := db.Exec(ctx, stmt); err != nil {
+				t.Fatalf("generic plan: %v\n%s", err, stmt)
+			}
+		}
+	}()
+
+	marks := make([]string, len(q.Args))
+	for i := range marks {
+		marks[i] = "$" + strconv.Itoa(i+1)
+	}
+	return perfPlan(t, db, perfExplain+`EXECUTE perf_stmt(`+strings.Join(marks, ", ")+`)`, q.Args, true)
+}
+
+// perfPrint writes the PLAN line of one measurement.
+func perfPrint(scenario, mode, depth, plan string) {
+	fmt.Printf("PLAN\t%s\t%s\t%s\t%s\n", scenario, mode, depth, plan)
+}
+
+// perfMeasure prints the plans of a shallow and a deep statement in both
+// modes.
+func perfMeasure(t *testing.T, db perfDB, scenario string, shallow, deep recordedQuery) {
+	t.Helper()
+
+	for _, p := range []struct {
+		depth string
+		q     recordedQuery
+	}{{"shallow", shallow}, {"deep", deep}} {
+		perfPrint(scenario, "custom", p.depth, perfCustomPlan(t, db, p.q))
+		perfPrint(scenario, "generic", p.depth, perfGenericPlan(t, db, p.q))
+	}
+}
+
+// perfCursor is the cursor of the page that follows the skip-th row, counting
+// from 0, of the rows where selects, in the entity's sort order.
+func perfCursor(t *testing.T, c *pgx.Conn, where string, args []any, skip int) string {
+	t.Helper()
+
+	var (
+		id pgtype.UUID
+		at time.Time
+	)
+	sql := `SELECT "id", "created_at" FROM "articles" ` + where +
+		` ORDER BY "created_at" DESC, "id" DESC OFFSET $` + strconv.Itoa(len(args)+1) + ` LIMIT 1`
+	if err := c.QueryRow(context.Background(), sql, append(append([]any{}, args...), skip)...).Scan(&id, &at); err != nil {
+		t.Fatalf("finding the row at offset %d: %v", skip, err)
+	}
+	cursor, err := encodeArticleCursor(&model.Article{ID: id, CreatedAt: at.UTC()})
+	if err != nil {
+		t.Fatalf("encoding the cursor: %v", err)
+	}
+	return cursor
+}
+
+// perfList runs List for real on the connection, and returns the statement it
+// sent. It insists that the page is a full one with a next page behind it: a
+// measurement of an empty page would be a measurement of nothing.
+func perfList(t *testing.T, c *pgx.Conn, q ArticleListQuery) recordedQuery {
+	t.Helper()
+
+	rec := &recordingDB{Inner: c}
+	items, next, err := (&ArticleStore{DB: rec}).List(context.Background(), q)
+	if err != nil {
+		t.Fatalf("List(%+v): %v", q, err)
+	}
+	if len(items) != perfPageSize || next == nil {
+		t.Fatalf("List(%+v) returned %d rows and next=%v, want %d rows and a next page", q, len(items), next != nil, perfPageSize)
+	}
+	if len(rec.Queries) != 1 {
+		t.Fatalf("List sent %d statements, want 1", len(rec.Queries))
+	}
+	sent := rec.Queries[0]
+	if got := sent.Args[len(sent.Args)-1]; got != perfPageSize+1 {
+		t.Fatalf("List asked for %v rows, want %d: the thresholds assume a peek of one", got, perfPageSize+1)
+	}
+	return sent
+}
+
+// perfRewrite replaces the one occurrence of old in sql by repl. It fails the
+// test if there is not exactly one: a control whose rewriting changed nothing
+// would be measuring the healthy statement and would prove nothing.
+func perfRewrite(t *testing.T, sql, old, repl string) string {
+	t.Helper()
+
+	if n := strings.Count(sql, old); n != 1 {
+		t.Fatalf("the control expected exactly one %q in\n%s\nfound %d", old, sql, n)
+	}
+	return strings.Replace(sql, old, repl, 1)
+}
+
+// perfSortIndexes lists the indexes of articles that no constraint owns: the
+// ones lapigo created for the sort.
+func perfSortIndexes(t *testing.T, db perfDB) []string {
+	t.Helper()
+
+	rows, err := db.Query(context.Background(), `SELECT indexname FROM pg_indexes
+		WHERE schemaname = current_schema() AND tablename = 'articles'
+		  AND indexname NOT IN (SELECT conname FROM pg_constraint WHERE conrelid = 'articles'::regclass)
+		ORDER BY indexname`)
+	if err != nil {
+		t.Fatalf("listing the indexes: %v", err)
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatalf("scanning an index name: %v", err)
+		}
+		names = append(names, n)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("listing the indexes: %v", err)
+	}
+	return names
+}
+
+func TestArticleList_BufferInvariance(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	perfSeed(t, c)
+
+	status := func(s model.ArticleStatus) *model.ArticleStatus { return &s }
+	// The users' ids are md5('user<n>')::uuid, 50 of them.
+	var author pgtype.UUID
+	if err := c.QueryRow(context.Background(), `SELECT md5('user0')::uuid`).Scan(&author); err != nil {
+		t.Fatalf("choosing an author: %v", err)
+	}
+
+	// deepPage is the page the deep statement reads: it begins after
+	// deepPage-1 full pages. The filtered sets are smaller than the table, so
+	// a filtered form goes as deep as its own set allows: the rare status has
+	// about 1 000 rows, an author about 10 000.
+	scenarios := []struct {
+		name     string
+		filter   ArticleListQuery
+		where    string
+		args     []any
+		deepPage int
+	}{
+		{"unfiltered", ArticleListQuery{}, ``, nil, 10000},
+		{"status_common", ArticleListQuery{Status: status(model.ArticleStatusPublished)},
+			`WHERE "status" = $1`, []any{model.ArticleStatusPublished}, 10000},
+		{"status_rare", ArticleListQuery{Status: status(model.ArticleStatusDraft)},
+			`WHERE "status" = $1`, []any{model.ArticleStatusDraft}, 40},
+		{"author_id", ArticleListQuery{AuthorID: &author},
+			`WHERE "author_id" = $1`, []any{author}, 400},
+	}
+
+	var unfilteredShallow, unfilteredDeep recordedQuery
+	for _, sc := range scenarios {
+		shallowQ := sc.filter
+		shallowQ.Limit = perfPageSize
+		deepQ := shallowQ
+		deepQ.After = perfCursor(t, c, sc.where, sc.args, (sc.deepPage-1)*perfPageSize-1)
+
+		shallow, deep := perfList(t, c, shallowQ), perfList(t, c, deepQ)
+		perfMeasure(t, c, sc.name, shallow, deep)
+		if sc.name == "unfiltered" {
+			unfilteredShallow, unfilteredDeep = shallow, deep
+		}
+	}
+
+	// The negative controls. Each is the unfiltered statement made wrong in
+	// one way a generator could plausibly get wrong, and each must be refused
+	// by the parent, for the assertion that is meant to refuse it.
+	const keyset = `("created_at", "id") < ($1, $2)`
+	const order = `ORDER BY "created_at" DESC, "id" DESC`
+
+	// The OR-chain: the same rows, but spelled so that the index cannot seek
+	// to the cursor. It reports an Index Scan and no Sort, which is why §8.1
+	// asserts on buffers.
+	orChain := unfilteredDeep
+	orChain.SQL = perfRewrite(t, unfilteredDeep.SQL, keyset, `("created_at" < $1 OR ("created_at" = $1 AND "id" < $2))`)
+	perfMeasure(t, c, "control_orchain", unfilteredShallow, orChain)
+
+	// A direction that disagrees with the index on one key: the planner falls
+	// back to an Incremental Sort, a node name a check on plan shape misses.
+	mixedShallow, mixedDeep := unfilteredShallow, unfilteredDeep
+	mixedShallow.SQL = perfRewrite(t, unfilteredShallow.SQL, order, `ORDER BY "created_at" DESC, "id" ASC`)
+	mixedDeep.SQL = perfRewrite(t, unfilteredDeep.SQL, order, `ORDER BY "created_at" DESC, "id" ASC`)
+	perfMeasure(t, c, "control_mixed", mixedShallow, mixedDeep)
+
+	// No sort index: every page is a table scan, so page 1 and page 10 000
+	// cost the same and a ratio alone cannot see it. Done in a transaction
+	// that is rolled back, which restores the indexes.
+	before := perfSortIndexes(t, c)
+	if len(before) == 0 {
+		t.Fatal("articles has no sort index: the control would drop nothing")
+	}
+	func() {
+		ctx := context.Background()
+		tx, err := c.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		for _, name := range before {
+			if _, err := tx.Exec(ctx, `DROP INDEX `+pgx.Identifier{name}.Sanitize()); err != nil {
+				t.Fatalf("dropping index %s: %v", name, err)
+			}
+		}
+		if left := perfSortIndexes(t, tx); len(left) != 0 {
+			t.Fatalf("the sort indexes were not dropped: %v", left)
+		}
+		perfMeasure(t, tx, "control_noindex", unfilteredShallow, unfilteredDeep)
+	}()
+	if after := perfSortIndexes(t, c); strings.Join(after, ",") != strings.Join(before, ",") {
+		t.Fatalf("the rollback did not restore the sort indexes: before %v, after %v", before, after)
+	}
+}
