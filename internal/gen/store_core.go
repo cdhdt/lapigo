@@ -184,9 +184,12 @@ type storeCoreEntityData struct {
 
 	// PKType is Get's id parameter type; GetSQL its statement, already a raw
 	// string literal; GetErrFormat the Go string literal of its error format.
+	// GetArg is the expression Get binds as the key: `id`, or `id.UTC()` when
+	// the key is a timestamp or a date (plan B.11).
 	PKType       string
 	GetSQL       string
 	GetErrFormat string
+	GetArg       string
 }
 
 // planStoreCoreEntity plans <entity>_store.go, for every entity.
@@ -222,6 +225,16 @@ func planStoreCoreEntity(e *ir.Entity, modulePath string) ([]OutputFile, error) 
 			return nil, fmt.Errorf("entity %q get: %w", e.Name, err)
 		}
 		data.PKType = e.PK.GoType()
+		// Every time.Time the store binds is bound in UTC (plan B.11, spec
+		// §7.5 as amended): pgx encodes a date from the zone of the value it
+		// is given, so a key in the host's zone would name another calendar
+		// day than the instant it stands for. A timestamp compares instants
+		// and finds its row either way; it is converted all the same, so the
+		// rule has no exception to remember.
+		data.GetArg = "id"
+		if e.PK.Type == ir.FieldTypeTimestamp || e.PK.Type == ir.FieldTypeDate {
+			data.GetArg = "id.UTC()"
+		}
 		data.GetSQL = sql
 		// The entity's name is a format-string operand here, so a percent sign
 		// in it would be read as a verb. The identifier grammar has none;

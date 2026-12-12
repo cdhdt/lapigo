@@ -7,6 +7,15 @@
 #
 # It carries all four time shapes -- timestamp and date, nullable and not --
 # and nothing else, so that a failure here is about time.
+#
+# `calendar` is the one entity whose primary key is a time: a `date`, on a
+# get-only entity (the validator accepts it). Get binds its key, and pgx
+# encodes a date from the zone of the value it is given, so a key built in
+# the host's zone must still find the row of the UTC calendar day of the
+# instant (plan B.11, spec §7.5 as amended). `tick` is the same with a
+# `timestamp` key, which compares instants and so finds its row either way:
+# only the argument Get sends tells a store that binds UTC from one that does
+# not.
 entities:
   reading:
     fields:
@@ -15,4 +24,14 @@ entities:
       synced_at: { type: timestamp }
       day:       { type: date, required: true }
       closed_on: { type: date }
+    endpoints: [get]
+  calendar:
+    fields:
+      day:   { type: date, pk: true }
+      label: { type: string }
+    endpoints: [get]
+  tick:
+    fields:
+      at:    { type: timestamp, pk: true }
+      label: { type: string }
     endpoints: [get]

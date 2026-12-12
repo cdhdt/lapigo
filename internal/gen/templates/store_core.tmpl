@@ -217,7 +217,7 @@ func (s *{{.StoreType}}) Get(ctx context.Context, id {{.PKType}}) (*model.{{.GoN
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 
-	a, err := {{.ScanFunc}}(db.QueryRow(ctx, {{.GetSQL}}, id))
+	a, err := {{.ScanFunc}}(db.QueryRow(ctx, {{.GetSQL}}, {{.GetArg}}))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, fmt.Errorf({{.GetErrFormat}}, ErrNotFound)
