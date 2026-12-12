@@ -80,6 +80,11 @@ var goldenCases = []string{
 	// type, tried one value at a time against Postgres. See the fixture's own
 	// header.
 	"store_filters",
+
+	// store_enum_keys is the enum primary key corpus (issue #114): the key's
+	// type is declared in model and named qualified in hooks and store. See
+	// the fixture's own header.
+	"store_enum_keys",
 }
 
 // TestGolden_NoOrphanFixtures fails on a testdata/*.yaml that no case runs.

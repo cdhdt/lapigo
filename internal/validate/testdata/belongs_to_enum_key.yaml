@@ -1,0 +1,11 @@
+entities:
+  kind:
+    fields:
+      k: { type: enum, values: [a, b], pk: true }
+    sort: [-k]
+    endpoints: [get]
+  kref:
+    fields:
+      k: { type: belongsTo, target: kind, pk: true }
+    sort: [-k]
+    endpoints: [get]

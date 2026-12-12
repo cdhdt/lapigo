@@ -300,7 +300,12 @@ func entityPackageDecls(e *ir.Entity) []packageDecl {
 		pos: e.NameSpan.Start, end: e.NameSpan.End,
 	}}
 	for _, f := range e.Fields {
-		if f.Type != ir.FieldTypeEnum {
+		if f.Type != ir.FieldTypeEnum || relationOf(e, f) != nil {
+			// A foreign key whose target has an enum key takes that type and
+			// declares none: it has no EnumGoType (issue #114), and counting it
+			// would report two such keys as colliding on the empty identifier.
+			// validateRelations rejects the schema for it, with the diagnostic
+			// that names the cause.
 			continue
 		}
 		decls = append(decls, packageDecl{

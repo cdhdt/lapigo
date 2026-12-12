@@ -1,0 +1,11 @@
+entities:
+  article:
+    fields:
+      id:       { type: uuid, pk: true }
+      category: { type: belongsTo, target: kind, required: true }
+    endpoints: [get, create]
+  kind:
+    fields:
+      name: { type: enum, values: [news, blog], pk: true }
+    sort: [-name]
+    endpoints: [get]

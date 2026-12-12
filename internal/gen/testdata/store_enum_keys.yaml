@@ -1,0 +1,18 @@
+# store_enum_keys is the corpus fixture for an enum primary key (issue #114).
+#
+# `kinded` is keyed by an enum and gets, lists, updates and deletes: every
+# place the generator names the key's Go type. The type is declared in package
+# model (KindedKind) and is spelled `model.KindedKind` anywhere else -- the
+# hooks package (BeforeDelete takes the key) and the store (Get, Update and
+# Delete bind it, List's cursor carries it). An enum key cannot be created:
+# phase 1 mints only uuid keys (spec §3.2), so `create` is not listed.
+#
+# There is no belongsTo to `kinded` here on purpose: the validator rejects one
+# (spec §13, 2026-12-12), see internal/validate/testdata/belongs_to_enum_key.diag.
+entities:
+  kinded:
+    fields:
+      kind:  { type: enum, values: [a, b], pk: true }
+      label: { type: string }
+    sort: [-kind]
+    endpoints: [list, get, update, delete]
