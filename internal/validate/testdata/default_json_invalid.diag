@@ -1,4 +1,4 @@
 lapigo.yaml:5:36: default "{'a': 1}" is not a valid json value for field "meta"
    5 |       meta: { type: json, default: "{'a': 1}" }
      |                                    ^^^^^^^^^^
-   a json default must be valid JSON that jsonb can store (no \u0000 escape, no number beyond numeric's range), e.g. `'{}'` or `'[]'`
+   a json default must be valid JSON that jsonb can store (no \u0000 escape, no unpaired \uD800-\uDFFF surrogate escape, no number beyond numeric's range), e.g. `'{}'` or `'[]'`

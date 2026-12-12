@@ -108,6 +108,7 @@ var goldenCases = []string{
 	"default_timestamp_no_offset",
 	"default_uuid_malformed",
 	"default_json_invalid",
+	"default_json_lone_surrogate",
 	"default_nul",
 	"default_now_on_int",
 	"default_uuid_on_int",

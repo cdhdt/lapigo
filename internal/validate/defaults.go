@@ -182,7 +182,7 @@ func checkLiteral(f *ir.Field, lit string) *defaultProblem {
 		}
 		return &defaultProblem{
 			message: fmt.Sprintf("default %q is not a valid json value for field %q", lit, name),
-			hint:    "a json default must be valid JSON that jsonb can store (no \\u0000 escape, no number beyond numeric's range), e.g. `'{}'` or `'[]'`",
+			hint:    "a json default must be valid JSON that jsonb can store (no \\u0000 escape, no unpaired \\uD800-\\uDFFF surrogate escape, no number beyond numeric's range), e.g. `'{}'` or `'[]'`",
 		}
 	default:
 		return &defaultProblem{
@@ -403,9 +403,10 @@ func validTimestamp(s string) bool {
 
 // validJSONB reports whether s is JSON that Postgres's jsonb will store:
 // well-formed, no string (or object key) containing the U+0000 escape, which
-// jsonb cannot represent, and no number outside numeric's range.
+// jsonb cannot represent, no unpaired UTF-16 surrogate escape, and no number
+// outside numeric's range.
 func validJSONB(s string) bool {
-	if !json.Valid([]byte(s)) {
+	if !json.Valid([]byte(s)) || hasLoneSurrogateEscape(s) {
 		return false
 	}
 	dec := json.NewDecoder(strings.NewReader(s))
@@ -427,4 +428,54 @@ func validJSONB(s string) bool {
 			}
 		}
 	}
+}
+
+// hasLoneSurrogateEscape reports whether the well-formed JSON text s has, in
+// a string or an object key, a \uD800-\uDFFF escape that is not half of a
+// pair: a high surrogate must be followed at once by a \uDC00-\uDFFF escape,
+// and a low one must have been consumed by such a pair. encoding/json turns a
+// lone one into U+FFFD and says nothing, so the decoded strings cannot show
+// it, and jsonb refuses it (22P02). The raw text is scanned, tracking string
+// boundaries and escapes so that a backslash escaped by another (`\\ud800`)
+// is not read as the start of one.
+func hasLoneSurrogateEscape(s string) bool {
+	inString := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !inString {
+			inString = c == '"'
+			continue
+		}
+		switch c {
+		case '"':
+			inString = false
+		case '\\':
+			if s[i+1] != 'u' { // json.Valid vouched for the text: an escape is complete
+				i++
+				continue
+			}
+			unit := hexUnit(s[i+2 : i+6])
+			i += 5
+			switch {
+			case unit >= 0xDC00 && unit <= 0xDFFF:
+				return true // a low surrogate with no high one before it
+			case unit >= 0xD800 && unit <= 0xDBFF:
+				if i+6 >= len(s) || s[i+1] != '\\' || s[i+2] != 'u' {
+					return true
+				}
+				if low := hexUnit(s[i+3 : i+7]); low < 0xDC00 || low > 0xDFFF {
+					return true
+				}
+				i += 6
+			}
+		}
+	}
+	return false
+}
+
+// hexUnit reads the four hexadecimal digits of a \u escape; json.Valid has
+// already guaranteed they are four hexadecimal digits.
+func hexUnit(h string) int {
+	n, _ := strconv.ParseUint(h, 16, 16)
+	return int(n)
 }

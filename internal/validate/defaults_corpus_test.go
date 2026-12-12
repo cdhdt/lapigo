@@ -237,6 +237,22 @@ var defaultCorpus = []defaultCase{
 	{"type: json", `"\u0000"`, false, ""},
 	{"type: json", `{"\u0000":1}`, false, ""},
 	{"type: json", `[1e999999]`, false, ""},
+
+	// A lone UTF-16 surrogate escape: encoding/json turns it into U+FFFD and
+	// accepts it, jsonb refuses it. Only a high surrogate immediately followed
+	// by a low one is a character.
+	{"type: json", `"\ud800"`, false, ""},
+	{"type: json", `["\udfff"]`, false, ""},
+	{"type: json", `{"\ud800":1}`, false, ""},
+	{"type: json", `"\ude00\ud83d"`, false, ""},
+	{"type: json", `"\ud83dx"`, false, ""},
+	{"type: json", `"\ud83d\u0041"`, false, ""},
+	{"type: json", `"\ud83d\ud83d\ude00"`, false, ""},
+	{"type: json", `"\ud83d\ude00"`, true, ""},
+	{"type: json", `"\uD83D\uDE00"`, true, ""},
+	{"type: json", `"😀"`, true, ""},
+	{"type: json", `"\\ud800"`, true, ""},
+	{"type: json", `["\\", "\ud83d\ude00"]`, true, ""},
 }
 
 // keywordCase is `default: now` or `default: uuid` on one field type. The

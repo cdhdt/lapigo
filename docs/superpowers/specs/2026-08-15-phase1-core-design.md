@@ -369,7 +369,7 @@ relies on the default, to a real server for every verdict it reaches.
 | `date` | `YYYY-MM-DD`, a real day, year 0001 to 9999 |
 | `timestamp` | RFC 3339 with an explicit offset, year 0001 to 9999, at most six fractional digits |
 | `uuid` | `8-4-4-4-12` hexadecimal digits |
-| `json` | valid JSON that `jsonb` stores (no `\u0000`, numbers within numeric's limits) |
+| `json` | valid JSON that `jsonb` stores (no `\u0000`, no unpaired `\uD800`-`\uDFFF` surrogate escape, numbers within numeric's limits) |
 
 `default: now` keeps its meaning and is accepted on `timestamp` and `date`
 fields only; `default: uuid` on `uuid` and `text` fields, and on a `string`
