@@ -57,7 +57,7 @@ func acceptsDefault(t *testing.T, ctx context.Context, conn *pgx.Conn, pgSchema,
 
 	// pgSchema is unique to this run (the caller draws it once): every row
 	// drops and recreates it on this connection, and no other run shares it.
-	if _, err := conn.Exec(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %[1]s CASCADE; CREATE SCHEMA %[1]s; SET search_path TO %[1]s;`, pgSchema)); err != nil {
+	if _, err := conn.Exec(ctx, schemaResetSQL(t, pgSchema)); err != nil {
 		t.Fatalf("preparing schema: %v", err)
 	}
 	if _, err := conn.Exec(ctx, sql); err != nil {
@@ -97,10 +97,11 @@ func TestValidateDefaults_AgainstPostgres(t *testing.T) {
 	// One name per run: with a fixed one, two runs against the same database
 	// dropped each other's schema mid-row (issue #93).
 	pgSchema := uniqueSchemaName(t, "lapigo_default_probe")
+	dropSQL := schemaDropSQL(t, pgSchema)
 	t.Cleanup(func() {
 		c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_, _ = conn.Exec(c, `DROP SCHEMA IF EXISTS `+pgSchema+` CASCADE`)
+		_, _ = conn.Exec(c, dropSQL)
 		_ = conn.Close(c)
 	})
 

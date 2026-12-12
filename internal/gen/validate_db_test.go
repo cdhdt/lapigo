@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -96,14 +95,14 @@ func freshValidateSchema(t *testing.T, url, prefix string, schema *ir.Schema) (c
 	}
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
-	if _, err := conn.Exec(ctx, fmt.Sprintf(
-		`DROP SCHEMA IF EXISTS %[1]s CASCADE; CREATE SCHEMA %[1]s; SET search_path TO %[1]s;`, pgSchema)); err != nil {
+	if _, err := conn.Exec(ctx, schemaResetSQL(t, pgSchema)); err != nil {
 		t.Fatalf("preparing fresh schema: %v", err)
 	}
+	dropSQL := schemaDropSQL(t, pgSchema)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if _, err := conn.Exec(ctx, "DROP SCHEMA IF EXISTS "+pgSchema+" CASCADE"); err != nil {
+		if _, err := conn.Exec(ctx, dropSQL); err != nil {
 			t.Errorf("dropping schema after test: %v", err)
 		}
 	})
