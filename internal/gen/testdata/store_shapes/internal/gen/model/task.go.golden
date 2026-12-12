@@ -3,6 +3,7 @@
 package model
 
 import (
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -57,9 +58,10 @@ type TaskCreateInput struct {
 }
 
 // Validate reports whether in satisfies spec §6.5's "Question 2"
-// (mandatory members), §3.1's `max:` and enum-membership checks, and §6.6's
-// rule that an explicit null is rejected against a member whose column does
-// not accept one. It runs before a transaction is opened (spec §6.5's fixed
+// (mandatory members), §3.1's `max:` and enum-membership checks, §6.6's rule
+// that an explicit null is rejected against a member whose column does not
+// accept one, and the refusal of a NUL character in a string, text or json
+// member, which Postgres cannot store (SQLSTATE 22021, 22P05). It runs before a transaction is opened (spec §6.5's fixed
 // handler order: decode, Validate, open the transaction, BeforeX), so by the
 // time BeforeCreate runs, every mandatory member is Present() and not
 // IsNull().
@@ -87,13 +89,21 @@ func (in *TaskCreateInput) Validate() error {
 	if !in.Owner.Present() || in.Owner.IsNull() {
 		fields["owner"] = "required"
 	} else if v, ok := in.Owner.Get(); ok {
-		if utf8.RuneCountInString(v) > 40 {
+		if strings.Contains(v, "\x00") {
+			fields["owner"] = "must not contain a NUL character"
+		} else if utf8.RuneCountInString(v) > 40 {
 			fields["owner"] = "must be at most 40 characters"
 		}
 	}
 
 	if in.Ref.IsNull() {
 		fields["ref"] = "must not be null"
+	}
+
+	if v, ok := in.Note.Get(); ok {
+		if strings.Contains(v, "\x00") {
+			fields["note"] = "must not contain a NUL character"
+		}
 	}
 	if len(fields) != 0 {
 		return &ValidationError{Fields: fields}
@@ -114,9 +124,10 @@ type TaskUpdateInput struct {
 }
 
 // Validate reports whether in satisfies spec §6.5's "Question 2"
-// (mandatory members), §3.1's `max:` and enum-membership checks, and §6.6's
-// rule that an explicit null is rejected against a member whose column does
-// not accept one. An absent member means "unchanged" (spec §6.6) and is
+// (mandatory members), §3.1's `max:` and enum-membership checks, §6.6's rule
+// that an explicit null is rejected against a member whose column does not
+// accept one, and the refusal of a NUL character in a string, text or json
+// member, which Postgres cannot store (SQLSTATE 22021, 22P05). An absent member means "unchanged" (spec §6.6) and is
 // never an error here, mandatory or not; only an explicit null against a
 // mandatory member, or against one whose column is NOT NULL, is rejected.
 func (in *TaskUpdateInput) Validate() error {
@@ -142,6 +153,12 @@ func (in *TaskUpdateInput) Validate() error {
 
 	if in.Ref.IsNull() {
 		fields["ref"] = "must not be null"
+	}
+
+	if v, ok := in.Note.Get(); ok {
+		if strings.Contains(v, "\x00") {
+			fields["note"] = "must not contain a NUL character"
+		}
 	}
 	if len(fields) != 0 {
 		return &ValidationError{Fields: fields}
