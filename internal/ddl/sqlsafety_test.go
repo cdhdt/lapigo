@@ -15,7 +15,7 @@ import (
 // a table or column name has to be inlined. So the checkable property here
 // is not "nothing is inlined" -- it is "every inlined identifier or value
 // went through the file's own escaping or derivation primitives"
-// (quoteIdent, quoteSQL, fitName, (*emitter).indexName), rather than being
+// (QuoteIdent, quoteSQL, fitName, (*emitter).indexName), rather than being
 // written to the output buffer raw.
 //
 // The other half of spec §11's claim -- that what reaches those primitives
@@ -31,7 +31,7 @@ import (
 //
 // The check parses ddl.go itself with go/ast rather than asserting on
 // Emit's golden output, because the golden `.sql` files cannot distinguish
-// "this identifier was quoted because it came from quoteIdent" from "this
+// "this identifier was quoted because it came from QuoteIdent" from "this
 // identifier happens to be surrounded by quote characters" -- both render
 // identical bytes. Source-level analysis is what makes this checkable at
 // all, and TestEmit_EveryDynamicWriteIsGuarded's own doc comment says so.
@@ -43,11 +43,11 @@ const ddlSourceFile = "ddl.go"
 // safeWrapperFuncs are ddl.go's own escaping/derivation primitives. Calling
 // one of them on arbitrary text is, by definition, the safe way to get that
 // text into the output buffer:
-//   - quoteIdent and quoteSQL escape (double- and single-quoting
+//   - QuoteIdent and quoteSQL escape (double- and single-quoting
 //     respectively);
 //   - fitName truncates and hash-suffixes a derived constraint/index name,
 //     which is deliberately emitted unquoted -- ddl.go's own doc comment on
-//     quoteIdent explains why: a derived name is built from identifier
+//     QuoteIdent explains why: a derived name is built from identifier
 //     segments plus a fixed suffix and is never a reserved word, so nothing
 //     needs escaping.
 //
@@ -56,7 +56,7 @@ const ddlSourceFile = "ddl.go"
 // them the escaping primitives, not something to flag). ddl_test.go pins
 // their own behaviour separately (quoting rules, truncation length).
 var safeWrapperFuncs = map[string]bool{
-	"quoteIdent": true,
+	"QuoteIdent": true,
 	"quoteSQL":   true,
 	"fitName":    true,
 }
@@ -208,7 +208,7 @@ func (c *guardChecker) isSafeExpr(expr ast.Expr, sc *scope) bool {
 			// strings.Join(slice, sep): safe exactly when every element
 			// ever written into slice is itself safe, and the separator is
 			// a literal (indexes' `strings.Join(quoted, ", ")`, where
-			// `quoted[i] = quoteIdent(n)` populated every element).
+			// `quoted[i] = QuoteIdent(n)` populated every element).
 			if pkg, ok := fun.X.(*ast.Ident); ok && pkg.Name == "strings" && fun.Sel.Name == "Join" && len(e.Args) == 2 {
 				return c.isSafeJoin(e.Args[0], e.Args[1], sc)
 			}
@@ -337,7 +337,7 @@ func isOutputBuilderReceiver(x ast.Expr) bool {
 // function's table test can: there is no "bad" ddl.go to keep on disk
 // alongside the real one and still have `go build` succeed. The proof that
 // it fails on the bug it exists to catch is instead a one-line mutation --
-// unwrap a quoteIdent call, e.g. change `quoteIdent(e.Table)` on the
+// unwrap a QuoteIdent call, e.g. change `QuoteIdent(e.Table)` on the
 // CREATE TABLE line to plain `e.Table` -- run this test, observe the
 // failure, then revert; the transcript is recorded in the PR description
 // per issue #33's own instruction, not committed as a test.
@@ -399,7 +399,7 @@ func TestEmit_EveryDynamicWriteIsGuarded(t *testing.T) {
 	}
 
 	for _, u := range unsafe {
-		t.Errorf("unguarded write to the SQL output buffer at %s (raw, not through quoteIdent/quoteSQL/fitName)", u)
+		t.Errorf("unguarded write to the SQL output buffer at %s (raw, not through QuoteIdent/quoteSQL/fitName)", u)
 	}
 }
 

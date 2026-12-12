@@ -57,6 +57,11 @@ var goldenCases = []string{
 	// field and a non-primary-key `default: uuid`. See the fixture's own
 	// header for why each is there.
 	"store_shapes",
+
+	// store_times is the store package's time corpus: the four shapes of a
+	// time column -- timestamp and date, nullable and not -- that the row
+	// scanner converts to UTC. See the fixture's own header.
+	"store_times",
 }
 
 // TestGolden_NoOrphanFixtures fails on a testdata/*.yaml that no case runs.
