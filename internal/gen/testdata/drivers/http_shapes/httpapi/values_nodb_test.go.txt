@@ -1,0 +1,359 @@
+package httpapi
+
+// This file is not Go source in this repository: it is a driver
+// TestGeneratedHTTPAPI_NoDB copies, as values_nodb_test.go, into the httpapi
+// package of the http_shapes module (see helpers_test.go.txt).
+//
+// It holds the value parsers (spec §6.9.4, plan B.5) to every row of their
+// grammars: what is accepted, the value it becomes, and what is refused with the
+// reason a client reads. http_shapes is the fixture that filters on, or keys by,
+// every type a value is read as, so values.go carries every parser.
+//
+// Nothing here needs a database, and no expectation quotes the text of
+// strconv, time or pgtype: a refused value is told apart by the fixed reason the
+// parser returns, and an accepted one by the value it yields (#99).
+
+import (
+	"math"
+	"math/big"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+const (
+	valuesUUIDReason    = "must be a canonical lower-case UUID"
+	valuesInt32Reason   = "must be an integer from -2147483648 to 2147483647"
+	valuesInt64Reason   = "must be an integer from -9223372036854775808 to 9223372036854775807"
+	valuesFloatReason   = "must be a finite number"
+	valuesDecimalReason = "must be a decimal number"
+	valuesBoolReason    = "must be true or false"
+	valuesTimeReason    = "must be an RFC 3339 timestamp"
+	valuesTextReason    = "must be valid UTF-8 without NUL characters"
+)
+
+func TestParseUUIDValue(t *testing.T) {
+	ok := []struct {
+		in   string
+		want [16]byte
+	}{
+		{"0194f8d2-4b1a-7c3e-9a5b-0123456789ab",
+			[16]byte{0x01, 0x94, 0xf8, 0xd2, 0x4b, 0x1a, 0x7c, 0x3e, 0x9a, 0x5b, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab}},
+		{"00000000-0000-0000-0000-000000000000", [16]byte{}},
+		{"ffffffff-ffff-ffff-ffff-ffffffffffff",
+			[16]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}},
+	}
+	for _, c := range ok {
+		got, reason := parseUUIDValue(c.in)
+		if reason != "" {
+			t.Errorf("parseUUIDValue(%q) refused: %q", c.in, reason)
+			continue
+		}
+		if want := (pgtype.UUID{Bytes: c.want, Valid: true}); got != want {
+			t.Errorf("parseUUIDValue(%q) = %v, want %v", c.in, got, want)
+		}
+	}
+
+	refused := []struct{ name, in string }{
+		{"empty", ""},
+		{"upper case", "0194F8D2-4B1A-7C3E-9A5B-0123456789AB"},
+		{"one upper-case digit", "0194f8d2-4b1a-7c3e-9a5b-0123456789aB"},
+		{"no hyphens", "0194f8d24b1a7c3e9a5b0123456789ab"},
+		{"braces", "{0194f8d2-4b1a-7c3e-9a5b-0123456789ab}"},
+		{"urn", "urn:uuid:0194f8d2-4b1a-7c3e-9a5b-0123456789ab"},
+		{"35 characters", "0194f8d2-4b1a-7c3e-9a5b-0123456789a"},
+		{"37 characters", "0194f8d2-4b1a-7c3e-9a5b-0123456789abc"},
+		{"hyphens in the wrong places", "0194f8d24-b1a-7c3e-9a5b-0123456789ab"},
+		{"a hyphen missing, a digit in its place", "0194f8d2-4b1a-7c3e-9a5b00123456789ab"},
+		{"not hexadecimal", "0194f8d2-4b1a-7c3e-9a5b-0123456789ag"},
+		{"a NUL byte", "0194f8d2-4b1a-7c3e-9a5b-0123456789a\x00"},
+		{"a space", " 194f8d2-4b1a-7c3e-9a5b-0123456789ab"},
+	}
+	for _, c := range refused {
+		t.Run(c.name, func(t *testing.T) {
+			got, reason := parseUUIDValue(c.in)
+			if reason != valuesUUIDReason {
+				t.Errorf("parseUUIDValue(%q) reason = %q, want %q", c.in, reason, valuesUUIDReason)
+			}
+			if got != (pgtype.UUID{}) {
+				t.Errorf("parseUUIDValue(%q) = %v beside its refusal, want the zero value", c.in, got)
+			}
+		})
+	}
+}
+
+func TestParseInt32Value(t *testing.T) {
+	ok := []struct {
+		in   string
+		want int32
+	}{
+		{"0", 0}, {"-0", 0}, {"7", 7}, {"007", 7}, {"-12", -12},
+		{"2147483647", math.MaxInt32}, {"-2147483648", math.MinInt32},
+	}
+	for _, c := range ok {
+		if got, reason := parseInt32Value(c.in); reason != "" || got != c.want {
+			t.Errorf("parseInt32Value(%q) = %d, %q; want %d, no reason", c.in, got, reason, c.want)
+		}
+	}
+
+	for _, in := range []string{
+		"2147483648", "-2147483649", "99999999999999999999",
+		"+5", "0x10", "0b1", "0o7", "1_000", " 5", "5 ", "\t5", "5\n",
+		"", "-", "--1", "-+1", "1.5", "5e2", "1,000", "NaN", "٣", "5\x00",
+	} {
+		if got, reason := parseInt32Value(in); reason != valuesInt32Reason || got != 0 {
+			t.Errorf("parseInt32Value(%q) = %d, %q; want 0, %q", in, got, reason, valuesInt32Reason)
+		}
+	}
+}
+
+func TestParseInt64Value(t *testing.T) {
+	ok := []struct {
+		in   string
+		want int64
+	}{
+		{"0", 0}, {"-0", 0}, {"7", 7}, {"007", 7}, {"-12", -12},
+		{"2147483648", 2147483648},
+		{"9223372036854775807", math.MaxInt64}, {"-9223372036854775808", math.MinInt64},
+	}
+	for _, c := range ok {
+		if got, reason := parseInt64Value(c.in); reason != "" || got != c.want {
+			t.Errorf("parseInt64Value(%q) = %d, %q; want %d, no reason", c.in, got, reason, c.want)
+		}
+	}
+
+	for _, in := range []string{
+		"9223372036854775808", "-9223372036854775809", "99999999999999999999999",
+		"+5", "0x10", "0b1", "0o7", "1_000", " 5", "5 ", "\t5", "5\n",
+		"", "-", "--1", "-+1", "1.5", "5e2", "1,000", "NaN", "٣", "5\x00",
+	} {
+		if got, reason := parseInt64Value(in); reason != valuesInt64Reason || got != 0 {
+			t.Errorf("parseInt64Value(%q) = %d, %q; want 0, %q", in, got, reason, valuesInt64Reason)
+		}
+	}
+}
+
+func TestParseFloatValue(t *testing.T) {
+	ok := []struct {
+		in   string
+		want float64
+	}{
+		{"0", 0}, {"1.5", 1.5}, {"-2.25", -2.25}, {"10", 10}, {"0.001", 0.001},
+		{"1e3", 1000}, {"1E3", 1000}, {"1e+3", 1000}, {"-1.25e-2", -0.0125},
+		{"123456789012345678901234567890", 1.2345678901234568e29},
+		{"1.7976931348623157e308", math.MaxFloat64},
+	}
+	for _, c := range ok {
+		if got, reason := parseFloatValue(c.in); reason != "" || got != c.want {
+			t.Errorf("parseFloatValue(%q) = %v, %q; want %v, no reason", c.in, got, reason, c.want)
+		}
+	}
+	// -0 is a value, and keeps its sign: == cannot tell it from 0.
+	if got, reason := parseFloatValue("-0"); reason != "" || got != 0 || !math.Signbit(got) {
+		t.Errorf("parseFloatValue(%q) = %v, %q; want negative zero, no reason", "-0", got, reason)
+	}
+
+	for _, in := range []string{
+		"NaN", "nan", "-NaN", "Inf", "-Inf", "+Inf", "inf", "Infinity", "infinity",
+		"0x1p-2", "0X1P2", "1_000.5", "1_0",
+		"1e400", "-1e400", "1.8e308",
+		".5", "5.", "-.5", "+1", "+1.5", "007", "00", "-007.5", "-",
+		"", "1e", "1e+", "1e-", "1.5e3e4", "1.5.2", "1,5",
+		" 1", "1 ", "1\n", "1\x00", "١",
+	} {
+		if got, reason := parseFloatValue(in); reason != valuesFloatReason || got != 0 {
+			t.Errorf("parseFloatValue(%q) = %v, %q; want 0, %q", in, got, reason, valuesFloatReason)
+		}
+	}
+}
+
+// decimalRat is the number a Numeric holds, exactly: Int * 10^Exp. A Numeric is
+// not written one way -- pgx keeps the trailing zeros of "1.000" and moves those
+// of "1000" into the exponent -- so values are compared, not their parts.
+func decimalRat(t *testing.T, n pgtype.Numeric) *big.Rat {
+	t.Helper()
+
+	if !n.Valid || n.NaN || n.InfinityModifier != pgtype.Finite || n.Int == nil {
+		t.Fatalf("not a finite number: %+v", n)
+	}
+	r := new(big.Rat).SetInt(n.Int)
+	exp := int64(n.Exp)
+	if exp < 0 {
+		exp = -exp
+	}
+	scale := new(big.Rat).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(exp), nil))
+	if n.Exp < 0 {
+		return r.Quo(r, scale)
+	}
+	return r.Mul(r, scale)
+}
+
+func TestParseDecimalValue(t *testing.T) {
+	// Each text is the exact number it is parsed as: the value is compared to
+	// what the text writes, not to how pgtype stores it.
+	ok := []string{
+		"0", "-0", "123", "-12.50", "0.0", "007", "1.000", "-1",
+		// numeric's own limits are values: 131072 digits before the decimal
+		// point, a scale of 16383, and any number of leading zeros, which hold
+		// no digit.
+		"1" + strings.Repeat("0", 131071),
+		"0." + strings.Repeat("0", 16382) + "1",
+		strings.Repeat("0", 200000) + "1",
+	}
+	for _, in := range ok {
+		got, reason := parseDecimalValue(in)
+		if reason != "" {
+			t.Errorf("parseDecimalValue(%.40q) refused: %q", in, reason)
+			continue
+		}
+		want, isNumber := new(big.Rat).SetString(in)
+		if !isNumber {
+			t.Fatalf("the test's own text %.40q is not a number", in)
+		}
+		if decimalRat(t, got).Cmp(want) != 0 {
+			t.Errorf("parseDecimalValue(%.40q) holds another number than the text writes", in)
+		}
+	}
+	// Small values are pinned outright, sign and digits.
+	for in, want := range map[string]string{"-12.50": "-12.50", "007": "7.00", "0.0": "0.00", "1.000": "1.00"} {
+		got, _ := parseDecimalValue(in)
+		if s := decimalRat(t, got).FloatString(2); s != want {
+			t.Errorf("parseDecimalValue(%q) = %s, want %s", in, s, want)
+		}
+	}
+
+	refused := []string{
+		"NaN", "nan", "Infinity", "-Infinity", "Inf",
+		"+1", "+1.5", ".5", "-.5", "5.", "1e3", "1E3", "1.5e3", "0x10", "1_000", "1,5",
+		"", "-", "--1", ".", "-.", "1.2.3", " 1", "1 ", "1\n", "1\x00", "١",
+		// one digit past each limit.
+		"1" + strings.Repeat("0", 131072),
+		"0." + strings.Repeat("0", 16383) + "1",
+		"1." + strings.Repeat("1", 16384),
+	}
+	for _, in := range refused {
+		got, reason := parseDecimalValue(in)
+		if reason != valuesDecimalReason {
+			t.Errorf("parseDecimalValue(%.40q) reason = %q, want %q", in, reason, valuesDecimalReason)
+		}
+		if !reflect.DeepEqual(got, pgtype.Numeric{}) {
+			t.Errorf("parseDecimalValue(%.40q) = %+v beside its refusal, want the zero value", in, got)
+		}
+	}
+}
+
+func TestParseBoolValue(t *testing.T) {
+	for in, want := range map[string]bool{"true": true, "false": false} {
+		if got, reason := parseBoolValue(in); reason != "" || got != want {
+			t.Errorf("parseBoolValue(%q) = %v, %q; want %v, no reason", in, got, reason, want)
+		}
+	}
+	for _, in := range []string{"TRUE", "True", "FALSE", "False", "1", "0", "t", "f", "T", "F", "yes", "no", "on", "", " true", "true ", "true\n"} {
+		if got, reason := parseBoolValue(in); reason != valuesBoolReason || got {
+			t.Errorf("parseBoolValue(%q) = %v, %q; want false, %q", in, got, reason, valuesBoolReason)
+		}
+	}
+}
+
+func TestParseTimeValue(t *testing.T) {
+	ok := []struct{ in, want string }{
+		{"2026-01-02T03:04:05Z", "2026-01-02T03:04:05Z"},
+		{"2026-01-02T03:04:05.123456Z", "2026-01-02T03:04:05.123456Z"},
+		{"2026-01-02T03:04:05.123456789Z", "2026-01-02T03:04:05.123456789Z"},
+		{"2026-01-02T00:00:00+01:00", "2026-01-01T23:00:00Z"},
+		{"2026-01-02T00:00:00-05:30", "2026-01-02T05:30:00Z"},
+		{"2026-01-02T00:00:00.5+00:00", "2026-01-02T00:00:00.5Z"},
+		{"2026-02-28T23:59:59Z", "2026-02-28T23:59:59Z"},
+	}
+	for _, c := range ok {
+		got, reason := parseTimeValue(c.in)
+		if reason != "" {
+			t.Errorf("parseTimeValue(%q) refused: %q", c.in, reason)
+			continue
+		}
+		if s := got.Format(time.RFC3339Nano); s != c.want {
+			t.Errorf("parseTimeValue(%q) = %s, want %s", c.in, s, c.want)
+		}
+		if got.Location() != time.UTC {
+			t.Errorf("parseTimeValue(%q) is in %v, want UTC", c.in, got.Location())
+		}
+	}
+
+	for _, in := range []string{
+		"2026-01-02", "2026-01-02T03:04:05", "2026-01-02T03:04", "2026-01-02 03:04:05Z",
+		"2026-01-02t03:04:05z", "2026-01-02T03:04:05z",
+		// a "+" in a query string arrives as a space: the offset is not one.
+		"2026-01-02T00:00:00 01:00",
+		"2026-13-02T00:00:00Z", "2026-02-30T00:00:00Z", "2026-01-02T24:00:00Z", "2026-01-02T00:60:00Z",
+		"", "now", "1767323045", " 2026-01-02T03:04:05Z", "2026-01-02T03:04:05Z ", "2026-01-02T03:04:05Z\x00",
+	} {
+		got, reason := parseTimeValue(in)
+		if reason != valuesTimeReason {
+			t.Errorf("parseTimeValue(%q) reason = %q, want %q", in, reason, valuesTimeReason)
+		}
+		if !got.IsZero() {
+			t.Errorf("parseTimeValue(%q) = %v beside its refusal, want the zero time", in, got)
+		}
+	}
+}
+
+func TestParseTextValue(t *testing.T) {
+	// "" is a text as far as this parser is concerned: a query parameter with no
+	// value is refused before it is called, and a path never carries one.
+	for _, in := range []string{"", "a", "hello world", "é", "日本語", "a/b?c#d", "line\nbreak", "tab\t", "\U0010ffff"} {
+		if got, reason := parseTextValue(in); reason != "" || got != in {
+			t.Errorf("parseTextValue(%q) = %q, %q; want the text, no reason", in, got, reason)
+		}
+	}
+	for _, in := range []string{
+		"\xff", "a\xffb", "\xc3", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xc0\x80",
+		"\x00", "a\x00b", "abc\x00",
+	} {
+		if got, reason := parseTextValue(in); reason != valuesTextReason || got != "" {
+			t.Errorf("parseTextValue(%q) = %q, %q; want \"\", %q", in, got, reason, valuesTextReason)
+		}
+	}
+}
+
+type valuesKind string
+
+func TestParseEnumValue(t *testing.T) {
+	allowed := []valuesKind{"a", "b_c"}
+	for _, in := range []string{"a", "b_c"} {
+		if got, ok := parseEnumValue(in, allowed); !ok || got != valuesKind(in) {
+			t.Errorf("parseEnumValue(%q) = %q, %v; want the member, true", in, got, ok)
+		}
+	}
+	for _, in := range []string{"", "A", "B_C", "drfat", "b", "a ", " a", "a\x00", "a\n", "b-c", "\xff"} {
+		if got, ok := parseEnumValue(in, allowed); ok || got != "" {
+			t.Errorf("parseEnumValue(%q) = %q, %v; want \"\", false", in, got, ok)
+		}
+	}
+	if got, ok := parseEnumValue("a", []valuesKind(nil)); ok || got != "" {
+		t.Errorf("parseEnumValue against no member = %q, %v; want \"\", false", got, ok)
+	}
+	// What parseTextValue refuses is refused whatever the list holds: a NUL
+	// byte never reaches the database, even as a member.
+	if got, ok := parseEnumValue("a\x00", []valuesKind{"a\x00"}); ok || got != "" {
+		t.Errorf("parseEnumValue(NUL) = %q, %v; want \"\", false", got, ok)
+	}
+}
+
+func TestBadPathKey(t *testing.T) {
+	got := badPathKey("id", valuesUUIDReason)
+	want := &apiError{
+		status:  400,
+		code:    "bad_request",
+		message: "invalid resource key",
+		fields:  map[string]string{"id": "must be a canonical lower-case UUID"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("badPathKey = %+v, want %+v", got, want)
+	}
+	if got.Error() != "bad_request: invalid resource key" {
+		t.Errorf("badPathKey(...).Error() = %q, want %q", got.Error(), "bad_request: invalid resource key")
+	}
+}

@@ -141,7 +141,7 @@ func TestPlanHTTPAPIFiles_PackageAndTemplates(t *testing.T) {
 				if f.Package != packageHTTPAPI {
 					t.Errorf("%s: Package = %q, want %q", f.Path, f.Package, packageHTTPAPI)
 				}
-				if got, want := f.Imports, wantHTTPAPIImports(t, f.Path, testModulePath); !reflect.DeepEqual(got, want) {
+				if got, want := f.Imports, wantHTTPAPIImportsIn(t, name, f.Path, testModulePath); !reflect.DeepEqual(got, want) {
 					t.Errorf("%s: Imports = %v, want %v", f.Path, got, want)
 				}
 			}
