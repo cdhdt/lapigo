@@ -110,3 +110,32 @@ func TestEntity_HasEndpointPredicates_Empty(t *testing.T) {
 		t.Errorf("all Has* predicates on an entity with no Endpoints = true, want all false")
 	}
 }
+
+// TestEntity_HasWrite pins HasWrite on every endpoint set that matters: each
+// write kind alone makes it true, the read kinds alone and no endpoint at all
+// make it false. A mutant dropping one of the three kinds from the
+// disjunction fails exactly the row for that kind.
+func TestEntity_HasWrite(t *testing.T) {
+	tests := []struct {
+		name  string
+		kinds []EndpointKind
+		want  bool
+	}{
+		{"none", nil, false},
+		{"list and get", []EndpointKind{EndpointList, EndpointGet}, false},
+		{"create alone", []EndpointKind{EndpointCreate}, true},
+		{"update alone", []EndpointKind{EndpointUpdate}, true},
+		{"delete alone", []EndpointKind{EndpointDelete}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := &Entity{Name: "article"}
+			for _, k := range tt.kinds {
+				e.Endpoints = append(e.Endpoints, Endpoint{Kind: k})
+			}
+			if got := e.HasWrite(); got != tt.want {
+				t.Errorf("HasWrite() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

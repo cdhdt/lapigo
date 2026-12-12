@@ -295,6 +295,13 @@ var goldenCases = []string{
 	// restraint for collisions: `_1x` and `__1x` both give `1x`, each is
 	// already rejected, and a third diagnostic blaming one for the other
 	// would be §13 2026-09-09's F2 again.
+	// leading_digit_enum_not_a_collision gives each of those two entities
+	// an enum field: the enum types are both `1xStatus` and the constants
+	// both `1xStatusDraft` and `1xStatusPublished`, and a type or constant
+	// built on a rejected entity is left out of the comparison along with
+	// the entity itself, so the two entity diagnostics are all there is.
+	// A comparison that skipped only the entity's own declaration would add
+	// an enum type and two constant collisions here.
 	//
 	// An enum *value* has no fixture here, on purpose: its identifier is
 	// EnumGoType + GoName, so a value `1x` is `ArticleStatus1x`, valid Go,
@@ -305,12 +312,52 @@ var goldenCases = []string{
 	"leading_digit_relation",
 	"leading_digit_entity_with_enum",
 	"leading_digit_not_a_collision",
+	"leading_digit_enum_not_a_collision",
+
+	// leading_digit_hooks_not_a_collision is the same restraint in the hooks
+	// package, where the entity's Go name sits in the middle of the
+	// identifier: `_1x` is `Noop1xHooks` there, a name that does not begin
+	// with a digit, and `noop_1x`'s interface is `Noop1xHooks` too. `_1x` is
+	// already rejected, so `noop_1x`, a legal name, must not be blamed for it.
+	"leading_digit_hooks_not_a_collision",
 
 	// leading_digit_member_not_a_collision is the entity-level version: a
 	// plain field `_1x` and a belongsTo `__1x` both have the Go name `1x`
 	// (the relation's; its foreign-key field is `1xID`), a pair parse does
 	// not reject and validateEntityStructNames would otherwise report.
 	"leading_digit_member_not_a_collision",
+
+	// Issue #75: the derived names the validator did not compare. An input
+	// type is `<E>CreateInput` / `<E>UpdateInput` and exists only for an
+	// entity that declares create / update, so it is blamed on the entity or
+	// enum value that takes the same identifier, never on the entity it was
+	// derived from. input_type_not_emitted_ok in successFixtures is the
+	// counterpart: the same names, with the endpoint absent, are legal.
+	"input_type_entity_collision",
+	"input_type_update_entity_collision",
+	"input_type_enum_value_collision",
+
+	// file_name_case_only is the other half of issue #75: two entities whose
+	// files differ only in case, which `go build` refuses on every OS.
+	"file_name_case_only",
+
+	// Issue #70: hooks has its own identifier namespace. Noop<E>Hooks of
+	// `article` is <E>Hooks of `noop_article`; the two entities have
+	// distinct Go names and distinct files, so only a hooks comparison sees
+	// it. hooks_fixed_file_error is the hooks row of the fixed-name table:
+	// error.go. The _ok fixtures are the same names without a write
+	// operation, where hooks has nothing for the entity.
+	"hooks_noop_collision",
+	"hooks_fixed_file_error",
+
+	// Issue #73: file names the Go toolchain gives a meaning to. A name that
+	// is the whole of a platform or test word has no underscore and is not
+	// affected (file_name_near_misses_ok in successFixtures).
+	"file_name_test_suffix",
+	"file_name_goos_suffix",
+	"file_name_goarch_suffix",
+	"file_name_goos_goarch_suffix",
+	"file_name_leading_underscore",
 }
 
 // successFixtures are the .yaml files under testdata/ that both
@@ -388,6 +435,14 @@ var successFixtures = map[string]bool{
 	// letter. Rejecting such a value would refuse values like `2fa` and
 	// `4k` that compile.
 	"leading_digit_ok": true,
+
+	// The counterparts of the issue #70, #73 and #75 fixtures above: each
+	// uses the names the rule is about, in the situation where the generator
+	// emits nothing that could collide or be ignored.
+	"input_type_not_emitted_ok":           true,
+	"hooks_noop_read_only_ok":             true,
+	"hooks_fixed_file_error_read_only_ok": true,
+	"file_name_near_misses_ok":            true,
 }
 
 // TestValidate_NoOrphanFixtures fails when a testdata/*.yaml file is

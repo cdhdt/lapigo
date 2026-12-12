@@ -1,0 +1,4 @@
+lapigo.yaml:2:3: entity "abc" is written to file "abc.go", which differs only in case from file "aBc.go" of entity "aBc" in the generated model package
+   2 |   abc:
+     |   ^^^
+   rename one of them so their file names differ by more than case: the Go toolchain refuses two files whose names differ only in case, on every filesystem (spec §5.6)

@@ -1,0 +1,93 @@
+# name_near_misses is the compile tier's proof that what internal/validate
+# accepts next to the names it rejects (issues #70, #73, #75) really builds.
+# Every entity here is a neighbour of a rejected schema:
+#
+#   article + article_create_input   ArticleCreateInput would be declared
+#                                    twice if article declared create; it
+#                                    declares neither create nor update.
+#   article + noop_article           NoopArticleHooks would be declared twice
+#                                    if article had a write operation; it has
+#                                    none, so it has no hooks.
+#   error                            hooks/error.go is the hooks package's
+#                                    fixed file; an entity with no write
+#                                    operation has no file there.
+#   test, linux, amd64               the whole name is a test or platform word
+#                                    with no underscore: an ordinary file.
+#   load_tests                       ends in "tests", not "test".
+#   gadget + gadget_update_input     GadgetUpdateInput would be declared twice
+#                                    if gadget declared update; it declares
+#                                    only delete. gadget_update_input declares
+#                                    update and no create: the model package
+#                                    gets its UpdateInput type and no
+#                                    CreateInput, the one combination the
+#                                    other fixtures never have.
+#   gadget                           delete is its only write operation: it
+#                                    still has hooks, but no input type.
+#   jsonbRefusal, jsonbUnit,         the model package declares helpers with
+#   jsonbNumberFits                  these exact names whenever some entity has
+#                                    a json member Validate checks, and this
+#                                    fixture has one (jsonbRefusal's). The Go
+#                                    names are JsonbRefusal, JsonbUnit and
+#                                    JsonbNumberFits: a schema-derived name is
+#                                    always capitalised, so none of them takes a
+#                                    helper's spelling, and the fixture builds.
+#
+# gadget and gadget_update_input are also what lets the equality test in
+# name_collisions_test.go see the write-operation conditions one at a time: a
+# template or a planner that tested create && update, or create || update, in
+# place of the condition validate derives its names from, renders something
+# different from what validate predicts for exactly these two entities.
+entities:
+  article:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  article_create_input:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, create]
+  noop_article:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, create]
+  error:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  test:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [create]
+  linux:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [create]
+  amd64:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [create]
+  load_tests:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [create]
+  gadget:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, delete]
+  gadget_update_input:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, update]
+  jsonbRefusal:
+    fields:
+      id: { type: uuid, pk: true }
+      doc: { type: json }
+    endpoints: [list, create]
+  jsonbUnit:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  jsonbNumberFits:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]

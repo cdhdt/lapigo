@@ -951,12 +951,26 @@ func TestJSONBHelperFor(t *testing.T) {
 		{"a json on update only", &ir.Schema{Entities: []*ir.Entity{entity("a", doc(nil), ir.EndpointUpdate)}}, want},
 		{"a json on the second entity only", &ir.Schema{Entities: []*ir.Entity{
 			entity("a", text, ir.EndpointCreate), entity("b", doc(nil), ir.EndpointCreate)}}, want},
+		{"an immutable json on update only: absent from UpdateInput", &ir.Schema{Entities: []*ir.Entity{
+			entity("a", doc(func(f *ir.Field) { f.Immutable = true }), ir.EndpointUpdate)}}, nil},
+		{"an immutable json on create: still on CreateInput", &ir.Schema{Entities: []*ir.Entity{
+			entity("a", doc(func(f *ir.Field) { f.Immutable = true }), ir.EndpointCreate)}}, want},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			got := jsonbHelperFor(c.s)
 			if !reflect.DeepEqual(got, c.want) {
 				t.Errorf("jsonbHelperFor = %#v, want %#v", got, c.want)
+			}
+			// internal/validate restates this condition to know when the three
+			// jsonb helpers are declared (its conditional fixed identifiers);
+			// the two must agree on every case, in both directions.
+			wantFixed := []string(nil)
+			if c.want != nil {
+				wantFixed = []string{"jsonbNumberFits", "jsonbRefusal", "jsonbUnit"}
+			}
+			if gotFixed := validate.ConditionalFixedIdents(packageModel, c.s); !reflect.DeepEqual(gotFixed, wantFixed) {
+				t.Errorf("validate.ConditionalFixedIdents(model) = %q, want %q: the validator and the generator disagree on when the jsonb helpers are declared", gotFixed, wantFixed)
 			}
 			wantImports := []string(nil)
 			if c.want != nil {
