@@ -5,7 +5,8 @@ package store
 // package of the `store_shapes` fixture's generated module, with __MODULE__
 // replaced by that module's path. What the `full` fixture's create driver does
 // not reach: a column default that is an enum, a `default: uuid` on a field
-// that is not the key (issue #69), a bigint version, a non-null date, and a
+// that is not the key (issue #69) and one that may be null (`stamp.token`), a
+// bigint version, a non-null date, and a
 // table whose columns are all present.
 //
 // Every identifier here starts with "create" or "Create": the drivers of a
@@ -13,12 +14,10 @@ package store
 
 import (
 	"context"
-	"errors"
 	"reflect"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"__MODULE__/internal/gen/model"
@@ -144,15 +143,85 @@ func TestTaskCreate_MintsDefaultUUID(t *testing.T) {
 	})
 
 	t.Run("set to null", func(t *testing.T) {
-		// Present, so not minted: an explicit null reaches the column and the
-		// database refuses it. A store that minted over a null would hide the
-		// hook's mistake.
+		// Present, so not minted: an explicit null is the input's, and Validate
+		// refuses it (the column is NOT NULL) before the database does. This
+		// subtest therefore no longer tells a store that mints over a null
+		// from one that does not: Validate answers first, and the minting code
+		// is never reached. That distinction is TestStampCreate_MintsNullableUUID's,
+		// on a column that may be null.
 		in := createMinimalTask()
 		in.Ref.SetNull()
 		_, err := (&TaskStore{DB: c}).Create(ctx, in)
-		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || pgErr.Code != "23502" {
-			t.Errorf("Create error = %v, want the driver's not-null violation (23502)", err)
+		want := &model.ValidationError{Fields: map[string]string{"ref": "must not be null"}}
+		if !reflect.DeepEqual(err, error(want)) {
+			t.Errorf("Create error = %#v, want %#v", err, want)
+		}
+	})
+}
+
+// TestStampCreate_MintsNullableUUID: `token` is a NULLABLE `default: uuid`
+// field, so an explicit null is a legal value for it and reaches the column.
+// What the store does with it is the minting code's decision alone, which is
+// why this is the test that holds it: on task's required `ref`, Validate
+// refuses a null before that code runs. A store that minted over a null would
+// replace a value the input chose, silently.
+func TestStampCreate_MintsNullableUUID(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	const wantSQL = `INSERT INTO "stamps" ("id", "token") VALUES ($1, $2) RETURNING "id", "token"`
+
+	t.Run("absent is minted", func(t *testing.T) {
+		rec := &recordingDB{Inner: c}
+		got, err := (&StampStore{DB: rec}).Create(ctx, &model.StampCreateInput{})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if rec.Queries[0].SQL != wantSQL {
+			t.Errorf("Create sent\n%s\nwant\n%s", rec.Queries[0].SQL, wantSQL)
+		}
+		token, ok := rec.Queries[0].Args[1].(pgtype.UUID)
+		if !ok || !createIsV4(token) || token == got.ID {
+			t.Fatalf("token argument = %#v, want a version 4 uuid other than the key %x", rec.Queries[0].Args[1], got.ID.Bytes)
+		}
+		if got.Token == nil || *got.Token != token {
+			t.Errorf("Create returned token %v, want the minted %x", got.Token, token.Bytes)
+		}
+	})
+
+	t.Run("present is kept", func(t *testing.T) {
+		var in model.StampCreateInput
+		in.Token.Set(mustUUID(t, createTaskRef))
+		got, err := (&StampStore{DB: c}).Create(ctx, &in)
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if want := mustUUID(t, createTaskRef); got.Token == nil || *got.Token != want {
+			t.Errorf("Token = %v, want the value given, %x", got.Token, want.Bytes)
+		}
+	})
+
+	t.Run("set to null is written as NULL", func(t *testing.T) {
+		var in model.StampCreateInput
+		in.Token.SetNull()
+		rec := &recordingDB{Inner: c}
+		got, err := (&StampStore{DB: rec}).Create(ctx, &in)
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if rec.Queries[0].SQL != wantSQL {
+			t.Errorf("Create sent\n%s\nwant\n%s", rec.Queries[0].SQL, wantSQL)
+		}
+		if arg := rec.Queries[0].Args[1]; arg != nil {
+			t.Errorf("token argument = %#v, want nil: a null the input chose must not be replaced by a minted uuid", arg)
+		}
+		if got.Token != nil {
+			t.Errorf("Create returned token %x, want NULL", got.Token.Bytes)
+		}
+		var isNull bool
+		if err := c.QueryRow(ctx, `SELECT token IS NULL FROM stamps WHERE id = $1`, got.ID).Scan(&isNull); err != nil || !isNull {
+			t.Errorf("the table holds a token that is NULL = %v (err %v), want true", isNull, err)
 		}
 	})
 }

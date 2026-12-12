@@ -323,7 +323,7 @@ func TestFixedNames_JSONHelpersCollideExactlyWhenDeclared(t *testing.T) {
 	}{
 		{"json on create", jsonEntitySchema("jsonbUnit", nil, ir.EndpointCreate), true},
 		{"json on update", jsonEntitySchema("jsonbUnit", nil, ir.EndpointUpdate), true},
-		{"json on create, readonly: never decoded", jsonEntitySchema("jsonbUnit", readonly, ir.EndpointCreate), false},
+		{"json on create, readonly: a hook can set it, and the store validates after the hook", jsonEntitySchema("jsonbUnit", readonly, ir.EndpointCreate), true},
 		{"json on update, immutable: absent from UpdateInput", jsonEntitySchema("jsonbUnit", immutable, ir.EndpointUpdate), false},
 		{"json on an entity with list and delete only", jsonEntitySchema("jsonbUnit", nil, ir.EndpointList, ir.EndpointDelete), false},
 		{"json on an entity with no endpoint", jsonEntitySchema("jsonbUnit", nil), false},

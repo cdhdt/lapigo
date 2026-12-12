@@ -47,7 +47,7 @@ func TestStoreCreateDeclarations_Exact(t *testing.T) {
 		{"full", []string{"newUUID", "ArticleStore.Create", "UserStore.Create"}},
 		{"no_list", []string{"newUUID", "EventStore.Create"}},
 		{"list_only", nil},
-		{"store_shapes", []string{"newUUID", "TaskStore.Create"}},
+		{"store_shapes", []string{"newUUID", "StampStore.Create", "TaskStore.Create"}},
 	}
 	for _, c := range cases {
 		t.Run(c.fixture, func(t *testing.T) {
@@ -189,6 +189,23 @@ func TestStoreCreateData_TaskMintsItsDefaultUUID(t *testing.T) {
 	const wantInsert = "`INSERT INTO \"tasks\" (\"id\"`"
 	if got.InsertHead != wantInsert {
 		t.Errorf("InsertHead = %s, want %s", got.InsertHead, wantInsert)
+	}
+}
+
+// TestStoreCreateData_StampMintsANullableUUID pins the generator's treatment of
+// a NULLABLE `default: uuid` field: it is minted when the input has none just
+// like the required `task.ref`, and nothing in the column's data says that it
+// may be null. So the one thing that keeps an explicit null a NULL is the
+// template's choice between "absent" and "present", which only a driver that
+// sets the null can see (stamp's create driver).
+func TestStoreCreateData_StampMintsANullableUUID(t *testing.T) {
+	got := createDataOf(t, loadFixture(t, "store_shapes"), "stamp")
+
+	want := []storeCreateColumn{
+		{GoName: "Token", Fragment: "`, \"token\"`", MintsUUID: true},
+	}
+	if !reflect.DeepEqual(got.Columns, want) {
+		t.Errorf("stamp's create columns =\n%#v\nwant\n%#v", got.Columns, want)
 	}
 }
 

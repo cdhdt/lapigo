@@ -27,8 +27,15 @@ import (
 // entity has one (it starts at 1), and every member of `in` that is present
 // once BeforeCreate has run: a member that is absent is left out, so the
 // column's own default applies. A member set to null writes NULL; for a
-// json member that is the SQL NULL, never the JSON value null. Create does not
-// call Validate: a handler does, before the transaction is opened.
+// json member that is the SQL NULL, never the JSON value null.
+//
+// Create validates `in` once BeforeCreate has run (spec §6.5, §13), in the
+// transaction, whatever a handler did before it opened one: a hook may have set
+// any member, a readonly one included, to something the database refuses. A
+// failure rolls the transaction back and comes back as the *model.ValidationError
+// itself, unwrapped, which a handler answers with a 422; the statement is
+// never sent. A caller that does not go through a handler gets the same answer
+// for an input that lacks a mandatory member.
 //
 // What it returns is what RETURNING gave back, never `in`: the database
 // truncates a time to the microsecond and fills the defaults in.
@@ -58,6 +65,15 @@ func (s *LinuxStore) Create(ctx context.Context, in *model.LinuxCreateInput) (*m
 	hk := s.hooksOrNoop()
 	if err := hk.BeforeCreate(ctx, tx, in); err != nil {
 		return nil, fmt.Errorf("linux create: %w", mapWriteError(err))
+	}
+
+	// BeforeCreate may have set any member, a readonly one included, after the
+	// handler's Validate: the input is validated again, and what a hook left
+	// that the database would refuse comes back as the *model.ValidationError
+	// itself, not as a driver error. The deferred Rollback undoes whatever the
+	// hook wrote.
+	if err := in.Validate(); err != nil {
+		return nil, err
 	}
 
 	// The columns are chosen after BeforeCreate, which may have set any

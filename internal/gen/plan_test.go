@@ -385,10 +385,10 @@ func TestModelImports_UTF8OnlyWhenAMaxIsChecked(t *testing.T) {
 			want: []string{"github.com/jackc/pgx/v5/pgtype", "strings", "unicode/utf8"},
 		},
 		{
-			name: "a max on a readonly member, whose input member is hidden and never validated",
+			name: "a max on a readonly member: its input member is hidden, but a hook can set it and the store validates after the hook",
 			e: &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, str("title", "Title", func(f *ir.Field) { f.ReadOnly = true })},
 				Endpoints: []ir.Endpoint{{Kind: ir.EndpointCreate}, {Kind: ir.EndpointUpdate}}},
-			want: []string{"github.com/jackc/pgx/v5/pgtype"},
+			want: []string{"github.com/jackc/pgx/v5/pgtype", "strings", "unicode/utf8"},
 		},
 		{
 			name: "a max on an entity with neither create nor update, so no Validate",
@@ -426,10 +426,11 @@ func TestModelImports_UTF8OnlyWhenAMaxIsChecked(t *testing.T) {
 // a surplus entry is "imported and not used" and a missing one is
 // "undefined: strings": a generated file that does not compile. The cases
 // are the ways the answer differs, in both directions: a type that is never
-// NUL-checked (int, enum, uuid) must add nothing; a member that is hidden
-// (readonly) or on an entity with no create or update is never validated and
-// must add nothing; and a json member adds nothing but the encoding/json its
-// own Go type already needs.
+// NUL-checked (int, enum, uuid) must add nothing; a member on an entity with
+// no create or update is never validated and must add nothing; a hidden
+// (readonly) member is validated like any other, because a hook can set it and
+// the store validates again after the hook (spec §6.5, §13); and a json member
+// adds nothing but the encoding/json its own Go type already needs.
 func TestModelImports_NULCheckImports(t *testing.T) {
 	id := &ir.Field{Name: at("id"), GoName: "ID", Column: "id", Type: ir.FieldTypeUUID, PK: true}
 	field := func(typ ir.FieldType, mod func(*ir.Field)) *ir.Field {
@@ -462,8 +463,8 @@ func TestModelImports_NULCheckImports(t *testing.T) {
 			[]string{pgtype, "strings"}},
 		{"a text on update only", entity(field(ir.FieldTypeText, nil), ir.EndpointUpdate),
 			[]string{pgtype, "strings"}},
-		{"a readonly text, whose member is never validated", entity(field(ir.FieldTypeText, readonly), ir.EndpointCreate, ir.EndpointUpdate),
-			[]string{pgtype}},
+		{"a readonly text: a hook can set it and the store validates after the hook", entity(field(ir.FieldTypeText, readonly), ir.EndpointCreate, ir.EndpointUpdate),
+			[]string{pgtype, "strings"}},
 		{"a text on an entity with neither create nor update", entity(field(ir.FieldTypeText, nil), ir.EndpointList, ir.EndpointGet),
 			[]string{pgtype}},
 		{"an int, which has no NUL to carry", entity(field(ir.FieldTypeInt, nil), ir.EndpointCreate, ir.EndpointUpdate),
@@ -481,7 +482,7 @@ func TestModelImports_NULCheckImports(t *testing.T) {
 			f.Default = &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: "{}"}
 		}), ir.EndpointUpdate),
 			[]string{"encoding/json", pgtype}},
-		{"a readonly json: its type needs encoding/json, its validation needs nothing", entity(field(ir.FieldTypeJSON, readonly), ir.EndpointCreate, ir.EndpointUpdate),
+		{"a readonly json: its type needs encoding/json, and its validation needs nothing more", entity(field(ir.FieldTypeJSON, readonly), ir.EndpointCreate, ir.EndpointUpdate),
 			[]string{"encoding/json", pgtype}},
 		{"a json on an entity with neither create nor update", entity(field(ir.FieldTypeJSON, nil), ir.EndpointList),
 			[]string{"encoding/json", pgtype}},

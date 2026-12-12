@@ -149,7 +149,7 @@ func TestPlanStoreFiles_Paths(t *testing.T) {
 			fixture: "store_shapes",
 			want: []string{
 				"cursor.go", "store.go", "sql.go", "write.go", "list.go", "uuid.go",
-				"kinded_store.go", "task_store.go", "task_list.go", "task_create.go", "task_update.go", "task_delete.go",
+				"kinded_store.go", "stamp_store.go", "stamp_create.go", "task_store.go", "task_list.go", "task_create.go", "task_update.go", "task_delete.go",
 			},
 		},
 		{

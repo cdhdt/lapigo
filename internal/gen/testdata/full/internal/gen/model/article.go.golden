@@ -94,10 +94,13 @@ type ArticleCreateInput struct {
 // that an explicit null is rejected against a member whose column does not
 // accept one, and the refusal of what Postgres cannot store: a NUL character
 // in a string or text member (SQLSTATE 22021) and a json document that jsonb
-// refuses (22021, 22P05, 22P02, 22003). It runs before a transaction is opened (spec §6.5's fixed
-// handler order: decode, Validate, open the transaction, BeforeX), so by the
-// time BeforeCreate runs, every mandatory member is Present() and not
-// IsNull().
+// refuses (22021, 22P05, 22P02, 22003). A handler runs it before a transaction
+// is opened (spec §6.5's fixed handler order: decode, Validate, open the
+// transaction, BeforeX), so by the time BeforeCreate runs, every mandatory
+// member is Present() and not IsNull(). The store runs it again once
+// BeforeCreate has returned, in the transaction: a hook may have set any
+// member, a readonly one included, which is why those are checked here too
+// (spec §6.5, §13).
 func (in *ArticleCreateInput) Validate() error {
 	fields := map[string]string{}
 
@@ -135,6 +138,12 @@ func (in *ArticleCreateInput) Validate() error {
 		}
 	}
 
+	if v, ok := in.Slug.Get(); ok {
+		if strings.Contains(v, "\x00") {
+			fields["slug"] = "must not contain a NUL character"
+		}
+	}
+
 	if !in.Views.Present() || in.Views.IsNull() {
 		fields["views"] = "required"
 	}
@@ -161,6 +170,10 @@ func (in *ArticleCreateInput) Validate() error {
 		default:
 			fields["visibility"] = "must be one of: public, private"
 		}
+	}
+
+	if in.CreatedAt.IsNull() {
+		fields["created_at"] = "must not be null"
 	}
 
 	if v, ok := in.Metadata.Get(); ok {
@@ -204,7 +217,10 @@ type ArticleUpdateInput struct {
 // in a string or text member (SQLSTATE 22021) and a json document that jsonb
 // refuses (22021, 22P05, 22P02, 22003). An absent member means "unchanged" (spec §6.6) and is
 // never an error here, mandatory or not; only an explicit null against a
-// mandatory member, or against one whose column is NOT NULL, is rejected.
+// mandatory member, or against one whose column is NOT NULL, is rejected. The
+// store runs it again once BeforeUpdate has returned, in the transaction: a
+// hook may have set any member, a readonly one included, which is why those
+// are checked here too (spec §6.5, §13).
 func (in *ArticleUpdateInput) Validate() error {
 	fields := map[string]string{}
 
@@ -242,6 +258,12 @@ func (in *ArticleUpdateInput) Validate() error {
 		}
 	}
 
+	if v, ok := in.Slug.Get(); ok {
+		if strings.Contains(v, "\x00") {
+			fields["slug"] = "must not contain a NUL character"
+		}
+	}
+
 	if in.Views.IsNull() {
 		fields["views"] = "required"
 	}
@@ -268,6 +290,10 @@ func (in *ArticleUpdateInput) Validate() error {
 		default:
 			fields["visibility"] = "must be one of: public, private"
 		}
+	}
+
+	if in.CreatedAt.IsNull() {
+		fields["created_at"] = "must not be null"
 	}
 
 	if v, ok := in.Metadata.Get(); ok {

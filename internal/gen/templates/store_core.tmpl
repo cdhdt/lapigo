@@ -106,7 +106,10 @@ var (
 	// ErrInvalidValue is a value the database refused as data: SQLSTATE class
 	// 22 (data exception), such as a NUL byte in text or a number out of range
 	// for its column. It is a fault in what the caller sent, not in the
-	// server, and Validate catching it first is what names the field.
+	// server, and Validate catching it first is what names the field: Create
+	// and Update validate their input, after the hooks, so what reaches here
+	// from them is a value Validate does not look at (a decimal or a time out
+	// of range), or a statement a hook ran itself.
 	ErrInvalidValue = errors.New("invalid value")
 )
 

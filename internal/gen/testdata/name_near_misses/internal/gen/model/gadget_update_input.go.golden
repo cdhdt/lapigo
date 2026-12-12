@@ -30,7 +30,10 @@ type GadgetUpdateInputUpdateInput struct {
 // in a string or text member (SQLSTATE 22021) and a json document that jsonb
 // refuses (22021, 22P05, 22P02, 22003). An absent member means "unchanged" (spec §6.6) and is
 // never an error here, mandatory or not; only an explicit null against a
-// mandatory member, or against one whose column is NOT NULL, is rejected.
+// mandatory member, or against one whose column is NOT NULL, is rejected. The
+// store runs it again once BeforeUpdate has returned, in the transaction: a
+// hook may have set any member, a readonly one included, which is why those
+// are checked here too (spec §6.5, §13).
 func (in *GadgetUpdateInputUpdateInput) Validate() error {
 	fields := map[string]string{}
 	if len(fields) != 0 {
