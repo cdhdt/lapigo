@@ -54,6 +54,45 @@ func storeEndpointsSchema(endpoints string) string {
 		"    endpoints: [" + endpoints + "]\n"
 }
 
+// storeEntityEndpoints is one entity of storeEntitiesSchema.
+type storeEntityEndpoints struct {
+	name      string
+	endpoints string
+}
+
+// storeEntitiesSchema is an inline schema of several entities, in the order
+// given, each declaring exactly its own endpoints (the body of a YAML flow
+// sequence, as in storeEndpointsSchema).
+//
+// It is the input the single-entity schemas cannot be: every fixed file of the
+// store package, and every fixed pending declaration, is decided over ALL the
+// entities (anyEntity), and a decision taken over the first entity only, or
+// over every entity instead of some, gives the same answer on a schema of one
+// entity or of several identical ones. Putting the entity that needs a file
+// second, and then first, is what tells "some" from "the first" and from "all".
+func storeEntitiesSchema(entities ...storeEntityEndpoints) string {
+	var b strings.Builder
+	b.WriteString("entities:\n")
+	for _, e := range entities {
+		fmt.Fprintf(&b, "  %s:\n", e.name)
+		b.WriteString("    fields:\n")
+		b.WriteString("      id: { type: uuid, pk: true }\n")
+		b.WriteString("      title: { type: string, required: true }\n")
+		b.WriteString("    sort: [id]\n")
+		fmt.Fprintf(&b, "    endpoints: [%s]\n", e.endpoints)
+	}
+	return b.String()
+}
+
+// concatStrings returns the concatenation of lists in a fresh slice.
+func concatStrings(lists ...[]string) []string {
+	var out []string
+	for _, l := range lists {
+		out = append(out, l...)
+	}
+	return out
+}
+
 // TestPlanStoreFiles_Paths pins the store package's whole file set, in plan
 // order, for every fixture (step 7 plan, A.2): the fixed files first, each
 // under its own emission condition, then up to five per-entity files per
@@ -67,7 +106,11 @@ func TestPlanStoreFiles_Paths(t *testing.T) {
 		// endpoints, when fixture is empty, is the endpoint list of the one
 		// entity of an inline schema (storeEndpointsSchema).
 		endpoints string
-		want      []string
+		// entities, when set, is an inline schema of several entities in
+		// schema order (storeEntitiesSchema); name is then the subtest's.
+		entities []storeEntityEndpoints
+		name     string
+		want     []string
 	}{
 		{
 			fixture: "full",
@@ -140,17 +183,85 @@ func TestPlanStoreFiles_Paths(t *testing.T) {
 			endpoints: "",
 			want:      []string{"store.go", "thing_store.go"},
 		},
+		{
+			// The entity that needs each fixed file comes second: sql.go,
+			// write.go, list.go, cursor.go and uuid.go are all decided over
+			// every entity, not the first.
+			name:     "alpha_get__beta_list_create",
+			entities: []storeEntityEndpoints{{"alpha", "get"}, {"beta", "list, create"}},
+			want: []string{
+				"cursor.go", "store.go", "sql.go", "write.go", "list.go", "uuid.go",
+				"alpha_store.go", "beta_store.go", "beta_list.go", "beta_create.go",
+			},
+		},
+		{
+			// The same entities the other way round: the fixed files are
+			// still there when the first entity needs them and the second
+			// does not (a condition over "every" entity drops them here).
+			name:     "alpha_list_create__beta_get",
+			entities: []storeEntityEndpoints{{"alpha", "list, create"}, {"beta", "get"}},
+			want: []string{
+				"cursor.go", "store.go", "sql.go", "write.go", "list.go", "uuid.go",
+				"alpha_store.go", "alpha_list.go", "alpha_create.go", "beta_store.go",
+			},
+		},
+		{
+			// delete first, update second: update alone brings sql.go.
+			name:     "alpha_delete__beta_update",
+			entities: []storeEntityEndpoints{{"alpha", "delete"}, {"beta", "update"}},
+			want: []string{
+				"store.go", "sql.go", "write.go",
+				"alpha_store.go", "alpha_delete.go", "beta_store.go", "beta_update.go",
+			},
+		},
+		{
+			// update first, delete second: the second entity adds nothing.
+			name:     "alpha_update__beta_delete",
+			entities: []storeEntityEndpoints{{"alpha", "update"}, {"beta", "delete"}},
+			want: []string{
+				"store.go", "sql.go", "write.go",
+				"alpha_store.go", "alpha_update.go", "beta_store.go", "beta_delete.go",
+			},
+		},
+		{
+			// get first, delete second: write.go from the second entity, and
+			// still no sql.go.
+			name:     "alpha_get__beta_delete",
+			entities: []storeEntityEndpoints{{"alpha", "get"}, {"beta", "delete"}},
+			want:     []string{"store.go", "write.go", "alpha_store.go", "beta_store.go", "beta_delete.go"},
+		},
+		{
+			// delete first, get second: write.go from the first entity only.
+			name:     "alpha_delete__beta_get",
+			entities: []storeEntityEndpoints{{"alpha", "delete"}, {"beta", "get"}},
+			want:     []string{"store.go", "write.go", "alpha_store.go", "alpha_delete.go", "beta_store.go"},
+		},
+		{
+			// An entity with no endpoint first, a listing one second.
+			name:     "alpha_none__beta_list",
+			entities: []storeEntityEndpoints{{"alpha", ""}, {"beta", "list"}},
+			want: []string{
+				"cursor.go", "store.go", "sql.go", "list.go",
+				"alpha_store.go", "beta_store.go", "beta_list.go",
+			},
+		},
 	}
 	for _, c := range cases {
 		name := c.fixture
+		if name == "" {
+			name = c.name
+		}
 		if name == "" {
 			name = "endpoints_" + strings.ReplaceAll(c.endpoints, ", ", "_")
 		}
 		t.Run(name, func(t *testing.T) {
 			var got []string
-			if c.fixture != "" {
+			switch {
+			case c.fixture != "":
 				got = storePathsOf(t, c.fixture)
-			} else {
+			case c.entities != nil:
+				got = storePathsOfSchema(t, loadSchemaFromYAML(t, storeEntitiesSchema(c.entities...)))
+			default:
 				got = storePathsOfSchema(t, loadSchemaFromYAML(t, storeEndpointsSchema(c.endpoints)))
 			}
 			if !reflect.DeepEqual(got, c.want) {
@@ -360,7 +471,10 @@ func TestStorePendingDeclarations_ExactSets(t *testing.T) {
 		// entity "thing" of storeEndpointsSchema.
 		inline    string
 		endpoints string
-		want      []string
+		// entities is an inline schema of several entities in schema order
+		// (storeEntitiesSchema).
+		entities []storeEntityEndpoints
+		want     []string
 	}{
 		{
 			name:    "list only",
@@ -426,11 +540,76 @@ func TestStorePendingDeclarations_ExactSets(t *testing.T) {
 				"ThingStore", "ThingStore.conn", "scanThing", "ThingStore.hooksOrNoop", "ThingStore.Create",
 			}, sqlBuilder...), writeErrors...),
 		},
+		{
+			// The entity that needs each fixed declaration comes second.
+			name:     "alpha get, beta list and create",
+			entities: []storeEntityEndpoints{{"alpha", "get"}, {"beta", "list, create"}},
+			want: concatStrings(
+				[]string{"DB", "ErrNotFound", "queryTimeout", "DefaultLimit", "MaxLimit", "ErrInvalidQuery", "newUUID"},
+				sqlBuilder, writeErrors,
+				[]string{"AlphaStore", "AlphaStore.conn", "scanAlpha", "AlphaStore.Get"},
+				[]string{
+					"BetaStore", "BetaStore.conn", "scanBeta", "BetaStore.hooksOrNoop",
+					"BetaListQuery", "BetaStore.List", "BetaStore.Create",
+				},
+			),
+		},
+		{
+			// ... and first, the second entity adding nothing.
+			name:     "alpha list and create, beta get",
+			entities: []storeEntityEndpoints{{"alpha", "list, create"}, {"beta", "get"}},
+			want: concatStrings(
+				[]string{"DB", "ErrNotFound", "queryTimeout", "DefaultLimit", "MaxLimit", "ErrInvalidQuery", "newUUID"},
+				sqlBuilder, writeErrors,
+				[]string{
+					"AlphaStore", "AlphaStore.conn", "scanAlpha", "AlphaStore.hooksOrNoop",
+					"AlphaListQuery", "AlphaStore.List", "AlphaStore.Create",
+				},
+				[]string{"BetaStore", "BetaStore.conn", "scanBeta", "BetaStore.Get"},
+			),
+		},
+		{
+			name:     "alpha delete, beta update",
+			entities: []storeEntityEndpoints{{"alpha", "delete"}, {"beta", "update"}},
+			want: concatStrings(
+				[]string{"DB", "ErrNotFound", "queryTimeout"},
+				sqlBuilder, writeErrors,
+				[]string{"AlphaStore", "AlphaStore.conn", "scanAlpha", "AlphaStore.hooksOrNoop", "AlphaStore.Delete"},
+				[]string{"BetaStore", "BetaStore.conn", "scanBeta", "BetaStore.hooksOrNoop", "BetaStore.Update"},
+			),
+		},
+		{
+			name:     "alpha update, beta delete",
+			entities: []storeEntityEndpoints{{"alpha", "update"}, {"beta", "delete"}},
+			want: concatStrings(
+				[]string{"DB", "ErrNotFound", "queryTimeout"},
+				sqlBuilder, writeErrors,
+				[]string{"AlphaStore", "AlphaStore.conn", "scanAlpha", "AlphaStore.hooksOrNoop", "AlphaStore.Update"},
+				[]string{"BetaStore", "BetaStore.conn", "scanBeta", "BetaStore.hooksOrNoop", "BetaStore.Delete"},
+			),
+		},
+		{
+			// An entity with no endpoint first: its own loop iteration adds
+			// no scan<E>, and must not end the loop.
+			name:     "alpha none, beta every endpoint",
+			entities: []storeEntityEndpoints{{"alpha", ""}, {"beta", "list, get, create, update, delete"}},
+			want: concatStrings(
+				[]string{"DB", "ErrNotFound", "queryTimeout", "DefaultLimit", "MaxLimit", "ErrInvalidQuery", "newUUID"},
+				sqlBuilder, writeErrors,
+				[]string{"AlphaStore", "AlphaStore.conn"},
+				[]string{
+					"BetaStore", "BetaStore.conn", "scanBeta", "BetaStore.hooksOrNoop", "BetaStore.Get",
+					"BetaListQuery", "BetaStore.List", "BetaStore.Create", "BetaStore.Update", "BetaStore.Delete",
+				},
+			),
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			var schema *ir.Schema
 			switch {
+			case c.entities != nil:
+				schema = loadSchemaFromYAML(t, storeEntitiesSchema(c.entities...))
 			case c.fixture != "":
 				schema = loadFixture(t, c.fixture)
 			case c.inline != "":
