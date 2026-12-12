@@ -187,6 +187,93 @@ func TestGeneratedValidate_MaxAgreesWithPostgres(t *testing.T) {
 	}
 }
 
+// validateDBTable describes what one entity's INSERT names, in a fixed order,
+// with the value a valid row carries there; nullable columns not listed stay
+// NULL. The column under test replaces its entry. jsonCols are the columns
+// whose value is a document, passed to the driver as is; every other column
+// is a JSON string, decoded to a Go string first.
+type validateDBTable struct {
+	insert   string
+	columns  []string
+	base     map[string]string
+	jsonCols map[string]bool
+}
+
+// validateDBTables is keyed by entity name: "widget" has one column of each
+// text-carrying type, and "gadget" the two required json shapes.
+var validateDBTables = map[string]validateDBTable{
+	"widget": {
+		insert: `INSERT INTO widgets (id, name, status, category, code, label, mode, note, body, meta) ` +
+			`VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		columns: []string{"name", "status", "category", "code", "label", "mode", "note", "body", "meta"},
+		base: map[string]string{
+			"name":     `"ok"`,
+			"status":   `"draft"`,
+			"category": `"general"`,
+			"code":     `"c"`,
+			"label":    `"x"`,
+			"mode":     `"auto"`,
+		},
+		jsonCols: map[string]bool{"meta": true},
+	},
+	"gadget": {
+		insert:   `INSERT INTO gadgets (id, doc, extra) VALUES (gen_random_uuid(), $1, $2)`,
+		columns:  []string{"doc", "extra"},
+		base:     map[string]string{"doc": `{}`, "extra": `{}`},
+		jsonCols: map[string]bool{"doc": true, "extra": true},
+	},
+}
+
+// validateDBEntity names the entity of a test case: "" means widget.
+func validateDBEntity(entity string) string {
+	if entity == "" {
+		return "widget"
+	}
+	return entity
+}
+
+// insertValidateRow INSERTs one row of entity whose column is raw (a JSON
+// value for a json column, a JSON string for every other) and every other
+// column the valid base value, and returns the SQLSTATE Postgres refused it
+// with, or "" when it stored the row. Anything that is not a database error
+// fails the test: the driver refusing to send the value would prove nothing
+// about Postgres.
+func insertValidateRow(t *testing.T, ctx context.Context, conn *pgx.Conn, entity, column, raw, label string) (string, error) {
+	t.Helper()
+	tb := validateDBTables[entity]
+	args := make([]any, len(tb.columns))
+	for j, col := range tb.columns {
+		val, ok := tb.base[col]
+		if col == column {
+			val, ok = raw, true
+		}
+		switch {
+		case !ok:
+			args[j] = nil
+		case tb.jsonCols[col]:
+			args[j] = json.RawMessage(val)
+		default:
+			var s string
+			if err := json.Unmarshal([]byte(val), &s); err != nil {
+				t.Fatalf("%s: decoding the %s value: %v", label, col, err)
+			}
+			args[j] = s
+		}
+	}
+
+	_, err := conn.Exec(ctx, tb.insert, args...)
+	var pgErr *pgconn.PgError
+	switch {
+	case err == nil:
+		return "", nil
+	case errors.As(err, &pgErr):
+		return pgErr.Code, err
+	default:
+		t.Fatalf("%s: INSERT failed with something that is not a database error: %v", label, err)
+		return "", err
+	}
+}
+
 // nulHarnessSrc is a hand-written program that Validates, one per
 // command-line argument, a WidgetCreateInput or GadgetCreateInput decoded
 // from that argument -- "widget:" or "gadget:" followed by a complete JSON
@@ -299,49 +386,9 @@ func TestGeneratedValidate_NULAgreesWithPostgres(t *testing.T) {
 		{"required json with a default, a plain document is accepted", "gadget", "extra", `{"a":[1,"b"]}`, verdictAccepted, ""},
 	}
 
-	// What each entity's INSERT names, in a fixed order, with the value a
-	// valid row carries there; nullable columns not listed stay NULL. The
-	// column under test replaces its entry. jsonCols are the columns whose
-	// value is a document, passed to the driver as is; every other column is
-	// a JSON string, decoded to a Go string first.
-	type table struct {
-		insert   string
-		columns  []string
-		base     map[string]string
-		jsonCols map[string]bool
-	}
-	tables := map[string]table{
-		"widget": {
-			insert: `INSERT INTO widgets (id, name, status, category, code, label, mode, note, body, meta) ` +
-				`VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-			columns: []string{"name", "status", "category", "code", "label", "mode", "note", "body", "meta"},
-			base: map[string]string{
-				"name":     `"ok"`,
-				"status":   `"draft"`,
-				"category": `"general"`,
-				"code":     `"c"`,
-				"label":    `"x"`,
-				"mode":     `"auto"`,
-			},
-			jsonCols: map[string]bool{"meta": true},
-		},
-		"gadget": {
-			insert:   `INSERT INTO gadgets (id, doc, extra) VALUES (gen_random_uuid(), $1, $2)`,
-			columns:  []string{"doc", "extra"},
-			base:     map[string]string{"doc": `{}`, "extra": `{}`},
-			jsonCols: map[string]bool{"doc": true, "extra": true},
-		},
-	}
-	entityOf := func(entity string) string {
-		if entity == "" {
-			return "widget"
-		}
-		return entity
-	}
-
 	bodies := make([]string, len(cases))
 	for i, c := range cases {
-		tb := tables[entityOf(c.entity)]
+		tb := validateDBTables[validateDBEntity(c.entity)]
 		fields := map[string]json.RawMessage{}
 		for k, v := range tb.base {
 			fields[k] = json.RawMessage(v)
@@ -351,7 +398,7 @@ func TestGeneratedValidate_NULAgreesWithPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: building the request body: %v", c.label, err)
 		}
-		bodies[i] = entityOf(c.entity) + ":" + string(b)
+		bodies[i] = validateDBEntity(c.entity) + ":" + string(b)
 	}
 
 	schema := validateRunSchema(t)
@@ -363,36 +410,10 @@ func TestGeneratedValidate_NULAgreesWithPostgres(t *testing.T) {
 	ctx, conn := freshValidateSchema(t, url, "lapigo_validate_nul", schema)
 
 	for i, c := range cases {
-		tb := tables[entityOf(c.entity)]
-		args := make([]any, len(tb.columns))
-		for j, col := range tb.columns {
-			raw, ok := tb.base[col]
-			if col == c.column {
-				raw, ok = c.raw, true
-			}
-			switch {
-			case !ok:
-				args[j] = nil
-			case tb.jsonCols[col]:
-				args[j] = json.RawMessage(raw)
-			default:
-				var s string
-				if err := json.Unmarshal([]byte(raw), &s); err != nil {
-					t.Fatalf("%s: decoding the %s value: %v", c.label, col, err)
-				}
-				args[j] = s
-			}
-		}
-
-		_, err := conn.Exec(ctx, tb.insert, args...)
-		var pgErr *pgconn.PgError
-		gotCode, db := "", verdictAccepted
-		switch {
-		case err == nil:
-		case errors.As(err, &pgErr):
-			gotCode, db = pgErr.Code, verdictRejected
-		default:
-			t.Fatalf("%s: INSERT failed with something that is not a database error: %v", c.label, err)
+		gotCode, err := insertValidateRow(t, ctx, conn, validateDBEntity(c.entity), c.column, c.raw, c.label)
+		db := verdictAccepted
+		if gotCode != "" {
+			db = verdictRejected
 		}
 
 		if gotCode != c.sqlstate {
