@@ -1,0 +1,59 @@
+# http_shapes is the httpapi package's corpus fixture (step 8 plan, task 0).
+# full.yaml has a uuid key everywhere and filters of two types; the HTTP layer
+# parses a path key and a filter value from text, so what it needs is the
+# shapes full does not reach:
+#
+#   - `item` filters on a field of EVERY filterable type -- string, text, int,
+#     bigint, float, decimal, bool, timestamp, date, an enum and a belongsTo
+#     whose scalar takes the target's TEXT key -- so each value parser of
+#     values.go is emitted by at least one golden;
+#   - `item` has a bigint `version:` (full's is int) and `create` + `get`, so
+#     the ETag and Location helpers are emitted;
+#   - `page` has a TEXT primary key and no `create` (a text key is only legal
+#     there, spec §13 2026-12-12), with get, update and delete: a path segment
+#     the client spells freely, and an unversioned write that must refuse an
+#     If-Match other than `*`;
+#   - `counter` has a BIGINT key, `measure` a DECIMAL key and no `list`: the
+#     key grammars of values.go that a uuid never exercises;
+#   - `entry` has `create` and no `get`: the one shape that has no Location.
+#
+# Its enum values include one with an underscore (`b_c`), whose Go name is
+# written by the generator and not by the schema.
+entities:
+  item:
+    fields:
+      id:      { type: uuid, pk: true }
+      code:    { type: string, required: true, unique: true, max: 40 }
+      label:   { type: text }
+      qty:     { type: int }
+      big:     { type: bigint }
+      ratio:   { type: float }
+      amount:  { type: decimal }
+      active:  { type: bool }
+      seen_at: { type: timestamp }
+      due_on:  { type: date }
+      kind:    { type: enum, values: [a, b_c], required: true, default: a }
+      owner:   { type: belongsTo, target: page, on_delete: restrict }
+      rev:     { type: bigint, required: true, version: true }
+    filters: [code, label, qty, big, ratio, amount, active, seen_at, due_on, kind, owner]
+    endpoints: [list, get, create, update, delete]
+  page:
+    fields:
+      slug:  { type: string, pk: true, max: 80 }
+      title: { type: string, required: true }
+    endpoints: [list, get, update, delete]
+  counter:
+    fields:
+      n:    { type: bigint, pk: true }
+      note: { type: text }
+    endpoints: [get, delete]
+  measure:
+    fields:
+      v:    { type: decimal, pk: true }
+      note: { type: text }
+    endpoints: [get]
+  entry:
+    fields:
+      id:   { type: uuid, pk: true }
+      body: { type: text, required: true }
+    endpoints: [list, create]

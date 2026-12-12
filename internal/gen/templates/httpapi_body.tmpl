@@ -1,0 +1,9 @@
+{{- /*
+The httpapi body concern's template (step 8 plan, task 3): body.go. Task 0
+plans it at its final path; it renders the header and the package clause and
+nothing else until task 3 writes it.
+*/ -}}
+
+{{- define "httpapi/body.go" -}}
+{{template "header" .}}
+{{- end -}}

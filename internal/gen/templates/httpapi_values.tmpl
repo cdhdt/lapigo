@@ -1,0 +1,9 @@
+{{- /*
+The httpapi values concern's template (step 8 plan, task 2): values.go. Task 0
+plans it at its final path; it renders the header and the package clause and
+nothing else until task 2 writes it.
+*/ -}}
+
+{{- define "httpapi/values.go" -}}
+{{template "header" .}}
+{{- end -}}

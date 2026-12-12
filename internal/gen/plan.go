@@ -13,10 +13,10 @@ import (
 // must be the same bytes on every operating system.
 const genRoot = "internal/gen"
 
-// The generated packages of spec §6.1's tree. model is the only one step 5
-// renders; store, httpapi and hooks land with steps 6 to 8 and are named
-// here so that the pending rows in names.go and the plan below cannot drift
-// apart on a spelling.
+// The generated packages of spec §6.1's tree: model, hooks, store and httpapi,
+// the last of which (step 8) is planned at its final paths and filled in by its
+// concerns (httpapi.go). They are named here so that the rows in names.go and
+// the plan below cannot drift apart on a spelling.
 const (
 	packageModel   = "model"
 	packageStore   = "store"
@@ -127,6 +127,14 @@ func plan(s *ir.Schema, modulePath string) ([]OutputFile, error) {
 		return nil, err
 	}
 	files = append(files, storeFiles...)
+
+	// httpapi after store, whose DB and entity stores it routes to: the same
+	// reading order as the generated tree (spec §6.1).
+	httpapiFiles, err := planHTTPAPIFiles(s, modulePath)
+	if err != nil {
+		return nil, err
+	}
+	files = append(files, httpapiFiles...)
 
 	return files, nil
 }

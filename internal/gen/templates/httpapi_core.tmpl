@@ -1,0 +1,46 @@
+{{- /*
+The httpapi core concern's templates (step 8 plan, task 1): router.go,
+errors.go, respond.go and requestid.go. Task 0 plans them at their final paths;
+router.go, respond.go and requestid.go render the header and the package clause
+and nothing else until task 1 writes them. errors.go already carries apiError,
+the type every other file of the package is written against (plan A.4).
+
+Nearly logic-free, per spec §5.1: every decision arrives already made in Go
+(httpapi_core.go).
+*/ -}}
+
+{{- define "httpapi/router.go" -}}
+{{template "header" .}}
+{{- end -}}
+
+{{- define "httpapi/errors.go" -}}
+{{template "header" .}}
+
+// apiError is an error that already is its response: the status, the machine
+// code and the fixed message of spec §6.7's envelope, and the fields it names.
+// respondError turns it into the envelope as it is; any other error is mapped to
+// one by toAPIError.
+//
+// fields is nil or empty when the response names none, and the envelope then
+// has no "fields" member.
+type apiError struct {
+	status  int
+	code    string
+	message string
+	fields  map[string]string
+}
+
+// Error is the text of the error for a log line: the code, a colon and the
+// message. It is never written to a response; the response is the envelope.
+func (e *apiError) Error() string {
+	return e.code + ": " + e.message
+}
+{{- end -}}
+
+{{- define "httpapi/respond.go" -}}
+{{template "header" .}}
+{{- end -}}
+
+{{- define "httpapi/requestid.go" -}}
+{{template "header" .}}
+{{- end -}}

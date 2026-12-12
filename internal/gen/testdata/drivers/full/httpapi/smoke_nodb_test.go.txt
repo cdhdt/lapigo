@@ -1,0 +1,49 @@
+package httpapi
+
+// This file is not Go source in this repository: it is a driver
+// TestGeneratedHTTPAPI_NoDB copies, as smoke_nodb_test.go, into the httpapi
+// package of the generated module (see helpers_test.go.txt). It is the smoke
+// test of the harness: that the generated package compiles with a driver beside
+// it, that a driver reaches an unexported declaration, and that the request
+// helper reports a status, a header and a body as they were written.
+
+import (
+	"io"
+	"net/http"
+	"testing"
+)
+
+// TestSmoke_APIErrorString: the one declaration task 0 emits with a body.
+// Its text is for a log line, never for a response (plan A.5), and is a code,
+// a colon, a space and the message.
+func TestSmoke_APIErrorString(t *testing.T) {
+	e := &apiError{status: 400, code: "bad_request", message: "m"}
+	if got, want := e.Error(), "bad_request: m"; got != want {
+		t.Errorf("apiError.Error() = %q, want %q", got, want)
+	}
+}
+
+// TestSmoke_Do: do hands the method, the target as written, a header and the
+// body to the handler, and returns what the handler wrote, whole.
+func TestSmoke_Do(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		in, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("reading the request body: %v", err)
+		}
+		w.Header().Set("X-Seen", r.Method+" "+r.URL.RequestURI()+" "+r.Header.Get("X-In")+" "+string(in))
+		w.WriteHeader(http.StatusTeapot)
+		_, _ = w.Write([]byte("brewed"))
+	})
+
+	status, header, body := do(t, h, "POST", "/pots?a=1;b=2", http.Header{"X-In": {"v"}}, "payload")
+	if status != 418 {
+		t.Errorf("status = %d, want 418", status)
+	}
+	if got, want := header.Get("X-Seen"), "POST /pots?a=1;b=2 v payload"; got != want {
+		t.Errorf("X-Seen = %q, want %q", got, want)
+	}
+	if body != "brewed" {
+		t.Errorf("body = %q, want %q", body, "brewed")
+	}
+}

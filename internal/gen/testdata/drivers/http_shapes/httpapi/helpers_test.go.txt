@@ -1,0 +1,149 @@
+package httpapi
+
+// This file is not Go source in this repository: it is the helper driver
+// TestGeneratedHTTPAPI_NoDB and TestGeneratedHTTPAPI_Postgres copy, as
+// helpers_test.go, into the httpapi package of a fixture's generated module,
+// with __MODULE__ replaced by that module's path. Every other driver of the
+// fixture builds on it.
+//
+// The drivers are in package httpapi, so they reach what a user's code cannot:
+// the unexported parsers, apiError, the envelope.
+//
+// Nothing here opens a connection until a test asks for one (testConn), so the
+// no-database run can include this file.
+//
+// The test server -- the router behind WithRequestID, over a store.DB -- is not
+// here: NewRouter and WithRequestID are written by the core concern (task 1),
+// and a helper that names them does not compile against the package before it.
+// Task 1 adds newTestServer below.
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"__MODULE__/internal/gen/store"
+)
+
+// The handlers run on whatever store.DB they are given: a connection here, a
+// pool in a real program. These two lines are the compile-time proof for the
+// two this file hands out.
+var (
+	_ store.DB = (*pgx.Conn)(nil)
+	_ store.DB = failingDB{}
+)
+
+// testURLVar is where the parent test puts the connection URL, already
+// pointing at the schema it created for this run.
+const testURLVar = "LAPIGO_GEN_TEST_URL"
+
+// testConn opens a connection to the run's database. It fails, never skips,
+// when the URL is missing: the parent guarantees it for a Postgres run, and a
+// driver that skipped would let the run report a pass that proved nothing.
+func testConn(t *testing.T) *pgx.Conn {
+	t.Helper()
+
+	url := os.Getenv(testURLVar)
+	if url == "" {
+		t.Fatalf("%s is unset: the parent test must provide it", testURLVar)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close(context.Background()) })
+	return c
+}
+
+// resetTables empties every table of the connection's current schema, so that
+// each test starts from no rows whatever ran before it.
+func resetTables(t *testing.T, c *pgx.Conn) {
+	t.Helper()
+
+	ctx := context.Background()
+	rows, err := c.Query(ctx, `SELECT tablename FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename`)
+	if err != nil {
+		t.Fatalf("listing tables: %v", err)
+	}
+	var quoted []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scanning a table name: %v", err)
+		}
+		quoted = append(quoted, pgx.Identifier{name}.Sanitize())
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("listing tables: %v", err)
+	}
+	if len(quoted) == 0 {
+		t.Fatal("the schema has no table: the fixture's migration was not applied")
+	}
+	if _, err := c.Exec(ctx, "TRUNCATE "+strings.Join(quoted, ", ")+" CASCADE"); err != nil {
+		t.Fatalf("truncating: %v", err)
+	}
+}
+
+// failingDB is a store.DB for the tests that must prove no statement was sent:
+// any call fails the test. A request refused before the store -- a malformed
+// query, an oversized body, a forged cursor -- is run against it.
+type failingDB struct{ t *testing.T }
+
+func (f failingDB) Begin(context.Context) (pgx.Tx, error) {
+	f.t.Helper()
+	f.t.Fatalf("Begin was called: a statement reached the database")
+	return nil, nil
+}
+
+func (f failingDB) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
+	f.t.Helper()
+	f.t.Fatalf("Query was called with %q: a statement reached the database", sql)
+	return nil, nil
+}
+
+func (f failingDB) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	f.t.Helper()
+	f.t.Fatalf("QueryRow was called with %q: a statement reached the database", sql)
+	return nil
+}
+
+// do sends one request to h without a network and returns the status, the
+// headers and the whole body of the answer. header may be nil; an empty body
+// sends none.
+//
+// The target is passed to httptest.NewRequest as it is, so a raw query a
+// client could send -- "a=1;b=2", "%zz=1" -- reaches the handler as r.URL
+// carries it. The request has no X-Request-Id unless the caller sets one.
+func do(t *testing.T, h http.Handler, method, target string, header http.Header, body string) (int, http.Header, string) {
+	t.Helper()
+
+	var in io.Reader
+	if body != "" {
+		in = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, target, in)
+	for name, values := range header {
+		for _, v := range values {
+			req.Header.Add(name, v)
+		}
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	res := rec.Result()
+	defer func() { _ = res.Body.Close() }()
+	out, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatalf("reading the answer to %s %s: %v", method, target, err)
+	}
+	return res.StatusCode, res.Header, string(out)
+}

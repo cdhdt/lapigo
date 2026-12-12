@@ -1,0 +1,9 @@
+{{- /*
+The httpapi create concern's template (step 8 plan, task 8): the per-entity
+<entity>_create.go. Task 0 plans it at its final path; it renders the header
+and the package clause and nothing else until task 8 writes it.
+*/ -}}
+
+{{- define "httpapi/entity_create.go" -}}
+{{template "header" .}}
+{{- end -}}

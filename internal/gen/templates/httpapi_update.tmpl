@@ -1,0 +1,9 @@
+{{- /*
+The httpapi update concern's template (step 8 plan, task 9): the per-entity
+<entity>_update.go. Task 0 plans it at its final path; it renders the header
+and the package clause and nothing else until task 9 writes it.
+*/ -}}
+
+{{- define "httpapi/entity_update.go" -}}
+{{template "header" .}}
+{{- end -}}

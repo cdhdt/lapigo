@@ -1,0 +1,52 @@
+# http_names is the httpapi package's name-neighbour fixture (step 8 plan,
+# task 0): entities named after the words the generated package and its
+# imports are made of -- store, hooks, http, json, the exported NewRouter, an
+# identifier that ends in Id -- and after the shapes of the handler names
+# (`serve`, and `a` / `list_a`, which a naive scheme could read two ways when
+# joined to a handler kind). Every entity has all five endpoints, so every one
+# of the five handler families is emitted for every name.
+#
+# `a` also has fields called w and err and a filter on q: the names a handler
+# body uses for its own locals. The generated code derives no local identifier
+# from the schema, and this is what would show it if one ever did.
+entities:
+  store:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get, create, update, delete]
+  hooks:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get, create, update, delete]
+  http:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get, create, update, delete]
+  json:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get, create, update, delete]
+  new_router:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get, create, update, delete]
+  request_id:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get, create, update, delete]
+  serve:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get, create, update, delete]
+  a:
+    fields:
+      id:  { type: uuid, pk: true }
+      w:   { type: string }
+      err: { type: string }
+      q:   { type: string }
+    filters: [q]
+    endpoints: [list, get, create, update, delete]
+  list_a:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get, create, update, delete]

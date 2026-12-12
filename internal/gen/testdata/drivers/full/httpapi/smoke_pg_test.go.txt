@@ -1,0 +1,39 @@
+package httpapi
+
+// This file is not Go source in this repository: it is a driver
+// TestGeneratedHTTPAPI_Postgres copies, as smoke_pg_test.go, into the httpapi
+// package of the generated module (see helpers_test.go.txt). It is the smoke
+// test of the Postgres half of the harness: that the run's connection URL
+// reaches the driver, that it points at the schema the fixture's migration was
+// applied to, and that resetTables empties it.
+
+import (
+	"context"
+	"testing"
+)
+
+// TestSmoke_ConnectionSeesTheFixtureSchema: the connection's current schema
+// holds the fixture's tables, exactly -- the throwaway schema, not public, and
+// not another fixture's.
+func TestSmoke_ConnectionSeesTheFixtureSchema(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+
+	var tables string
+	err := c.QueryRow(context.Background(),
+		`SELECT string_agg(tablename, ',' ORDER BY tablename) FROM pg_tables WHERE schemaname = current_schema()`).Scan(&tables)
+	if err != nil {
+		t.Fatalf("listing the tables: %v", err)
+	}
+	if want := "articles,users"; tables != want {
+		t.Errorf("tables of the connection's schema = %q, want %q", tables, want)
+	}
+
+	var rows int
+	if err := c.QueryRow(context.Background(), `SELECT count(*) FROM articles`).Scan(&rows); err != nil {
+		t.Fatalf("counting articles: %v", err)
+	}
+	if rows != 0 {
+		t.Errorf("articles has %d rows after resetTables, want 0", rows)
+	}
+}
