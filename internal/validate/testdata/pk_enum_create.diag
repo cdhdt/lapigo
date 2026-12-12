@@ -1,0 +1,4 @@
+lapigo.yaml:4:7: primary key "kind" of entity "article" must be of type uuid, because "article" declares `create`
+   4 |       kind:  { type: enum, values: [a, b], pk: true }
+     |       ^^^^
+   phase 1 mints primary keys client-side, and only for uuid (spec §3.2); use `type: uuid`, or list `endpoints:` without `create` (identity and client-supplied keys are tracked in #76)

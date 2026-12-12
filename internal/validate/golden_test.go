@@ -61,6 +61,17 @@ var goldenCases = []string{
 	"pk_string_create",
 	"pk_belongs_to_create",
 
+	// Issue #86: the survivors of the mutation review of the rule above. The
+	// three fixtures before these break it with a bigint, a string and a
+	// belongsTo onto a uuid, and a mutant that only knew those still passed.
+	// pk_int_create and pk_enum_create keep `pk.Type != uuid` from being
+	// narrowed to "bigint or string"; pk_belongs_to_bigint_create is the one
+	// fixture where the relation case and the type case are both true, so it
+	// alone tells which of the two the rule reports.
+	"pk_int_create",
+	"pk_enum_create",
+	"pk_belongs_to_bigint_create",
+
 	// Issue #85: when `sort:` is omitted the parser synthesizes `[-<pk>]`
 	// (spec §3.3), so a primary key whose type may not be a sort key is
 	// rejected at the key's own declaration -- the only place anything was
@@ -137,6 +148,14 @@ var goldenCases = []string{
 	"default_json_invalid",
 	"default_json_lone_surrogate",
 	"default_nul",
+	// default_nul_json and default_nul_int are issue #86: the NUL rule runs
+	// before the type is looked at, so the NUL message -- not "not a valid
+	// json value", not "not a valid int" -- is what a NUL in a json or int
+	// default reports. defaults_corpus_test.go only holds the verdict, which
+	// the later check of either type reaches as well; the message is what
+	// tells the two apart.
+	"default_nul_json",
+	"default_nul_int",
 	"default_now_on_int",
 	"default_uuid_on_int",
 	"default_uuid_on_short_string",
