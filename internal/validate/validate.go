@@ -55,5 +55,6 @@ func Validate(schema *ir.Schema, file string) diag.Diagnostics {
 		validateEntityStructNames(e, file, &diags)
 	}
 	validatePackageNames(schema, file, &diags)
+	validateFixedNames(schema, file, &diags)
 	return diags
 }

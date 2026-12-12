@@ -28,6 +28,19 @@ var update = flag.Bool("update", false, "update golden .diag files")
 // is not silently trusted to also reject what it should.
 var goldenCases = []string{
 	"sort_key_not_unique", // spec §4.1's worked example, reproduced byte for byte
+
+	// The fixed_* fixtures are spec §5.6's collision class against the fixed
+	// declarations and files of the generated model package (Optional,
+	// ValidationError; optional.go, validate.go), which a schema-derived
+	// name must never take: entity validation_error and entity validation's
+	// enum field "error" both produce ValidationError; entities validate
+	// and Validate are written to validate.go / Validate.go; entity optional
+	// does both at once (Optional and optional.go), one diagnostic for each.
+	"fixed_name_entity",
+	"fixed_name_enum_type",
+	"fixed_file_validate",
+	"fixed_file_case_insensitive",
+	"fixed_name_and_file_optional",
 	"sort_key_nullable",
 	"sort_key_decimal",
 	"sort_key_json",
@@ -215,6 +228,12 @@ var goldenCases = []string{
 // exercising most rules at once.
 var successFixtures = map[string]bool{
 	"valid": true,
+
+	// fixed_names_near_miss is the success counterpart of the fixed_*
+	// fixtures: names that merely share a prefix with a fixed one (optionals,
+	// validator, and an enum "errors" on entity validation) must stay legal.
+	// A check that matched on a prefix, or on a plural, would reject them.
+	"fixed_names_near_miss": true,
 
 	// declared_indexes_valid is the success counterpart of the four index
 	// fixtures above: two declared entries over the same filter pair in

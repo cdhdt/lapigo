@@ -305,3 +305,127 @@ func unionOfKeys(a, b map[string][]string) []string {
 	sort.Strings(out)
 	return out
 }
+
+// fixedNamesNotYetChecked lists the generated packages that render
+// declarations or files with no entity in the schema, and that
+// internal/validate.FixedDeclarations has no row for yet: hooks, whose
+// error.go and Error/NewValidationError a schema-derived name could in
+// principle take (an entity named "error" is written to hooks/error.go too).
+// It is an inventory, not an exemption: TestFixedNames_EveryFixedPackageHasARowOrIsListed
+// fails when a package appears here without being fixed, or is fixed and
+// absent from both -- so store and httpapi cannot gain fixed declarations,
+// with their own commit, and be forgotten by the check.
+var fixedNamesNotYetChecked = []string{"hooks"}
+
+// emptySchemaOutput renders the schema with no entities. What that produces
+// is, by construction, exactly what does not vary with the schema: the fixed
+// declarations and files of spec §5.6's "Fixed" table, read off the real
+// templates rather than copied from them. It is the one ground truth
+// internal/validate's fixed-name table is compared against.
+func emptySchemaOutput(t *testing.T) map[string][]byte {
+	t.Helper()
+	files, err := Generate(&ir.Schema{}, testModulePath)
+	if err != nil {
+		t.Fatalf("Generate on an empty schema: %v", err)
+	}
+	return files
+}
+
+// fixedFilesIn returns the base names of the files in files that sit in
+// pkg's directory, sorted.
+func fixedFilesIn(files map[string][]byte, pkg string) []string {
+	var out []string
+	for p := range files {
+		if path.Base(path.Dir(p)) == pkg {
+			out = append(out, path.Base(p))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// fixedIdentsIn returns pkg's package-level, non-method declarations among
+// decls (declarationsIn's keys: a method is "Receiver.Method"), sorted.
+func fixedIdentsIn(decls []string) []string {
+	var out []string
+	for _, d := range decls {
+		if !strings.Contains(d, ".") {
+			out = append(out, d)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// TestFixedNames_MatchWhatAnEmptySchemaRenders is the link spec §5.6 requires
+// between internal/validate's fixed-name table (the names a schema-derived
+// name is rejected for taking) and the templates: render the schema with no
+// entities, and what comes out is the fixed set. The table must equal it,
+// in both directions, for both identifiers and files.
+//
+// Without this a template that gains a fixed declaration or a fixed file --
+// a new model/*.tmpl with its own type, as validate.go's ValidationError was
+// -- leaves a hole: an entity or enum with that name passes validation and
+// fails only at `go build` ("redeclared") or at write time ("two output
+// files claim the path"). Both were measured against this PR's own
+// ValidationError and validate.go before the table existed.
+func TestFixedNames_MatchWhatAnEmptySchemaRenders(t *testing.T) {
+	files := emptySchemaOutput(t)
+	decls := declarationsIn(t, files)
+
+	for _, pkg := range validate.FixedPackageNames() {
+		idents, wantFiles := validate.FixedDeclarations(pkg)
+		sort.Strings(idents)
+		sort.Strings(wantFiles)
+
+		assertStringSetsEqual(t, "package "+pkg+"'s fixed identifiers", fixedIdentsIn(decls[pkg]), idents)
+		assertStringSetsEqual(t, "package "+pkg+"'s fixed files", fixedFilesIn(files, pkg), wantFiles)
+	}
+}
+
+// TestFixedNames_EveryFixedPackageHasARowOrIsListed closes the other gap: a
+// package that renders fixed content with no entity in the schema but has no
+// row in internal/validate's table, and is not on the explicit
+// fixedNamesNotYetChecked inventory. A package becoming fixed (store's
+// cursor codec, httpapi's router) must either get a row or be named here;
+// it cannot be neither.
+func TestFixedNames_EveryFixedPackageHasARowOrIsListed(t *testing.T) {
+	files := emptySchemaOutput(t)
+
+	rendered := map[string]bool{}
+	for p := range files {
+		rendered[path.Base(path.Dir(p))] = true
+	}
+	var renderedPkgs []string
+	for pkg := range rendered {
+		renderedPkgs = append(renderedPkgs, pkg)
+	}
+
+	want := append(append([]string(nil), validate.FixedPackageNames()...), fixedNamesNotYetChecked...)
+	assertStringSetsEqual(t, "packages that render with no entity (validate's rows plus fixedNamesNotYetChecked)", renderedPkgs, want)
+}
+
+// TestFixedNames_ModelFilesAreTheFixedOnesPlusOnePerEntity pins the
+// convention internal/validate's modelPackageFiles relies on: the model
+// package's files are its fixed files plus exactly one <entity name>.go per
+// entity, named as the schema spells the entity. If planModelFile changes
+// that (a prefix, a recased name, two files per entity), validate would keep
+// checking the wrong path and say nothing.
+func TestFixedNames_ModelFilesAreTheFixedOnesPlusOnePerEntity(t *testing.T) {
+	for _, name := range goldenCases {
+		t.Run(name, func(t *testing.T) {
+			schema := loadFixture(t, name)
+			files, err := Generate(schema, testModulePath)
+			if err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+
+			_, fixed := validate.FixedDeclarations(packageModel)
+			want := append([]string(nil), fixed...)
+			for _, e := range schema.Entities {
+				want = append(want, e.Name+".go")
+			}
+			assertStringSetsEqual(t, "model's files", fixedFilesIn(files, packageModel), want)
+		})
+	}
+}

@@ -52,6 +52,15 @@ import (
 // the minimal membership query exported for exactly this, so this package
 // never carries a second copy of validate's own list.
 
+// The fixed declarations are linked the other way round. internal/validate
+// rejects a schema-derived name that takes one (spec §5.6, "reject, never
+// mangle"), from a table it keeps itself, and names_test.go renders the
+// schema with no entities -- whose output is, by construction, exactly what
+// does not vary with the schema -- and asserts that table equals it
+// (TestFixedNames_MatchWhatAnEmptySchemaRenders). declarationSet's own fixed
+// rows above are a second, independent statement of the same set, compared
+// to the rendered output by TestDeclarationSet_MatchesRenderedOutput.
+
 // declarationSet returns, per generated package, every top-level declaration
 // the templates emit for s -- types, functions, variables, constants and
 // methods, exported or not (spec §5.6's definition of "declaration").

@@ -1,0 +1,4 @@
+lapigo.yaml:2:3: entity "validate" is written to file "validate.go", which collides with the fixed file "validate.go" of the generated model package
+   2 |   validate:
+     |   ^^^^^^^^
+   rename it so its file name is not one of the model package's fixed files: optional.go, validate.go (spec §5.6)
