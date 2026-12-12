@@ -198,6 +198,18 @@ var goldenCases = []string{
 	"filter_reserved_limit",
 	"filter_reserved_after",
 
+	// filter_list_member_* are issue #115: a filter becomes a member of the
+	// entity's <E>ListQuery named after the field's Go name, and Limit and
+	// After are the two members the query has of its own. The wire-name rule
+	// above compares "limit" and "after" literally and cannot see `limit_`
+	// (Go name Limit) or `Limit`; Generate used to be the only thing that
+	// refused them, without a position. filter_list_member_no_list_ok and
+	// filter_list_member_near_misses_ok in successFixtures are the
+	// counterparts.
+	"filter_list_member_limit_underscore",
+	"filter_list_member_limit_capital",
+	"filter_list_member_after_capital",
+
 	"field_method_collision",
 	"relation_field_collision",
 	"entity_name_collision",
@@ -483,6 +495,12 @@ var successFixtures = map[string]bool{
 	// `Column: name.Value + "_id"`), not "limit", so filtering on it must
 	// stay legal even though the reserved check now exists.
 	"filter_reserved_belongs_to_ok": true,
+
+	// The counterparts of issue #115's fixtures: the same Go names as filters
+	// of an entity with no `list` (which has no ListQuery to collide in), and
+	// the names next to Limit and After that are not members.
+	"filter_list_member_no_list_ok":     true,
+	"filter_list_member_near_misses_ok": true,
 
 	// leading_digit_ok is the false-positive check for issue #78's rule. A
 	// name whose first character after its underscores is a letter is fine

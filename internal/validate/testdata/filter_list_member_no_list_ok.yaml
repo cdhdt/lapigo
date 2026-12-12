@@ -1,0 +1,8 @@
+entities:
+  thing:
+    fields:
+      id:     { type: uuid, pk: true }
+      limit_: { type: string }
+      After:  { type: string }
+    filters: [limit_, After]
+    endpoints: [get, create]
