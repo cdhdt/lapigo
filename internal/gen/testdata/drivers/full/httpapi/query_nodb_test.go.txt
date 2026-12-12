@@ -42,7 +42,13 @@ func invalidQueryParameters(fields map[string]string) *apiError {
 // would let `?a=1;b=2` through as "no parameters"; parseQuery reads the raw
 // query itself and never uses it.
 func TestParseQuery_RawQueryErrors(t *testing.T) {
-	for _, q := range []string{"a=1;b=2", "%zz=1", "status=draft;limit=5", "status=%zz", "%"} {
+	for _, q := range []string{
+		"a=1;b=2", "%zz=1", "status=draft;limit=5", "status=%zz", "%",
+		// A valid pair before the bad one: url.ParseQuery returns the pairs it
+		// read together with the error, so a parseQuery that kept them when
+		// anything parsed would drop `utm` without a word.
+		"status=draft&utm=1;x=2", "status=draft&%zz=1",
+	} {
 		t.Run(q, func(t *testing.T) {
 			got, err := parseQuery(queryRequest(q), "a", "b", "status", "limit")
 			if !reflect.DeepEqual(err, error(invalidQueryString)) {
@@ -160,6 +166,7 @@ func TestRequireNoQuery(t *testing.T) {
 		{"a parameter", "/x?x=1", invalidQueryParameters(map[string]string{"x": "unknown parameter"})},
 		{"a name alone", "/x?a", invalidQueryParameters(map[string]string{"a": "unknown parameter"})},
 		{"limit is not special here", "/x?limit=5", invalidQueryParameters(map[string]string{"limit": "unknown parameter"})},
+		{"after is not special here", "/x?after=abc", invalidQueryParameters(map[string]string{"after": "unknown parameter"})},
 		{"an unparseable query", "/x?;", invalidQueryString},
 		{"an unparseable escape", "/x?%zz=1", invalidQueryString},
 	}
@@ -194,6 +201,9 @@ func TestParseLimit(t *testing.T) {
 		{"1", 1, ""},
 		{"20", 20, ""},
 		{"100", 100, ""},
+		{"9", 9, ""},
+		{"19", 19, ""},
+		{"99", 99, ""},
 		{"007", 7, ""},
 		{"0000000000000000000000000050", 50, ""},
 		{"0", 0, reason},
@@ -223,6 +233,10 @@ func TestParseLimit(t *testing.T) {
 		{"99999999999999999999999999999999999999", 0, reason},
 		{"4294967297", 0, reason},
 		{"9223372036854775809", 0, reason},
+		// 2^64+1 and 2^64+100, which wrap to 1 and 100 on a 64-bit int when
+		// the bound is checked once after the loop and not on every digit.
+		{"18446744073709551617", 0, reason},
+		{"18446744073709551716", 0, reason},
 	}
 	for _, c := range cases {
 		t.Run(c.raw, func(t *testing.T) {
