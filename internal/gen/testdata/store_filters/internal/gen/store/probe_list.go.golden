@@ -88,10 +88,12 @@ func (s *ProbeStore) List(ctx context.Context, q ProbeListQuery) ([]model.Probe,
 	// most 131072 digits before the decimal point and a scale of at most
 	// 16383. Past the scale Postgres answers SQLSTATE 22P03. Past the digits it
 	// answers nothing: pgx writes the weight in 16 bits, so the number
-	// arrives as another one and the page is silently wrong. NaN and the
-	// infinities are numerics, whatever their other members hold.
+	// arrives as another one and the page is silently wrong. NaN and the two
+	// infinities pgx writes as such, Infinity and NegativeInfinity, are
+	// numerics, whatever their other members hold. Any other InfinityModifier
+	// is written as the finite number Int and Exp make, and is judged as it.
 	numericFits := func(n pgtype.Numeric) bool {
-		if n.NaN || n.InfinityModifier != pgtype.Finite {
+		if n.NaN || n.InfinityModifier == pgtype.Infinity || n.InfinityModifier == pgtype.NegativeInfinity {
 			return true
 		}
 		if n.Exp < -16383 {
