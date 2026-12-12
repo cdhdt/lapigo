@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"example.com/lapigotest/internal/gen/model"
@@ -86,11 +87,9 @@ func encodeCursor[K any](fingerprint string, keys K) (string, error) {
 // Unpadded base64url in both directions. It is what encodeCursor emits, and
 // accepting the padded spelling as well would give one cursor two forms.
 //
-// The wrapped decoder error is safe to log: encoding/json validates the
-// document's syntax before any value is looked at, so a raw control
-// character never reaches a message from here -- it is a syntax error first.
-// A value of the wrong JSON type is worded here instead (see below), and
-// nothing the caller sent is echoed back.
+// Nothing the caller sent is echoed back in an error, and none of the
+// standard library's own text is: every failure is worded here, in a form
+// that does not change with the Go version the generated code is built with.
 func decodeCursorKeys[K any](encoded string, fingerprint string) (K, error) {
 	var keys K
 
@@ -112,18 +111,37 @@ func decodeCursorKeys[K any](encoded string, fingerprint string) (K, error) {
 	dec.DisallowUnknownFields()
 	var env cursorEnvelope[K]
 	if err := dec.Decode(&env); err != nil {
+		// Every text below is this package's own. What encoding/json says
+		// about the same failure is neither stable -- it changed between Go
+		// 1.26 and 1.27 for a timestamp of the wrong type -- nor free of
+		// internals: it names the Go type it failed to fill. An API's error
+		// must not depend on the Go version its user built with, so the
+		// standard library's text is classified and never printed.
+		var syntaxErr *json.SyntaxError
 		var typeErr *json.UnmarshalTypeError
-		if errors.As(err, &typeErr) {
-			// Worded here rather than printed: the decoder's own text names
-			// the Go type it failed to fill, which is an internal of this
-			// package and moves with it.
-			if typeErr.Field == "" {
-				return keys, fmt.Errorf("%w: the cursor is a JSON %s, not an object", ErrInvalidCursor, typeErr.Value)
-			}
+		switch {
+		case errors.Is(err, ErrInvalidCursor):
+			// Raised by a member type of this file (cursorUUID, cursorTime),
+			// already worded.
+			return keys, err
+		case err == io.EOF || err == io.ErrUnexpectedEOF:
+			return keys, fmt.Errorf("%w: the JSON ends before the cursor object is complete", ErrInvalidCursor)
+		case errors.As(err, &syntaxErr):
+			return keys, fmt.Errorf("%w: the cursor is not well-formed JSON", ErrInvalidCursor)
+		case errors.As(err, &typeErr) && typeErr.Field == "":
+			return keys, fmt.Errorf("%w: the cursor is a JSON %s, not an object", ErrInvalidCursor, typeErr.Value)
+		case errors.As(err, &typeErr):
 			return keys, fmt.Errorf("%w: member %q has the wrong JSON type (%s)",
 				ErrInvalidCursor, strings.TrimPrefix(typeErr.Field, "k."), typeErr.Value)
+		case strings.HasPrefix(err.Error(), "json: unknown field "):
+			// DisallowUnknownFields reports this as a bare error, so its
+			// prefix is the only handle. If it ever stops matching, the
+			// case below still words it. The member's name is not echoed
+			// back: it is the caller's.
+			return keys, fmt.Errorf("%w: the cursor carries a member this version does not know", ErrInvalidCursor)
+		default:
+			return keys, fmt.Errorf("%w: the cursor is not a cursor this version can read", ErrInvalidCursor)
 		}
-		return keys, fmt.Errorf("%w: %s", ErrInvalidCursor, err)
 	}
 	// Decode stops at the end of the first value, so this is where everything
 	// after it is refused: a stray bracket, a second object, whitespace. The
@@ -165,7 +183,7 @@ func (u cursorUUID) MarshalJSON() ([]byte, error) {
 // lower-case form and nothing else: not null, not a number, not a string
 // with an escape in it, not an upper-case digit.
 func (u *cursorUUID) UnmarshalJSON(b []byte) error {
-	bad := errors.New("cursor uuid: not a canonical lower-case UUID string")
+	bad := fmt.Errorf("%w: a uuid member is not a canonical lower-case UUID string", ErrInvalidCursor)
 	if len(b) != 38 || b[0] != '"' || b[37] != '"' {
 		return bad
 	}
@@ -183,7 +201,7 @@ func (u *cursorUUID) UnmarshalJSON(b []byte) error {
 	}
 	var parsed pgtype.UUID
 	if err := parsed.Scan(string(text)); err != nil {
-		return fmt.Errorf("cursor uuid: %w", err)
+		return bad
 	}
 	*u = cursorUUID(parsed)
 	return nil

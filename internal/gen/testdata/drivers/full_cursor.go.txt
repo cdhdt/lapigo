@@ -160,11 +160,22 @@ func errString(err error) string {
 // member, but the type does not rely on that.
 func TestCursorUUID_RejectsNull(t *testing.T) {
 	var u cursorUUID
-	if got, want := errString(u.UnmarshalJSON([]byte("null"))), "cursor uuid: not a canonical lower-case UUID string"; got != want {
+	if got, want := errString(u.UnmarshalJSON([]byte("null"))), "invalid cursor: a uuid member is not a canonical lower-case UUID string"; got != want {
 		t.Errorf("UnmarshalJSON(null) error = %q, want %q", got, want)
 	}
 	if u.Valid {
 		t.Error("UnmarshalJSON(null) left the value valid")
+	}
+}
+
+// TestCursorTime_RejectsNull is the same pin for the strict timestamp type.
+func TestCursorTime_RejectsNull(t *testing.T) {
+	var c cursorTime
+	if got, want := errString(c.UnmarshalJSON([]byte("null"))), "invalid cursor: a timestamp member is not an RFC 3339 string"; got != want {
+		t.Errorf("UnmarshalJSON(null) error = %q, want %q", got, want)
+	}
+	if !time.Time(c).IsZero() {
+		t.Error("UnmarshalJSON(null) left a value behind")
 	}
 }
 
@@ -192,7 +203,7 @@ func TestArticleCursor_Rejects(t *testing.T) {
 	// The same article keys under another entity's fingerprint: the members
 	// are exactly what decodeArticleCursor expects, so nothing but the shape
 	// check can refuse it (spec §7.4, §12).
-	keyCreatedAt := sampleArticle().CreatedAt.UTC()
+	keyCreatedAt := cursorTime(sampleArticle().CreatedAt.UTC())
 	keyID := cursorUUID(sampleID)
 	replayed, err := encodeCursor(fingerprintUserCursor, keysArticleCursor{CreatedAt: &keyCreatedAt, ID: &keyID})
 	if err != nil {
@@ -200,10 +211,12 @@ func TestArticleCursor_Rejects(t *testing.T) {
 	}
 
 	const p = "article cursor: invalid cursor: "
-	const uuidText = p + "cursor uuid: not a canonical lower-case UUID string"
+	const uuidText = p + "a uuid member is not a canonical lower-case UUID string"
+	const timeText = p + "a timestamp member is not an RFC 3339 string"
+	const unknownMember = p + "the cursor carries a member this version does not know"
+	const early = p + "the JSON ends before the cursor object is complete"
 	const shape = p + "minted for another query shape"
 	const trailing = p + "trailing bytes after the cursor object"
-	const timeParse = p + `parsing time "2026-09-11" as "2006-01-02T15:04:05Z07:00": cannot parse "" as "T"`
 
 	cases := []struct {
 		name   string
@@ -213,17 +226,20 @@ func TestArticleCursor_Rejects(t *testing.T) {
 		{"empty", "", p + "empty"},
 		{"not base64url", "!!!not-base64!!!", p + "not unpadded base64url"},
 		{"padded base64url", base64.URLEncoding.EncodeToString(rawValid), p + "not unpadded base64url"},
-		{"truncated payload", b64(validJSON[:len(validJSON)/2]), p + "unexpected EOF"},
-		{"payload short of its last byte", b64(validJSON[:len(validJSON)-1]), p + "unexpected EOF"},
+		{"truncated payload", b64(validJSON[:len(validJSON)/2]), early},
+		{"payload short of its last byte", b64(validJSON[:len(validJSON)-1]), early},
 		{"another entity's cursor", otherEntity, shape},
 		{"another entity's fingerprint", replayed, shape},
 		{"tampered fingerprint", b64(strings.Replace(validJSON, articleFingerprint, "00000000000000000000000000000000", 1)), shape},
 		{"tampered fingerprint, one character", b64(strings.Replace(validJSON, articleFingerprint, "0"+articleFingerprint[1:], 1)), shape},
 		{"future format version", b64(strings.Replace(validJSON, `"v":1`, `"v":2`, 1)), p + "format version 2, want 1"},
 		{"version as a string", b64(strings.Replace(validJSON, `"v":1`, `"v":"1"`, 1)), p + `member "v" has the wrong JSON type (string)`},
-		{"timestamp as a number", b64(articleBody(`1789012345`, goodID)), p + "Time.UnmarshalJSON: input is not a JSON string"},
-		{"timestamp as a bare date", b64(articleBody(`"2026-09-11"`, goodID)), timeParse},
-		{"timestamp as a bool", b64(articleBody(`true`, goodID)), p + "Time.UnmarshalJSON: input is not a JSON string"},
+		{"timestamp as a number", b64(articleBody(`1789012345`, goodID)), timeText},
+		{"timestamp as a bare date", b64(articleBody(`"2026-09-11"`, goodID)), timeText},
+		{"timestamp as a bool", b64(articleBody(`true`, goodID)), timeText},
+		{"timestamp with an escape in it", b64(articleBody(`"2026-09-11T10:34:56.789012\u005a"`, goodID)), timeText},
+		{"timestamp with a month 13", b64(articleBody(`"2026-13-11T10:34:56Z"`, goodID)), timeText},
+		{"timestamp without a zone", b64(articleBody(`"2026-09-11T10:34:56"`, goodID)), timeText},
 		// The case this driver used to spell as 42, which a length check
 		// rejected: 38 digits is the length of a quoted canonical uuid, so
 		// nothing but the type can refuse it.
@@ -237,11 +253,14 @@ func TestArticleCursor_Rejects(t *testing.T) {
 		{"uuid as a bool", b64(articleBody(goodCreatedAt, `true`)), uuidText},
 		{"a key is missing", b64(`{"v":1,"f":"` + articleFingerprint + `","k":{"id":` + goodID + `}}`), p + `member "created_at" is missing or null`},
 		{"a key is null", b64(articleBody(goodCreatedAt, `null`)), p + `member "id" is missing or null`},
-		{"an unknown key member", b64(strings.Replace(validJSON, `"id":`, `"title":"x","id":`, 1)), p + `json: unknown field "title"`},
-		{"an unknown envelope member", b64(strings.Replace(validJSON, `"k":`, `"extra":1,"k":`, 1)), p + `json: unknown field "extra"`},
+		{"an unknown key member", b64(strings.Replace(validJSON, `"id":`, `"title":"x","id":`, 1)), unknownMember},
+		{"an unknown envelope member", b64(strings.Replace(validJSON, `"k":`, `"extra":1,"k":`, 1)), unknownMember},
 		{"keys is not an object", b64(`{"v":1,"f":"` + articleFingerprint + `","k":"created_at"}`), p + `member "k" has the wrong JSON type (string)`},
 		{"not a JSON object", b64(`[1,2,3]`), p + "the cursor is a JSON array, not an object"},
 		{"empty JSON object", b64(`{}`), p + "format version 0, want 1"},
+		{"JSON syntax error", b64(`{"v":1 "f":"x"}`), p + "the cursor is not well-formed JSON"},
+		{"JSON of nothing but whitespace", b64(` `), early},
+		{"JSON null", b64(`null`), p + "format version 0, want 1"},
 		{"trailing object", b64(validJSON + `{}`), trailing},
 		{"trailing closing bracket", b64(validJSON + `]`), trailing},
 		{"trailing closing brace", b64(validJSON + `}`), trailing},

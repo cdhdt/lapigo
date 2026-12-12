@@ -267,17 +267,20 @@ func storeNamesOf(g string) map[string]string {
 	}
 }
 
-// TestCursorNames_AreInjective is the proof that no schema can make two store
-// declarations collide, run over every hostile Go name rather than argued:
+// TestCursorNames_AreInjective checks, over every join of up to three words
+// of nameTokens, that no two (family, Go name) pairs produce one store name
+// and that no pair produces one of the package-level names the cursor codec
+// declares independently of the schema.
 //
-//  1. no two (family, Go name) pairs produce one name -- so two entities
-//     cannot collide, and neither can two families of one entity;
-//  2. no such pair produces one of the fixed names (cursorFixedNames).
-//
-// The argument that it holds for EVERY pair of valid identifiers, not only
-// these, is in cursorIdents's doc comment; this is the mechanical check that
-// the argument is about the code that ships, and TestCursorFixedNames_* and
-// TestCursorFamilyPrefixes_* pin its premises.
+// That is ALL it shows. It sees its own vocabulary, so a fixed name outside
+// it -- scanRow against an entity `row`, DBStore against `db`, PostListQuery
+// against `post` -- passes it untouched; what covers fixed names in general
+// is structural, not enumerative: TestCursorFixedNames_CannotBeDerived for the
+// cursor families and TestStoreFixedNames_CannotBeStoreDerived for the store
+// type's, each of which is shown to refuse. The argument that the scheme is
+// injective for EVERY pair of valid identifiers is in cursorIdents's doc
+// comment; this test is the mechanical check that the argument is about the
+// code that ships, and the tests above pin its premises.
 func TestCursorNames_AreInjective(t *testing.T) {
 	produced := map[string][]nameOwner{}
 	for _, g := range hostileGoNames(t) {
@@ -396,10 +399,11 @@ func TestCursorFixedNames_CannotBeDerived(t *testing.T) {
 }
 
 // allCursorPackageLevelNames is every package-level name the cursor codec
-// declares independently of the entities: the fixed ones, and the uuid wire
-// type that is declared only when some entity sorts on a uuid. The collision
-// checks treat the conditional one as always present, which is the worst
-// case.
+// declares independently of the entities: the fixed ones, and the uuid and
+// timestamp wire types that are declared only when some entity sorts on one.
+// The collision checks treat the conditional ones as always present, which is
+// the worst case. The list is built from the very constants and variables
+// declarationSet reads, not copied from it.
 func allCursorPackageLevelNames() []string {
-	return append(append([]string{}, cursorFixedNames...), cursorUUIDName)
+	return append(append([]string{}, cursorFixedNames...), cursorUUIDName, cursorTimeName)
 }

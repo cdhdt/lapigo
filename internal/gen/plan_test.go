@@ -81,6 +81,7 @@ func TestPlan_Full(t *testing.T) {
 				modelImportPath(testModulePath),
 				"fmt",
 				pgtypeImport,
+				"io",
 				"strings",
 				"time",
 			},

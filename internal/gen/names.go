@@ -151,13 +151,14 @@ func declarationSet(s *ir.Schema) map[string][]string {
 	// <Entity>ListQuery, scan<Entity> -- is still pendingDeclarations', and
 	// so is httpapi in full.
 	var store []string
-	hasUUIDKey := false
+	hasUUIDKey, hasTimeKey := false, false
 	for _, e := range s.Entities {
 		if !e.HasList() {
 			continue
 		}
 		for _, k := range e.Sort.Keys {
 			hasUUIDKey = hasUUIDKey || k.Field.Type == ir.FieldTypeUUID
+			hasTimeKey = hasTimeKey || k.Field.Type == ir.FieldTypeTimestamp || k.Field.Type == ir.FieldTypeDate
 		}
 		// Spelled out in full rather than read from cursorIdents: this is
 		// the table the rendered output is compared AGAINST, and a table
@@ -173,20 +174,26 @@ func declarationSet(s *ir.Schema) map[string][]string {
 		)
 	}
 	if len(store) != 0 {
-		store = append(store,
-			"cursorFormatVersion",
-			"ErrInvalidCursor",
-			"cursorEnvelope",
-			"encodeCursor",
-			"decodeCursorKeys",
-		)
-		// The strict uuid wire type exists only when some listing entity
-		// sorts on a uuid (cursorUUIDName), and with it its two methods.
+		// The fixed names come from cursorFixedNames, the list the structural
+		// collision tests read as well: a name added to the template and not
+		// to that list fails the equality test, and a name added to the
+		// list and not to the template fails it too.
+		store = append(store, cursorFixedNames...)
+		// The strict uuid and time wire types exist only when some listing
+		// entity sorts on one (cursorUUIDName, cursorTimeName), and with
+		// them their two methods each.
 		if hasUUIDKey {
 			store = append(store,
-				"cursorUUID",
-				"cursorUUID.MarshalJSON",
-				"cursorUUID.UnmarshalJSON",
+				cursorUUIDName,
+				cursorUUIDName+".MarshalJSON",
+				cursorUUIDName+".UnmarshalJSON",
+			)
+		}
+		if hasTimeKey {
+			store = append(store,
+				cursorTimeName,
+				cursorTimeName+".MarshalJSON",
+				cursorTimeName+".UnmarshalJSON",
 			)
 		}
 		byPackage[packageStore] = sorted(store)

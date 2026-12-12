@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 
@@ -86,11 +87,9 @@ func encodeCursor[K any](fingerprint string, keys K) (string, error) {
 // Unpadded base64url in both directions. It is what encodeCursor emits, and
 // accepting the padded spelling as well would give one cursor two forms.
 //
-// The wrapped decoder error is safe to log: encoding/json validates the
-// document's syntax before any value is looked at, so a raw control
-// character never reaches a message from here -- it is a syntax error first.
-// A value of the wrong JSON type is worded here instead (see below), and
-// nothing the caller sent is echoed back.
+// Nothing the caller sent is echoed back in an error, and none of the
+// standard library's own text is: every failure is worded here, in a form
+// that does not change with the Go version the generated code is built with.
 func decodeCursorKeys[K any](encoded string, fingerprint string) (K, error) {
 	var keys K
 
@@ -112,18 +111,37 @@ func decodeCursorKeys[K any](encoded string, fingerprint string) (K, error) {
 	dec.DisallowUnknownFields()
 	var env cursorEnvelope[K]
 	if err := dec.Decode(&env); err != nil {
+		// Every text below is this package's own. What encoding/json says
+		// about the same failure is neither stable -- it changed between Go
+		// 1.26 and 1.27 for a timestamp of the wrong type -- nor free of
+		// internals: it names the Go type it failed to fill. An API's error
+		// must not depend on the Go version its user built with, so the
+		// standard library's text is classified and never printed.
+		var syntaxErr *json.SyntaxError
 		var typeErr *json.UnmarshalTypeError
-		if errors.As(err, &typeErr) {
-			// Worded here rather than printed: the decoder's own text names
-			// the Go type it failed to fill, which is an internal of this
-			// package and moves with it.
-			if typeErr.Field == "" {
-				return keys, fmt.Errorf("%w: the cursor is a JSON %s, not an object", ErrInvalidCursor, typeErr.Value)
-			}
+		switch {
+		case errors.Is(err, ErrInvalidCursor):
+			// Raised by a member type of this file (cursorUUID, cursorTime),
+			// already worded.
+			return keys, err
+		case err == io.EOF || err == io.ErrUnexpectedEOF:
+			return keys, fmt.Errorf("%w: the JSON ends before the cursor object is complete", ErrInvalidCursor)
+		case errors.As(err, &syntaxErr):
+			return keys, fmt.Errorf("%w: the cursor is not well-formed JSON", ErrInvalidCursor)
+		case errors.As(err, &typeErr) && typeErr.Field == "":
+			return keys, fmt.Errorf("%w: the cursor is a JSON %s, not an object", ErrInvalidCursor, typeErr.Value)
+		case errors.As(err, &typeErr):
 			return keys, fmt.Errorf("%w: member %q has the wrong JSON type (%s)",
 				ErrInvalidCursor, strings.TrimPrefix(typeErr.Field, "k."), typeErr.Value)
+		case strings.HasPrefix(err.Error(), "json: unknown field "):
+			// DisallowUnknownFields reports this as a bare error, so its
+			// prefix is the only handle. If it ever stops matching, the
+			// case below still words it. The member's name is not echoed
+			// back: it is the caller's.
+			return keys, fmt.Errorf("%w: the cursor carries a member this version does not know", ErrInvalidCursor)
+		default:
+			return keys, fmt.Errorf("%w: the cursor is not a cursor this version can read", ErrInvalidCursor)
 		}
-		return keys, fmt.Errorf("%w: %s", ErrInvalidCursor, err)
 	}
 	// Decode stops at the end of the first value, so this is where everything
 	// after it is refused: a stray bracket, a second object, whitespace. The
@@ -141,6 +159,38 @@ func decodeCursorKeys[K any](encoded string, fingerprint string) (K, error) {
 		return keys, fmt.Errorf("%w: minted for another query shape", ErrInvalidCursor)
 	}
 	return env.Keys, nil
+}
+
+// cursorTime is a timestamp or date sort key as it travels in a cursor: a
+// time.Time that decodes from a JSON string in RFC 3339 form and from nothing
+// else, and encodes as time.Time does.
+//
+// It is a type of its own rather than a bare time.Time for the error's sake:
+// what time.Time.UnmarshalJSON says about a number, a boolean or a malformed
+// string is the standard library's text, and it is not the same text under
+// every Go version.
+type cursorTime time.Time
+
+// MarshalJSON is time.Time's, which fails for a year outside [0, 9999] (spec
+// §7.5): encodeCursor reports it and a store answers 500.
+func (t cursorTime) MarshalJSON() ([]byte, error) {
+	return time.Time(t).MarshalJSON()
+}
+
+// UnmarshalJSON accepts a JSON string holding an RFC 3339 timestamp, with or
+// without a fraction of a second, and nothing else: not null, not a number,
+// not a string with an escape in it.
+func (t *cursorTime) UnmarshalJSON(b []byte) error {
+	bad := fmt.Errorf("%w: a timestamp member is not an RFC 3339 string", ErrInvalidCursor)
+	if len(b) < 2 || b[0] != '"' || b[len(b)-1] != '"' {
+		return bad
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, string(b[1:len(b)-1]))
+	if err != nil {
+		return bad
+	}
+	*t = cursorTime(parsed)
+	return nil
 }
 
 // fingerprintBlogPostCursor pins the query shape a cursor for "blog_post" is valid
@@ -168,7 +218,7 @@ const fingerprintBlogPostCursor = "a4c2c1776d4333932727684df94a9f61"
 // nullable (spec §3.3 rule 3), so a null has nothing it could mean.
 type keysBlogPostCursor struct {
 	Status      *model.BlogPostStatus `json:"status"`
-	PublishedOn *time.Time            `json:"published_on"`
+	PublishedOn *cursorTime           `json:"published_on"`
 	Slug        *string               `json:"slug"`
 }
 
@@ -205,7 +255,7 @@ func encodeBlogPostCursor(row *model.BlogPost) (string, error) {
 		return "", fmt.Errorf("encode blog_post cursor: nil row")
 	}
 	keyStatus := row.Status
-	keyPublishedOn := row.PublishedOn.UTC()
+	keyPublishedOn := cursorTime(row.PublishedOn.UTC())
 	keySlug := row.Slug
 	return encodeCursor(fingerprintBlogPostCursor, keysBlogPostCursor{
 		Status:      &keyStatus,
@@ -251,10 +301,10 @@ func decodeBlogPostCursor(encoded string) (decodedBlogPostCursor, error) {
 	if keys.PublishedOn == nil {
 		return decodedBlogPostCursor{}, fmt.Errorf("blog_post cursor: %w: member %q is missing or null", ErrInvalidCursor, "published_on")
 	}
-	if day := keys.PublishedOn.UTC(); !day.Equal(time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC)) {
+	if day := time.Time(*keys.PublishedOn).UTC(); !day.Equal(time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC)) {
 		return decodedBlogPostCursor{}, fmt.Errorf("blog_post cursor: %w: member %q carries a time of day", ErrInvalidCursor, "published_on")
 	}
-	out.PublishedOn = keys.PublishedOn.UTC()
+	out.PublishedOn = time.Time(*keys.PublishedOn).UTC()
 	if keys.Slug == nil {
 		return decodedBlogPostCursor{}, fmt.Errorf("blog_post cursor: %w: member %q is missing or null", ErrInvalidCursor, "slug")
 	}

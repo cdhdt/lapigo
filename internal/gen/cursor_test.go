@@ -162,7 +162,7 @@ func loadSchemaFromYAML(t *testing.T, src string) *ir.Schema {
 // "out" direction; without a fixture whose sort keys need no time import,
 // a surplus import would compile everywhere the corpus looks.
 func TestPlan_StoreCursorFile(t *testing.T) {
-	base := []string{"bytes", "encoding/base64", "encoding/json", "errors", "fmt", "strings"}
+	base := []string{"bytes", "encoding/base64", "encoding/json", "errors", "fmt", "io", "strings"}
 
 	cases := []struct {
 		fixture string

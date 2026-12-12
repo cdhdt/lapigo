@@ -178,6 +178,14 @@ var cursorFixedNames = []string{
 // prefix + <a Go name> + "Cursor"; it does not end in "Cursor".
 const cursorUUIDName = "cursorUUID"
 
+// cursorTimeName is the strict wire type of a timestamp or date sort key,
+// declared only when some listing entity sorts on one. It exists for the same
+// reason as cursorUUIDName, and one more: the text of the error
+// time.Time.UnmarshalJSON returns is the standard library's, it changed
+// between Go 1.26 and 1.27, and an API's error message must not depend on the
+// Go version its user built with.
+const cursorTimeName = "cursorTime"
+
 // cursorIdentSet is the five package-level identifiers the cursor codec
 // declares for one listing entity.
 type cursorIdentSet struct {
@@ -229,13 +237,17 @@ func cursorFamilyPrefixes() []string {
 //     lower-case run is not a family prefix, or its middle is not a Go name
 //     (encodeCursor's is empty). TestCursorFixedNames_CannotBeDerived checks
 //     that for the list. The store's other schema-derived names -- EStore,
-//     EListQuery (exported) and scanE -- are separate: the first two begin
-//     upper-case, which no name here does, and scanE's prefix "scan" is not
-//     ours.
+//     EListQuery and scanE (spec §5.6) -- are out of reach too: the first two
+//     begin with a character that is not a lower-case letter (an upper-case
+//     letter, or a digit when the Go name begins with one), which no name
+//     here does, and scanE's prefix "scan" is not ours. What keeps a FIXED
+//     name from being one of those three is the same kind of check on the
+//     other side, TestStoreFixedNames_CannotBeStoreDerived.
 //
 // TestCursorNames_AreInjective runs the claim over every join of up to three
-// words an entity could be named with; the steps above are why it needs no
-// more than that.
+// words an entity could be named with, which checks the code against the
+// argument; it is the steps above, not that enumeration, that cover the names
+// it never thought of.
 func cursorIdents(goName string) cursorIdentSet {
 	name := func(prefix string) string { return prefix + goName + cursorNameSuffix }
 	return cursorIdentSet{
@@ -266,6 +278,8 @@ type cursorFileData struct {
 	// for a schema with no uuid sort key would leave an unused unexported
 	// type in a tree the user is meant to read.
 	HasUUIDKey bool
+	// HasTimeKey is the same for a timestamp or date key and cursorTimeName.
+	HasTimeKey bool
 	// Entities are the schema's listing entities, in schema order (sorted
 	// by name, ir.Schema.Freeze), never a map (spec §5.3).
 	Entities []cursorEntity
@@ -323,13 +337,14 @@ type cursorKey struct {
 	// another package.
 	GoType string
 	// WireType is the type the wire struct's member points at: GoType,
-	// except for a uuid, whose wire type is the strict cursorUUID.
+	// except for a uuid and for a time, whose wire types are the strict
+	// cursorUUID and cursorTime.
 	WireType string
 	// Local is the local variable the encoder takes the address of. It is
 	// "key" + GoName rather than a lowercased GoName so that a field named
 	// "row" cannot shadow the encoder's own parameter.
 	Local string
-	// EncodeExpr is what that local is assigned from, e.g. "row.CreatedAt.UTC()".
+	// EncodeExpr is what that local is assigned from, e.g. "cursorTime(row.CreatedAt.UTC())".
 	EncodeExpr string
 	// DecodeExpr is the decoded cursor's value, from the non-nil wire member
 	// keys.<GoName>. A time.Time is normalised to UTC here: a forged cursor
@@ -377,6 +392,7 @@ func planStoreCursorFiles(s *ir.Schema, modulePath string) ([]OutputFile, error)
 		}
 		data.Entities = append(data.Entities, ce)
 		data.HasUUIDKey = data.HasUUIDKey || ce.hasUUIDKey()
+		data.HasTimeKey = data.HasTimeKey || ce.HasTimeKey
 	}
 
 	imports, err := storeCursorImports(entities, modulePath)
@@ -439,8 +455,9 @@ func cursorEntityOf(e *ir.Entity) (cursorEntity, error) {
 			// Spec §7.5 rule 2: normalise to UTC before serialising, so
 			// that two instances whose hosts sit in different time zones
 			// mint the same bytes for the same instant.
-			key.EncodeExpr += ".UTC()"
-			key.DecodeExpr = "keys." + f.GoName + ".UTC()"
+			key.WireType = cursorTimeName
+			key.EncodeExpr = cursorTimeName + "(row." + f.GoName + ".UTC())"
+			key.DecodeExpr = "time.Time(*keys." + f.GoName + ").UTC()"
 			out.HasTimeKey = true
 			key.CheckDate = f.Type == ir.FieldTypeDate
 		case ir.FieldTypeUUID:
@@ -492,7 +509,7 @@ func cursorKeyGoType(f *ir.Field) string {
 // storeCursorImports returns the sorted, deduplicated import set of the
 // cursor file.
 //
-// The six standard-library packages are unconditional: they are what the
+// The seven standard-library packages are unconditional: they are what the
 // fixed half of the file uses, and the fixed half is emitted whenever the
 // file is. model is unconditional too, because the file is only planned
 // when at least one entity lists, and every encoder takes that entity's
@@ -506,6 +523,7 @@ func storeCursorImports(entities []*ir.Entity, modulePath string) ([]string, err
 		"encoding/json":             true,
 		"errors":                    true,
 		"fmt":                       true,
+		"io":                        true,
 		"strings":                   true,
 		modelImportPath(modulePath): true,
 	}
