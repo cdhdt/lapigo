@@ -1,0 +1,4 @@
+lapigo.yaml:5:44: relation "category" of entity "article" targets "kind", whose primary key "name" is an enum
+   5 |       category: { type: belongsTo, target: kind, required: true }
+     |                                            ^^^^
+   phase 1 generates no foreign key to an enum primary key (issue #114, spec §13): give "kind" a uuid, string, int or bigint primary key, or declare "category" as a plain `type: enum` field with the same values

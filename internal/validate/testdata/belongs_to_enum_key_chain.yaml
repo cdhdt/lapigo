@@ -1,0 +1,14 @@
+entities:
+  kind:
+    fields:
+      k: { type: enum, values: [a, b], pk: true }
+    endpoints: [get]
+  mid:
+    fields:
+      k: { type: belongsTo, target: kind, pk: true }
+    endpoints: [get]
+  leaf:
+    fields:
+      id:  { type: uuid, pk: true }
+      mid: { type: belongsTo, target: mid }
+    endpoints: [get]

@@ -65,10 +65,15 @@ func hookOperations(e *ir.Entity) []hookOperation {
 		})
 	}
 	if e.HasDelete() {
+		// The key's type as written outside package model: hooks is another
+		// package, so an enum key's generated type is model.<Name> here, not
+		// the bare name Field.GoType answers with (issue #114). storeGoType is
+		// that spelling; its name is from the first package that needed it.
+		pk := storeGoType(e.PK)
 		out = append(out, hookOperation{
 			Name:        "Delete",
-			BeforeParam: "id " + e.PK.GoType(),
-			BeforeArg:   e.PK.GoType(),
+			BeforeParam: "id " + pk,
+			BeforeArg:   pk,
 		})
 	}
 	return out

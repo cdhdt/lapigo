@@ -80,6 +80,17 @@ var goldenCases = []string{
 	"pk_enum_create",
 	"pk_belongs_to_bigint_create",
 
+	// Issue #114: a belongsTo whose target has an enum primary key is
+	// rejected at the relation's `target:` (spec §13, 2026-12-12). One
+	// fixture per way to reach it: the key being itself the relation (the
+	// issue's schema), an ordinary foreign key of an entity that creates, and
+	// a chain, where the enum type reaches the second relation through the
+	// first one's key. belongs_to_string_key_ok in successFixtures is the
+	// counterpart that keeps the rule from firing on a key of another type.
+	"belongs_to_enum_key",
+	"belongs_to_enum_key_create",
+	"belongs_to_enum_key_chain",
+
 	// Issue #85: when `sort:` is omitted the parser synthesizes `[-<pk>]`
 	// (spec §3.3), so a primary key whose type may not be a sort key is
 	// rejected at the key's own declaration -- the only place anything was
@@ -524,6 +535,7 @@ var successFixtures = map[string]bool{
 	"hooks_noop_read_only_ok":             true,
 	"hooks_fixed_file_error_read_only_ok": true,
 	"file_name_near_misses_ok":            true,
+	"belongs_to_string_key_ok":            true,
 }
 
 // TestValidate_NoOrphanFixtures fails when a testdata/*.yaml file is

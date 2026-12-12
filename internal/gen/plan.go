@@ -100,6 +100,10 @@ func plan(s *ir.Schema, modulePath string) ([]OutputFile, error) {
 		return nil, fmt.Errorf("gen: plan called on a nil schema")
 	}
 
+	if err := checkEnumTypesDeclared(s); err != nil {
+		return nil, err
+	}
+
 	files := []OutputFile{planModelOptionalFile(), planModelValidateFile(s)}
 	for _, e := range s.Entities {
 		f, err := planModelFile(e)
@@ -125,6 +129,25 @@ func plan(s *ir.Schema, modulePath string) ([]OutputFile, error) {
 	files = append(files, storeFiles...)
 
 	return files, nil
+}
+
+// checkEnumTypesDeclared refuses a schema with an enum-typed field that
+// declares no enum type: a belongsTo onto an enum primary key, whose foreign
+// key takes the target's Type and has no EnumGoType of its own (issue #114).
+// internal/validate rejects that schema with a positioned diagnostic; this is
+// for a caller that reaches Generate without it, who would otherwise get a
+// struct field with a name and no type, reported by the formatter as a syntax
+// error in a file nobody wrote.
+func checkEnumTypesDeclared(s *ir.Schema) error {
+	for _, e := range s.Entities {
+		for _, f := range e.Fields {
+			if f.Type == ir.FieldTypeEnum && f.EnumGoType == "" {
+				return fmt.Errorf("gen: entity %q, field %q: a foreign key to an enum primary key has no Go type (issue #114); "+
+					"internal/validate rejects it, so run the validator before Generate", e.Name, f.Name.Value)
+			}
+		}
+	}
+	return nil
 }
 
 // planModelOptionalFile builds the OutputFile for model's one fixed

@@ -1,0 +1,4 @@
+lapigo.yaml:9:37: relation "k" of entity "kref" targets "kind", whose primary key "k" is an enum
+   9 |       k: { type: belongsTo, target: kind, pk: true }
+     |                                     ^^^^
+   phase 1 generates no foreign key to an enum primary key (issue #114, spec §13): give "kind" a uuid, string, int or bigint primary key, or declare "k" as a plain `type: enum` field with the same values
