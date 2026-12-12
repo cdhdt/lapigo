@@ -297,22 +297,24 @@ func (r *resolver) buildEnumValues(n ast.Node, fieldName string) []ir.EnumValue 
 // two reserved keywords (spec §3.2) or a literal, carried as the scalar's
 // raw textual form.
 func (r *resolver) buildDefault(n ast.Node, fieldName string) *ir.DefaultValue {
+	start, end := spanOf(n.GetToken())
+	span := source.NewSpan(start, end)
 	s, ok := n.(*ast.StringNode)
 	if ok {
 		switch s.Value {
 		case "now":
-			return &ir.DefaultValue{Kind: ir.DefaultNow}
+			return &ir.DefaultValue{Kind: ir.DefaultNow, Span: span}
 		case "uuid":
-			return &ir.DefaultValue{Kind: ir.DefaultUUID}
+			return &ir.DefaultValue{Kind: ir.DefaultUUID, Span: span}
 		default:
-			return &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: s.Value}
+			return &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: s.Value, Span: span}
 		}
 	}
 	if _, ok := n.(ast.ScalarNode); !ok {
 		r.addNode(n, "", "%s `default` must be a scalar, found %s", fieldContext(fieldName), nodeTypeName(n))
 		return nil
 	}
-	return &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: n.GetToken().Value}
+	return &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: n.GetToken().Value, Span: span}
 }
 
 func fieldContext(name string) string {

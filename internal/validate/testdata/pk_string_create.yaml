@@ -1,0 +1,5 @@
+entities:
+  article:
+    fields:
+      slug:  { type: string, pk: true, max: 80 }
+      title: { type: string, required: true }

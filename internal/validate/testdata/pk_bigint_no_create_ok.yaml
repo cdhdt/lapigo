@@ -1,0 +1,6 @@
+entities:
+  article:
+    fields:
+      id:    { type: bigint, pk: true }
+      title: { type: string, required: true }
+    endpoints: [list, get, update, delete]

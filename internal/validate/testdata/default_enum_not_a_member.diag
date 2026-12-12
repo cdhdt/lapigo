@@ -1,0 +1,4 @@
+lapigo.yaml:5:54: default "bogus" is not a value of enum field "status"
+   5 |       status: { type: enum, values: [a, b], default: bogus }
+     |                                                      ^^^^^
+   the column's CHECK constraint rejects it, so every create that leaves the field out would fail; use one of `a`, `b`

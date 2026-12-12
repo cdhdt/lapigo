@@ -329,7 +329,7 @@ entities:
 | `values` | Enum members. Emits a `CHECK` constraint. |
 | `target` | `belongsTo` target entity. |
 | `on_delete` | `restrict` (default), `cascade`, `set_null`. |
-| `default` | `now`, `uuid`, or a literal. **Supplied at insert when the request omits the field.** The field stays settable — a client may send it on create and on update (§6.5). |
+| `default` | `now`, `uuid`, or a literal. **Supplied at insert when the request omits the field.** The field stays settable — a client may send it on create and on update (§6.5). The validator refuses a default the column cannot hold — see §3.1.1. |
 | `readonly` | Persisted and returned, **never accepted from a request** — not on create, not on update. This, not `default:`, is how a field is made unsettable. |
 | `immutable` | Accepted on create, rejected on update. |
 | `version` | Optimistic concurrency column. At most one per entity, and constrained by §3.6. Excluded from both input types (§6.5). |
@@ -345,6 +345,49 @@ a CRUD API in which the status can never be changed, and it deleted the
 commonest field shape in the format: optional, with a fallback. `default:` now
 means only what its name says, and the two options compose:
 `default: now, readonly: true` is the `created_at` shape, spelled out.
+
+#### 3.1.1 What a `default:` may be
+
+A default is written into the migration (§13, 2026-08-22: `now` as `CURRENT_TIMESTAMP`, a
+literal as a quoted SQL string Postgres coerces to the column's type, `uuid`
+not at all) and into the enum's `CHECK`. One the column cannot hold applies
+cleanly and then fails every create that leaves the field out, a `500` from a
+schema that validated clean (#68). The validator therefore refuses it, with the
+diagnostic on the value after `default:`. Postgres decides what "cannot hold"
+means, and the validator's test tier applies the emitted DDL, and a row that
+relies on the default, to a real server for every verdict it reaches.
+
+| Field type | A literal default must be |
+|---|---|
+| `enum` | exactly one of `values:` (the `CHECK` is a case-sensitive `IN` list) |
+| `string` with `max:` | at most `max` characters — runes, as `varchar(n)` counts them |
+| `string`, `text` | any text without NUL |
+| `int`, `bigint` | a whole number in decimal digits within 32 / 64 bits |
+| `float` | a JSON-grammar number within double precision (no `NaN`, no `Infinity`) |
+| `decimal` | a JSON-grammar number within numeric's limits (131072 digits before the point, scale at most 16383) |
+| `bool` | `true` or `false`, any case |
+| `date` | `YYYY-MM-DD`, a real day, year 0001 to 9999 |
+| `timestamp` | RFC 3339 with an explicit offset, year 0001 to 9999, at most six fractional digits |
+| `uuid` | `8-4-4-4-12` hexadecimal digits |
+| `json` | valid JSON that `jsonb` stores (no `\u0000`, no unpaired `\uD800`-`\uDFFF` surrogate escape, numbers within numeric's limits) |
+
+`default: now` keeps its meaning and is accepted on `timestamp` and `date`
+fields only; `default: uuid` on `uuid` and `text` fields, and on a `string`
+whose `max:` is at least 36, the length of what it mints. Either on another
+type is rejected: the DDL does not apply (`now` on an `int`), the first
+create fails (`uuid` on an enum), or the column fills with text that is not
+what the keyword means (`now` on a `text`). A NUL character in any literal is rejected.
+
+The validator is deliberately **stricter than Postgres** where the server's
+leniency depends on its version or session settings, or would not survive the
+generated JSON API: `0x10`, `1_000`, `+5` and surrounding blanks for an
+integer; `yes`/`on`/`1` for a bool; `today`, `12/12/2026` and `infinity` for
+a date; an offset-less timestamp (read in the session's time zone, so one
+migration could store two instants); `NaN` and `Infinity`; and a `varchar(n)`
+default whose only excess is trailing blanks (Postgres truncates those
+silently, so the stored default would not be the one written). Every such row is listed, with its reason, in
+`internal/validate/defaults_corpus_test.go`, and the database test fails on a
+row that is stricter without saying why.
 
 `readonly:` subsumes `immutable:` — a field never accepted from a request is
 also never accepted on update — so writing both is legal and redundant.
@@ -398,7 +441,9 @@ three states.
 
 `uuid` primary keys are generated in Go with `crypto/rand` (RFC 4122 v4, about
 fifteen lines, no dependency), not by a database default, so create returns the
-identifier without a round trip and the code stays portable.
+identifier without a round trip and the code stays portable. This is also why an
+entity that declares `create` must have a plain `uuid` primary key: no other
+key type has a value minted for it (§13, 2026-12-12).
 
 ### 3.3 Sort constraints, enforced by the validator
 
@@ -438,10 +483,11 @@ clean parse (zero diagnostics).
    such rows vanish from every page after the seek applies, and a cursor holding
    a `NULL` loses everything after it. Invisible row loss in production is
    strictly worse than a build-time complaint.
-4. **No key may be `decimal` or `json`.** `pgtype.Numeric` marshals to a bare
-   JSON number, which any generic decoder routes through `float64`, defeating
-   the exactness the type exists for. Allowed as fields and filters, not as sort
-   keys.
+4. **No key may be `decimal`, `float` or `json`.** `pgtype.Numeric` marshals to
+   a bare JSON number, which any generic decoder routes through `float64`,
+   defeating the exactness the type exists for; a `float` can hold `NaN` and
+   `Infinity`, which a JSON cursor cannot carry (§13, 2026-12-12). Allowed as
+   fields and filters, not as sort keys.
 5. **Mutable sort keys warn.** A row whose sort value changes can move relative
    to a live cursor. Inherent to keyset pagination, not a bug — a warning plus
    documentation, not an error.
@@ -2198,3 +2244,6 @@ A change here is a change to the contract — record it, do not make it silently
 | 2026-12-12 | §5.6 | The `model` fixed row gains `ValidationError` and its `Error` method and names the two fixed files, `optional.go` and `validate.go`; the validator now rejects any entity or enum-field name whose Go identifier, or whose generated file name (case-insensitively), equals a fixed one, and the table of fixed names is linked to the templates by rendering the empty schema | Review of PR #65 (issue #28): `ValidationError` joined the fixed set with no row in this table and no check, and §5.6's "reject, never mangle" did not reach it. Measured with `go build` and `Generate` on schemas the validator accepted: an entity `validation_error`, or an entity `validation` with an enum field `error`, gave `ValidationError redeclared`; an entity `validate` gave `two output files claim the path "internal/gen/model/validate.go"`; an entity `optional` already did the same with `optional.go`, and was unreported since step 6. |
 | 2026-12-12 | §7.4, §6.9.3, §5.6 | (a) The fingerprint covers the **declared** filter set — every `filters:` entry, sorted by name — and not the combination a request happens to use; it is a generation-time constant. (b) §6.9.3's example cursor decoded to `{"v":1,"e":"article"…`, a member `e` that §7.4's format (`v`, `f`, `k`) does not have; the example now decodes to `{"v":1,"f":"438049d90cc210822a…`, the real prefix of `article`'s cursor in the `full` fixture. (c) `store`'s cursor identifiers are all `prefix + E + "Cursor"` with one of five lower-case prefixes, and §5.6 now states why no schema can make one collide with another or with a fixed name | Review of PR #64. (a) §7.4's "filters sorted by name, values in declaration order" can be read as the filters of the query or the filters of the entity. Per-query would make the fingerprint a per-request computation and would reject a cursor the moment `?status=` changed between pages, which §7.4 treats as a valid position, not an error; the declared set is a constant, and a changed filter *list* changes it, which is what retires cursors minted under another shape. (b) Revision 2's example was written before the format was; decoding its prefix with `base64` showed the stray member. (c) Three schemas validated clean and generated a `store` package that did not compile — entity `encode` (`encodeCursor` redeclared by the entity's type), entity `decode` (`decodeCursorKeys`), and entities `article` + `encode_article` (`encodeArticleCursor`) — because the first scheme's suffix-only forms let one entity's Go name absorb another family's prefix, and §5.6's claim that a derived name "can never equal" a fixed one rested on casing the cursor codec's unexported names do not have. A Go name is never empty, holds no underscore and never begins with a lower-case letter, so a lower-case prefix is the leading lower-case run of its name and the Go name is what remains between prefix and suffix; `TestCursorNames_AreInjective` checks every join of up to three hostile words and was seen to refuse the old scheme. |
 | 2026-12-12 | §7.4, §5.6 | Every error the generated cursor decoder returns carries the decoder's own text and none of `encoding/json`'s or `time`'s: it classifies the standard library's failure (end of input, syntax, wrong JSON type, unknown member, anything else) and prints a fixed sentence, and a timestamp or date key travels as a strict `cursorTime` the way a uuid travels as `cursorUUID`. §5.6's `store` fixed row gains `cursorUUID` and `cursorTime`, each declared only when some listing entity sorts on one. The unknown member's name is no longer echoed back | Second review of PR #64: under Go 1.27 `TestGeneratedCursor_Full` failed on a timestamp sent as a number or a boolean. Go 1.26 returns `Time.UnmarshalJSON`'s raw error (`input is not a JSON string`) and Go 1.27 a `*json.UnmarshalTypeError`, so the text of the generated API's error depended on the Go version its user built with; `unexpected EOF`, `json: unknown field "…"` and the `time` parse error were passed through the same way. The same review added `scanRow`, `DBStore` and `PostListQuery` to the fixed names by hand and the suite stayed green, because the injectivity test only sees its own vocabulary; the fixed names are now checked structurally against `scan<E>`, `<E>Store` and `<E>ListQuery`, and §5.6's claim about those names is corrected for a Go name that begins with a digit. |
+| 2026-12-12 | §3.1, §3.2, §6.5 | An entity that declares `create` must have a primary key that is a plain `uuid` field — not another scalar, not a `belongsTo`; the validator rejects it with a position on the `pk` field. Identity and client-supplied keys are deferred to 1.5 (#76). | Building the store (step 7): §6.5 keeps `pk` out of `CreateInput` because §3.2 mints the key client-side, but §3.2 mints only `uuid`, and the DDL emits no identity or default for any other key type. A `bigint` or `slug` key validated clean and failed every create with `23502` (a 500); a `belongsTo` key received a random uuid and failed every create with `23503` (a 409). Same treatment as the `readonly` + required + no-default rule of §6.5. |
+| 2026-12-12 | §3.3 | Rule 4 gains `float`: no sort key may be `decimal`, `float` or `json`. The validator rejects it with the same diagnostic shape as `decimal`. Encoding non-finite values in the cursor is not done in phase 1; it can be reopened if a real need for sorting on a float appears. | Issue #72: a `double precision` column can hold `NaN`, `Infinity` and `-Infinity`, and a list page ending on such a row made `encodeCursor` fail with `json: unsupported value: NaN`, a `500` with every later page unreachable. Special strings in the cursor would add syntax to the wire format for an edge case. |
+| 2026-12-12 | §3.1.1 (new), §2.2 | The validator refuses a `default:` the column cannot hold: an enum default outside `values:`, a string longer than `max:` (in runes), a literal that is not a valid value of the field's type, and `now` / `uuid` on a type that cannot hold what they produce. `ir.DefaultValue` gains `Span`, the written value, which the diagnostic blames. Defined by Postgres's own verdict, held by a database test over a corpus; stricter than Postgres only where listed. | Issue #68: `{type: enum, values: [a, b], default: bogus}` and `{type: string, max: 3, default: toolong}` validated with zero diagnostics, and every create that omitted the field was a `500` (a CHECK violation, `value too long for type character varying(3)`). Applying the same schemas' DDL to a real server showed the same class on every other type (`'3000000000'` for an `int`, `'2026-02-30'` for a `date`, `CURRENT_TIMESTAMP` for an `int` column, which does not even apply). |

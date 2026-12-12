@@ -1,0 +1,8 @@
+entities:
+  profile:
+    fields:
+      user:  { type: belongsTo, target: user, pk: true }
+      bio:   { type: text }
+  user:
+    fields:
+      id: { type: uuid, pk: true }

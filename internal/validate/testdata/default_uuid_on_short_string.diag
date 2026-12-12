@@ -1,0 +1,4 @@
+lapigo.yaml:5:46: field "tag" has `max: 20`, too short for `default: uuid`
+   5 |       tag: { type: string, max: 20, default: uuid }
+     |                                              ^^^^
+   a generated uuid is 36 characters long; raise `max` to at least 36, or give the field type `uuid`

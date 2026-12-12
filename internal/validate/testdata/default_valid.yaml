@@ -1,0 +1,26 @@
+entities:
+  thing:
+    fields:
+      id:       { type: uuid, pk: true, default: uuid }
+      status:   { type: enum, values: [draft, published], default: draft }
+      code:     { type: string, max: 3, default: abc }
+      name:     { type: string, max: 3, default: "été" }
+      note:     { type: text, default: "it's fine" }
+      empty:    { type: string, default: "" }
+      quota:    { type: int, default: 5 }
+      floor:    { type: int, default: -2147483648 }
+      big:      { type: bigint, default: 9223372036854775807 }
+      ratio:    { type: float, default: 1.5 }
+      tiny:     { type: float, default: 1e-320 }
+      price:    { type: decimal, default: 12.50 }
+      active:   { type: bool, default: true }
+      off:      { type: bool, default: False }
+      due:      { type: date, default: 2026-12-12 }
+      since:    { type: timestamp, default: "2026-12-12T10:00:00Z" }
+      created:  { type: timestamp, required: true, default: now, immutable: true }
+      today:    { type: date, default: now }
+      owner:    { type: uuid, default: "123e4567-e89b-12d3-a456-426614174000" }
+      token:    { type: string, max: 36, default: uuid }
+      body:     { type: text, default: uuid }
+      meta:     { type: json, default: '{"a": [1, 2]}' }
+    sort: [-created, -id]

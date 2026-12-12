@@ -1,0 +1,4 @@
+lapigo.yaml:5:36: field "quota" has type "int", which cannot take `default: now`
+   5 |       quota: { type: int, default: now }
+     |                                    ^^^
+   `default: now` fills a timestamp or date column with the insert time; give the field one of those types, or write a literal default

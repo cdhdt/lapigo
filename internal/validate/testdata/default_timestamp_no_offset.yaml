@@ -1,0 +1,5 @@
+entities:
+  article:
+    fields:
+      id: { type: uuid, pk: true }
+      seen: { type: timestamp, default: "2026-12-12T10:00:00" }

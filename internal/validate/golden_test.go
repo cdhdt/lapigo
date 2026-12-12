@@ -44,6 +44,22 @@ var goldenCases = []string{
 	"sort_key_nullable",
 	"sort_key_decimal",
 	"sort_key_json",
+
+	// sort_key_float is issue #72's decision: NaN and Infinity are legal
+	// double precision values the JSON cursor cannot carry, so a float is not
+	// a sort key (spec §3.3 rule 4). sort_key_nullable_float pins the order,
+	// as sort_key_nullable_decimal does: nullability is reported first.
+	"sort_key_float",
+	"sort_key_nullable_float",
+
+	// The primary-key rule of spec §3.2/§6.5: an entity that declares `create`
+	// needs a plain uuid key, the only kind the generator can mint. One
+	// fixture per way to break it; pk_bigint_no_create_ok in successFixtures
+	// is the counterpart that keeps the rule from firing on entities without
+	// `create`.
+	"pk_bigint_create",
+	"pk_string_create",
+	"pk_belongs_to_create",
 	"sort_key_mutable_warning", // a warning, not an error -- see TestValidate_WarningDoesNotBlockGeneration
 
 	// version_sort_key_mutable_warning is issue #46's trap check: a
@@ -80,6 +96,37 @@ var goldenCases = []string{
 	"sort_key_readonly_exempt_default_warns",
 
 	"filter_json",
+
+	// The `default:` rules of issue #68: a default the column cannot hold
+	// applies cleanly and then fails every create that leaves the field out,
+	// so each is refused where it is written, with the caret on the value.
+	// One fixture per kind of refusal; defaults_corpus_test.go holds the
+	// breadth, these pin the exact wording. default_valid in successFixtures
+	// is the counterpart, and default_second_entity is the mutation-gap
+	// regression for validateDefaults' per-entity loop: both faults sit on
+	// "zzz_widget", the second entity, behind a clean "article".
+	"default_enum_not_a_member",
+	"default_string_too_long",
+	"default_string_too_long_runes",
+	"default_int_out_of_range",
+	"default_int_not_an_integer",
+	"default_bigint_out_of_range",
+	"default_bigint_not_an_integer", // "a bigint", where int reads "an int": the article is part of the contract
+	"default_float_out_of_range",
+	"default_float_not_a_number",
+	"default_decimal_out_of_range",
+	"default_decimal_not_a_number",
+	"default_bool_invalid",
+	"default_date_invalid",
+	"default_timestamp_no_offset",
+	"default_uuid_malformed",
+	"default_json_invalid",
+	"default_json_lone_surrogate",
+	"default_nul",
+	"default_now_on_int",
+	"default_uuid_on_int",
+	"default_uuid_on_short_string",
+	"default_second_entity",
 
 	// filter_reserved_limit and filter_reserved_after are issue #53: spec
 	// §6.9.4 reserves the query-parameter names "limit" and "after" for
@@ -234,6 +281,20 @@ var successFixtures = map[string]bool{
 	// validator, and an enum "errors" on entity validation) must stay legal.
 	// A check that matched on a prefix, or on a plural, would reject them.
 	"fixed_names_near_miss": true,
+
+	// default_valid is the success counterpart of every default_* fixture
+	// above: one field of each type carrying a default at the edge of what
+	// its column holds (the smallest int, a three-character name that is six
+	// bytes, a denormal float), plus both keywords where they fit. The
+	// scalars are written unquoted wherever YAML allows, so the literal that
+	// reaches the validator is what a user's file produces, not what a
+	// test helper quoted.
+	"default_valid": true,
+
+	// pk_bigint_no_create_ok is the counterpart of the pk_*_create fixtures:
+	// the same bigint key, but the entity lists no `create`, so nothing needs
+	// to mint the key and the schema stays legal.
+	"pk_bigint_no_create_ok": true,
 
 	// declared_indexes_valid is the success counterpart of the four index
 	// fixtures above: two declared entries over the same filter pair in

@@ -1,0 +1,9 @@
+lapigo.yaml:9:35: default "big" is not a valid int for field "size"
+    9 |       size: { type: int, default: big }
+      |                                   ^^^
+   an int default is a whole number in decimal digits, e.g. `default: 5`
+
+lapigo.yaml:10:47: default "abc" has 3 characters, more than the max of 2 for field "label"
+   10 |       label: { type: string, max: 2, default: abc }
+      |                                               ^^^
+   the column is varchar(2) and refuses a longer value; shorten the default or raise `max`
