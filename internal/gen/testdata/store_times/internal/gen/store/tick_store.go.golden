@@ -8,18 +8,23 @@ import (
 	"fmt"
 	"time"
 
+	"example.com/lapigotest/internal/gen/hooks"
 	"example.com/lapigotest/internal/gen/model"
 	"github.com/jackc/pgx/v5"
 )
 
 // TickStore is the store of entity "tick": the typed way to read
-// its rows.
+// and write its rows.
 //
 // It has no constructor; fill the exported fields. A store holds no state of
 // its own, so it is safe for concurrent use exactly when its DB is.
 type TickStore struct {
 	// DB runs the store's statements. It must not be nil.
 	DB DB
+
+	// Hooks is run inside each write's transaction (and after its commit); nil
+	// means hooks.NoopTickHooks{}.
+	Hooks hooks.TickHooks
 }
 
 // conn returns the DB, or an error when the store was built without one, so
@@ -29,6 +34,15 @@ func (s *TickStore) conn() (DB, error) {
 		return nil, errors.New("tick store: nil DB")
 	}
 	return s.DB, nil
+}
+
+// hooksOrNoop returns the store's hooks, or the no-op implementation when it
+// has none.
+func (s *TickStore) hooksOrNoop() hooks.TickHooks {
+	if s.Hooks == nil {
+		return hooks.NoopTickHooks{}
+	}
+	return s.Hooks
 }
 
 // scanTick reads one row, in the column order of the statements that

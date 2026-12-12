@@ -36,10 +36,12 @@ type storeDeleteEntityData struct {
 	ScanFunc  string
 
 	// PKType is the type of Delete's id parameter, as package store writes it.
-	// PKArg is the expression the statements bind as the key: `id`, or
-	// `id.UTC()` for a timestamp or a date (plan B.11).
-	PKType string
-	PKArg  string
+	// NormalizeKey is true for a timestamp or a date key, which Delete
+	// converts to UTC once, before anything uses it (plan B.11): BeforeDelete
+	// and the statements are then given the one key, and the hook reads the
+	// row that is deleted.
+	PKType       string
+	NormalizeKey bool
 
 	// HasVersion is true when the entity has a `version:` field, in which case
 	// Delete takes an ifMatch parameter of type *VersionType (nil meaning
@@ -80,7 +82,6 @@ func planStoreDeleteEntity(e *ir.Entity, modulePath string) ([]OutputFile, error
 		fileData: fileData{Package: packageStore, Imports: imports, Entity: e},
 		GoName:   e.GoName,
 		PKType:   storeGoType(e.PK),
-		PKArg:    "id",
 		// The entity's name is a format-string operand, so a percent sign in
 		// it would be read as a verb. The identifier grammar has none;
 		// doubling it keeps that from being the only thing that says so.
@@ -91,10 +92,11 @@ func planStoreDeleteEntity(e *ir.Entity, modulePath string) ([]OutputFile, error
 	data.StoreType, data.ScanFunc, _ = storeTypeIdents(e.GoName)
 	// Every time.Time the store binds is bound in UTC (plan B.11, spec §7.5 as
 	// amended), the key included: pgx encodes a date from the zone of the
-	// value it is given.
-	if e.PK.Type == ir.FieldTypeTimestamp || e.PK.Type == ir.FieldTypeDate {
-		data.PKArg = "id.UTC()"
-	}
+	// value it is given. The key is converted once, at the top, and not where
+	// each statement binds it: BeforeDelete is handed the key too, and a hook
+	// that looks the row up with the caller's own value would read another
+	// calendar day than the one the statement deletes.
+	data.NormalizeKey = e.PK.Type == ir.FieldTypeTimestamp || e.PK.Type == ir.FieldTypeDate
 
 	head := "DELETE FROM " + sqlIdent(e.Table)
 	where := " WHERE " + sqlIdent(e.PK.Column) + " = $1"

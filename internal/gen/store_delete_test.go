@@ -112,8 +112,8 @@ entities:
 	if want := "`DELETE FROM \"articles\" WHERE \"id\" = $1 AND \"version\" = $2 RETURNING \"id\", \"title\", \"version\"`"; article.VersionedSQL != want {
 		t.Errorf("article: VersionedSQL =\n%s\nwant\n%s", article.VersionedSQL, want)
 	}
-	if article.PKType != "pgtype.UUID" || article.PKArg != "id" {
-		t.Errorf("article: key = (%q, %q), want (pgtype.UUID, id)", article.PKType, article.PKArg)
+	if article.PKType != "pgtype.UUID" || article.NormalizeKey {
+		t.Errorf("article: key = (%q, normalize %v), want (pgtype.UUID, normalize false)", article.PKType, article.NormalizeKey)
 	}
 	if want := `"article delete: %w"`; article.ErrFormat != want {
 		t.Errorf("article: ErrFormat = %s, want %s", article.ErrFormat, want)
@@ -165,17 +165,18 @@ entities:
 
 // TestStoreDeleteKeyArgument: every time.Time the store binds is bound in UTC
 // (plan B.11), and pgx encodes a date from the zone of the value it is given,
-// so a date or timestamp key is converted where it is bound and a key of any
-// other type is bound as it came. Compared whole, on the rendered line.
+// so a date or timestamp key is converted once, at the top of Delete, and a
+// key of any other type is used as it came. Compared whole, on the plan.
 func TestStoreDeleteKeyArgument(t *testing.T) {
 	cases := []struct {
-		name, key, wantParam, wantArg string
+		name, key, wantParam string
+		wantNormalize        bool
 	}{
-		{"uuid", "{ type: uuid, pk: true }", "pgtype.UUID", "id"},
-		{"string", "{ type: string, pk: true, max: 20 }", "string", "id"},
-		{"int", "{ type: int, pk: true }", "int32", "id"},
-		{"date", "{ type: date, pk: true }", "time.Time", "id.UTC()"},
-		{"timestamp", "{ type: timestamp, pk: true }", "time.Time", "id.UTC()"},
+		{"uuid", "{ type: uuid, pk: true }", "pgtype.UUID", false},
+		{"string", "{ type: string, pk: true, max: 20 }", "string", false},
+		{"int", "{ type: int, pk: true }", "int32", false},
+		{"date", "{ type: date, pk: true }", "time.Time", true},
+		{"timestamp", "{ type: timestamp, pk: true }", "time.Time", true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -185,8 +186,8 @@ func TestStoreDeleteKeyArgument(t *testing.T) {
 				"      key: "+c.key+"\n"+
 				"      label: { type: string }\n"+
 				"    endpoints: [delete]\n", "thing")
-			if data.PKType != c.wantParam || data.PKArg != c.wantArg {
-				t.Errorf("key = (%q, %q), want (%q, %q)", data.PKType, data.PKArg, c.wantParam, c.wantArg)
+			if data.PKType != c.wantParam || data.NormalizeKey != c.wantNormalize {
+				t.Errorf("key = (%q, normalize %v), want (%q, normalize %v)", data.PKType, data.NormalizeKey, c.wantParam, c.wantNormalize)
 			}
 		})
 	}
@@ -250,8 +251,12 @@ entities:
 }
 
 // TestStoreDelete_RenderedKeyBinding pins, on the rendered file of a
-// date-keyed entity, the lines that bind the key: converted to UTC in the one
-// statement of an unversioned entity and in both of a versioned one.
+// date-keyed entity, where the key is converted to UTC and what is bound: the
+// key is normalised once, before the transaction's first use of it, and the
+// hook and every statement are given that one variable. Converting it where
+// the statement binds it, and handing the hook the caller's own value, is the
+// defect this pins against: the hook then reads a row other than the one the
+// statement deletes.
 func TestStoreDelete_RenderedKeyBinding(t *testing.T) {
 	cases := []struct {
 		name, fields string
@@ -260,14 +265,18 @@ func TestStoreDelete_RenderedKeyBinding(t *testing.T) {
 		{
 			"unversioned", "      label: { type: string }\n",
 			[]string{
-				"row, err := scanCalendar(tx.QueryRow(txCtx, `DELETE FROM \"calendars\" WHERE \"day\" = $1 RETURNING \"day\", \"label\"`, id.UTC()))",
+				"id = id.UTC()",
+				"if err := h.BeforeDelete(txCtx, tx, id); err != nil {",
+				"row, err := scanCalendar(tx.QueryRow(txCtx, `DELETE FROM \"calendars\" WHERE \"day\" = $1 RETURNING \"day\", \"label\"`, id))",
 			},
 		},
 		{
 			"versioned", "      rev: { type: int, required: true, version: true }\n",
 			[]string{
-				"query, args := `DELETE FROM \"calendars\" WHERE \"day\" = $1 RETURNING \"day\", \"rev\"`, []any{id.UTC()}",
-				"query, args = `DELETE FROM \"calendars\" WHERE \"day\" = $1 AND \"rev\" = $2 RETURNING \"day\", \"rev\"`, []any{id.UTC(), *ifMatch}",
+				"id = id.UTC()",
+				"if err := h.BeforeDelete(txCtx, tx, id); err != nil {",
+				"query, args := `DELETE FROM \"calendars\" WHERE \"day\" = $1 RETURNING \"day\", \"rev\"`, []any{id}",
+				"query, args = `DELETE FROM \"calendars\" WHERE \"day\" = $1 AND \"rev\" = $2 RETURNING \"day\", \"rev\"`, []any{id, *ifMatch}",
 			},
 		},
 	}
@@ -284,13 +293,28 @@ func TestStoreDelete_RenderedKeyBinding(t *testing.T) {
 			}
 			var got []string
 			for _, line := range strings.Split(string(files["internal/gen/store/calendar_delete.go"]), "\n") {
-				if strings.Contains(line, "DELETE FROM") {
-					got = append(got, strings.TrimSpace(line))
+				line = strings.TrimSpace(line)
+				if strings.Contains(line, "DELETE FROM") || strings.Contains(line, "BeforeDelete(") || strings.Contains(line, "id.UTC()") {
+					got = append(got, line)
 				}
 			}
 			if !reflect.DeepEqual(got, c.want) {
-				t.Errorf("the statement lines are\n%q\nwant\n%q", got, c.want)
+				t.Errorf("the key lines are\n%q\nwant\n%q", got, c.want)
 			}
 		})
+	}
+}
+
+// TestStoreDelete_RenderedKeyNotNormalisedForOtherTypes: a key that is not a
+// time is used as it came, with no reassignment of the parameter.
+func TestStoreDelete_RenderedKeyNotNormalisedForOtherTypes(t *testing.T) {
+	files, err := Generate(loadSchemaFromYAML(t, storeEndpointsSchema("delete")), testModulePath)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	for _, line := range strings.Split(string(files["internal/gen/store/thing_delete.go"]), "\n") {
+		if strings.Contains(line, "UTC()") {
+			t.Errorf("a uuid-keyed Delete converts its key: %q", line)
+		}
 	}
 }

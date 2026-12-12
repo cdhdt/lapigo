@@ -48,6 +48,12 @@ func (s *{{.StoreType}}) Delete(ctx context.Context, id {{.PKType}}{{if .HasVers
 	txCtx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	h := s.hooksOrNoop()
+{{- if .NormalizeKey}}
+	// pgx encodes a date from the zone of the value it is given, so the key is
+	// bound in UTC; converted here, BeforeDelete is handed the key the
+	// statement deletes by and not the caller's own value in another zone.
+	id = id.UTC()
+{{- end}}
 
 	tx, err := db.Begin(txCtx)
 	if err != nil {
@@ -63,13 +69,13 @@ func (s *{{.StoreType}}) Delete(ctx context.Context, id {{.PKType}}{{if .HasVers
 	}
 
 {{if .HasVersion -}}
-	query, args := {{.SQL}}, []any{ {{- .PKArg -}} }
+	query, args := {{.SQL}}, []any{id}
 	if ifMatch != nil {
-		query, args = {{.VersionedSQL}}, []any{ {{- .PKArg}}, *ifMatch}
+		query, args = {{.VersionedSQL}}, []any{id, *ifMatch}
 	}
 	row, err := {{.ScanFunc}}(tx.QueryRow(txCtx, query, args...))
 {{- else -}}
-	row, err := {{.ScanFunc}}(tx.QueryRow(txCtx, {{.SQL}}, {{.PKArg}}))
+	row, err := {{.ScanFunc}}(tx.QueryRow(txCtx, {{.SQL}}, id))
 {{- end}}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
