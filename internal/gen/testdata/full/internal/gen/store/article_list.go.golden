@@ -5,6 +5,8 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	"example.com/lapigotest/internal/gen/model"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -61,6 +63,12 @@ func (s *ArticleStore) List(ctx context.Context, q ArticleListQuery) ([]model.Ar
 	}
 	if limit < 1 || limit > MaxLimit {
 		return nil, nil, fmt.Errorf("article list: %w: limit %d outside 1..%d", ErrInvalidQuery, q.Limit, MaxLimit)
+	}
+	if q.Status != nil && strings.IndexByte(string(*q.Status), 0) >= 0 {
+		return nil, nil, fmt.Errorf("article list: %w: filter status contains a NUL byte", ErrInvalidQuery)
+	}
+	if q.Status != nil && !utf8.ValidString(string(*q.Status)) {
+		return nil, nil, fmt.Errorf("article list: %w: filter status is not valid UTF-8", ErrInvalidQuery)
 	}
 	if q.AuthorID != nil && !q.AuthorID.Valid {
 		return nil, nil, fmt.Errorf("article list: %w: filter author_id is not a valid uuid", ErrInvalidQuery)

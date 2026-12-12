@@ -29,9 +29,9 @@ func wantListImports(path, modulePath string) []string {
 	case strings.HasSuffix(path, "/store/list.go"):
 		return []string{"errors"}
 	case strings.HasSuffix(path, "/store/article_list.go"):
-		// status is an enum (model, already imported for the rows) and author
-		// a uuid.
-		return []string{"context", model, "fmt", pgtype}
+		// status is an enum (model, already imported for the rows, and the
+		// two checks of a text parameter) and author a uuid.
+		return []string{"context", model, "fmt", pgtype, "strings", "unicode/utf8"}
 	case strings.HasSuffix(path, "/store/user_list.go"):
 		return []string{"context", model, "fmt"}
 	}
@@ -127,8 +127,8 @@ func TestStoreListEntityImports_FilterTypes(t *testing.T) {
 		name, field string
 		want        []string
 	}{
-		{"string", "{ type: string, required: true }", with("strings")},
-		{"text", "{ type: text, required: true }", with("strings")},
+		{"string", "{ type: string, required: true }", with("strings", "unicode/utf8")},
+		{"text", "{ type: text, required: true }", with("strings", "unicode/utf8")},
 		{"uuid", "{ type: uuid }", with(pgtype)},
 		{"belongs_to", "{ type: belongsTo, target: owner }", with(pgtype)},
 		{"decimal", "{ type: decimal }", with(pgtype)},
@@ -138,7 +138,7 @@ func TestStoreListEntityImports_FilterTypes(t *testing.T) {
 		{"bigint", "{ type: bigint }", with()},
 		{"float", "{ type: float }", with()},
 		{"bool", "{ type: bool, required: true }", with()},
-		{"enum", "{ type: enum, values: [a, b], required: true }", with()},
+		{"enum", "{ type: enum, values: [a, b], required: true }", with("strings", "unicode/utf8")},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -504,10 +504,16 @@ func TestStoreList_BoundValues(t *testing.T) {
 // body, in order. Each guard before the query is a way a request is refused
 // without anything being sent: a page size out of range, a uuid or a decimal
 // that is not valid (it binds NULL, `col = NULL` matches nothing, and the page
-// would be empty without a word), a string holding a NUL byte (Postgres
-// refuses it with a data exception, a server error for a value the caller
-// chose). The cursor is decoded after them and before the first fragment of
-// the statement is assembled.
+// would be empty without a word), and every value Postgres would refuse or be
+// sent as another (issue #116): text with a NUL byte or invalid UTF-8
+// (22021), a decimal outside numeric's range (22P03, or wrapped by pgx), a
+// timestamp or a date outside what Postgres holds (22008, or wrapped by pgx).
+// The cursor is decoded after them and before the first fragment of the
+// statement is assembled.
+//
+// The conditions are the contract: a filter type without a line here has no
+// guard, and the Postgres tier (testdata/drivers/store_filters) is what says
+// each guard refuses exactly what its type needs.
 func TestStoreList_Guards(t *testing.T) {
 	src := renderedStoreFile(t, listEveryTypeSchema, "thing_list.go")
 	fn := listFunc(t, parsedStoreFile(t, src))
@@ -522,8 +528,13 @@ func TestStoreList_Guards(t *testing.T) {
 		"limit == 0",
 		"limit < 1 || limit > MaxLimit",
 		"q.S != nil && strings.IndexByte(*q.S, 0) >= 0",
+		"q.S != nil && !utf8.ValidString(*q.S)",
 		"q.T != nil && strings.IndexByte(*q.T, 0) >= 0",
+		"q.T != nil && !utf8.ValidString(*q.T)",
 		"q.D != nil && !q.D.Valid",
+		"q.D != nil && !numericFits(*q.D)",
+		"q.At != nil && (q.At.Before(time.Date(-4713, time.November, 24, 0, 0, 0, 0, time.UTC)) || !q.At.Before(time.Date(294277, time.January, 1, 0, 0, 0, 0, time.UTC)))",
+		"q.Day != nil && (q.Day.Before(time.Date(-4713, time.November, 24, 0, 0, 0, 0, time.UTC)) || !q.Day.Before(time.Date(5874898, time.January, 1, 0, 0, 0, 0, time.UTC)))",
 		"q.OwnerID != nil && !q.OwnerID.Valid",
 		`q.After != ""`,
 		"q.S != nil", "q.T != nil", "q.I != nil", "q.B != nil", "q.F != nil",
@@ -536,5 +547,69 @@ func TestStoreList_Guards(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("List's top-level conditions are\n%q\nwant\n%q", got, want)
+	}
+}
+
+// TestStoreList_EnumGuardsTestTheText pins the two guards of an enum filter:
+// its column is text, so a value of it is refused for what a text parameter
+// is, and the conversion to string is what the check reads.
+func TestStoreList_EnumGuardsTestTheText(t *testing.T) {
+	src := renderedStoreFile(t, listFilterSchema("{ type: enum, values: [a, b], required: true }"), "thing_list.go")
+	var got []string
+	for _, stmt := range listFunc(t, parsedStoreFile(t, src)).Body.List {
+		if s, ok := stmt.(*ast.IfStmt); ok {
+			got = append(got, types.ExprString(s.Cond))
+		}
+	}
+	want := []string{
+		"err != nil",
+		"limit == 0",
+		"limit < 1 || limit > MaxLimit",
+		"q.K != nil && strings.IndexByte(string(*q.K), 0) >= 0",
+		"q.K != nil && !utf8.ValidString(string(*q.K))",
+		`q.After != ""`,
+		"q.K != nil",
+		`q.After != ""`,
+		"err != nil",
+		"err != nil",
+		"len(items) <= limit",
+		"err != nil",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("List's top-level conditions are\n%q\nwant\n%q", got, want)
+	}
+}
+
+// TestStoreList_NumericFitsOnlyForADecimalFilter pins when List defines the
+// local function its decimal guard calls: with a decimal filter, and with no
+// other, so that a listing without one carries no dead code.
+func TestStoreList_NumericFitsOnlyForADecimalFilter(t *testing.T) {
+	for _, tc := range []struct {
+		field string
+		want  bool
+	}{
+		{"{ type: decimal }", true},
+		{"{ type: string }", false},
+		{"{ type: timestamp }", false},
+		{"{ type: uuid }", false},
+	} {
+		src := renderedStoreFile(t, listFilterSchema(tc.field), "thing_list.go")
+		if got := strings.Contains(src, "numericFits"); got != tc.want {
+			t.Errorf("a %s filter: List mentions numericFits = %v, want %v", tc.field, got, tc.want)
+		}
+	}
+}
+
+// TestNumericLimits pins the numbers the decimal guard is built from. The
+// first two are numeric's own (src/include/utils/numeric.h); the third is the
+// bit length of 10^147455 (131072 digits before the point and a scale of
+// 16383 hold at most 147455 digits in all): a mantissa longer in bits than
+// that has too many digits whatever its exponent.
+func TestNumericLimits(t *testing.T) {
+	if numericMaxIntegerDigits != 131072 || numericMaxScale != 16383 {
+		t.Errorf("numeric's limits = %d digits, scale %d, want 131072 and 16383", numericMaxIntegerDigits, numericMaxScale)
+	}
+	if numericMaxBits != 489835 {
+		t.Errorf("numericMaxBits = %d, want 489835", numericMaxBits)
 	}
 }

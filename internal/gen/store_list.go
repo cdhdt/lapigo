@@ -2,6 +2,7 @@ package gen
 
 import (
 	"fmt"
+	"math/big"
 	"strings"
 
 	"github.com/cdhdt/lapigo/internal/ir"
@@ -33,6 +34,47 @@ const (
 	// request (spec §6.8; CLAUDE.md: "limit is capped by the generator").
 	storeMaxLimit = 100
 )
+
+// What Postgres holds of a time, as Go expressions (issue #116). The range of
+// a timestamp is 4714-11-24 BC to 294276-12-31 (the last instant is a
+// microsecond before 294277-01-01), and a date's is 4714-11-24 BC to
+// 5874897-12-31; Go numbers the year before 1 AD as 0, so 4714 BC is -4713.
+// A value outside the range is SQLSTATE 22008 -- except that pgx counts
+// microseconds in an int64 and days in an int32, so a year far enough out is
+// wrapped into range and Postgres is asked about another instant, with no
+// error at all. Each range is half open: first is in it, end is not.
+const (
+	timestampFirst = "time.Date(-4713, time.November, 24, 0, 0, 0, 0, time.UTC)"
+	timestampEnd   = "time.Date(294277, time.January, 1, 0, 0, 0, 0, time.UTC)"
+	dateFirst      = timestampFirst
+	dateEnd        = "time.Date(5874898, time.January, 1, 0, 0, 0, 0, time.UTC)"
+)
+
+// outsideInstants is the Go condition "v is not in [first, end)". Before
+// compares instants, so the zone a caller wrote the value in does not matter,
+// as it does not to the UTC value that is bound.
+func outsideInstants(v, first, end string) string {
+	return "(" + v + ".Before(" + first + ") || !" + v + ".Before(" + end + "))"
+}
+
+// numeric's limits (src/include/utils/numeric.h), the ones internal/validate
+// holds a decimal default to: up to 131072 digits before the decimal point
+// and a scale of at most 16383. Past the scale Postgres answers 22P03. Past
+// the digits it answers nothing: pgx writes the weight in an int16, so a
+// number of 131073 digits or more arrives as another number (10^131072 as 0,
+// 10^262144 as 1), and a filter on it would be a silently wrong page.
+const (
+	numericMaxIntegerDigits = 131072
+	numericMaxScale         = 16383
+)
+
+// numericMaxBits is the bit length above which a mantissa has more digits
+// than numeric can hold in all (the digits before the point and the scale,
+// 147455): it is the length of 10^147455, so a number longer than that is
+// above 10^147455. The generated guard tests it before it counts digits, so
+// that a mantissa of the caller's choosing, a million digits wide, is refused
+// without being converted to a string.
+var numericMaxBits = new(big.Int).Exp(big.NewInt(10), big.NewInt(numericMaxIntegerDigits+numericMaxScale), nil).BitLen()
 
 var storeListConcern = storeConcern{
 	Name:       "list",
@@ -88,18 +130,20 @@ type storeListFilter struct {
 	// instant it stands for.
 	Bind string
 
-	// CheckValid is true for a filter whose type has a Valid flag (uuid,
-	// decimal): an invalid one binds NULL, `col = NULL` matches no row, and
-	// the page would be empty without a word.
-	CheckValid bool
-	// CheckNUL is true for a string or text filter: Postgres refuses a
-	// parameter holding U+0000 with SQLSTATE 22021, which would surface as a
-	// server error for a value the caller chose.
-	CheckNUL bool
-	// InvalidFormat and NULFormat are the Go string literals of the errors for
-	// the two checks above.
-	InvalidFormat string
-	NULFormat     string
+	// Guards are the refusals List makes of this filter's value before it
+	// sends anything, in the order they are tested. A filter whose type
+	// Postgres accepts every value of has none.
+	Guards []storeListGuard
+}
+
+// storeListGuard is one refusal of a filter's value.
+type storeListGuard struct {
+	// Cond is a Go expression, true when the filter is set to a value to
+	// refuse. It tests the pointer first, so it is safe on an unset filter.
+	Cond string
+	// Format is the Go string literal of the error: a message with one %w,
+	// for ErrInvalidQuery, and no other verb.
+	Format string
 }
 
 // storeListKey is one sort key as List binds it from a decoded cursor.
@@ -128,6 +172,14 @@ type storeListEntityData struct {
 
 	Filters []storeListFilter
 	Keys    []storeListKey
+
+	// NumericFits is true when some filter is a decimal: List then defines
+	// the function its guards call (a local, so that it names nothing in
+	// package store). The limits are numeric's own.
+	NumericFits             bool
+	NumericMaxIntegerDigits int
+	NumericMaxScale         int
+	NumericMaxBits          int
 
 	// SelectSQL is the statement up to the optional WHERE, KeysetOpen the
 	// fragment that opens the keyset predicate and OrderSQL the sort and the
@@ -182,6 +234,9 @@ func storeListEntityDataOf(e *ir.Entity, modulePath string) (storeListEntityData
 		EntityName: e.Name,
 	}
 	data.StoreType, data.ScanFunc, data.ListQuery = storeTypeIdents(e.GoName)
+	data.NumericMaxIntegerDigits = numericMaxIntegerDigits
+	data.NumericMaxScale = numericMaxScale
+	data.NumericMaxBits = numericMaxBits
 	cursor := cursorIdents(e.GoName)
 	data.EncodeFunc, data.DecodeFunc, data.DecodedType = cursor.Encode, cursor.Decode, cursor.Decoded
 	// The entity's name is a format-string operand here, so a percent sign in
@@ -219,20 +274,36 @@ func storeListEntityDataOf(e *ir.Entity, modulePath string) (storeListEntityData
 			Where:  where,
 			Bind:   "*q." + f.GoName,
 		}
+		v := "q." + f.GoName
+		refuse := func(cond, why string) {
+			lf.Guards = append(lf.Guards, storeListGuard{
+				Cond:   v + " != nil && " + cond,
+				Format: goString(prefix + ": filter " + f.Column + " " + why),
+			})
+		}
 		switch f.Type {
-		case ir.FieldTypeUUID, ir.FieldTypeDecimal:
-			lf.CheckValid = true
-			kind := "uuid"
-			if f.Type == ir.FieldTypeDecimal {
-				kind = "decimal"
+		case ir.FieldTypeUUID:
+			refuse("!"+v+".Valid", "is not a valid uuid")
+		case ir.FieldTypeDecimal:
+			refuse("!"+v+".Valid", "is not a valid decimal")
+			refuse("!numericFits(*"+v+")", fmt.Sprintf("is outside the numeric range (%d digits before the decimal point, scale %d)", numericMaxIntegerDigits, numericMaxScale))
+			data.NumericFits = true
+		case ir.FieldTypeTimestamp:
+			lf.Bind = v + ".UTC()"
+			refuse(outsideInstants(v, timestampFirst, timestampEnd), "is outside the timestamp range (4714-11-24 BC to 294276-12-31)")
+		case ir.FieldTypeDate:
+			lf.Bind = v + ".UTC()"
+			refuse(outsideInstants(v, dateFirst, dateEnd), "is outside the date range (4714-11-24 BC to 5874897-12-31)")
+		case ir.FieldTypeString, ir.FieldTypeText, ir.FieldTypeEnum:
+			// An enum is text in the database (a CHECK, not a type), so a
+			// value of it is refused for what a text parameter is refused.
+			text := "*" + v
+			if f.Type == ir.FieldTypeEnum {
+				text = "string(" + text + ")"
 			}
-			lf.InvalidFormat = goString(prefix + ": filter " + f.Column + " is not a valid " + kind)
-		case ir.FieldTypeTimestamp, ir.FieldTypeDate:
-			lf.Bind = "q." + f.GoName + ".UTC()"
-		case ir.FieldTypeString, ir.FieldTypeText:
-			lf.CheckNUL = true
-			lf.NULFormat = goString(prefix + ": filter " + f.Column + " contains a NUL byte")
-			base = append(base, "strings")
+			refuse("strings.IndexByte("+text+", 0) >= 0", "contains a NUL byte")
+			refuse("!utf8.ValidString("+text+")", "is not valid UTF-8")
+			base = append(base, "strings", "unicode/utf8")
 		}
 		data.Filters = append(data.Filters, lf)
 		filterFields = append(filterFields, f)
