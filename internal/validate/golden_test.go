@@ -85,6 +85,17 @@ var goldenCases = []string{
 	"pk_json_default_sort",
 	"pk_float_create_default_sort",
 	"pk_float_explicit_sort_no_list",
+
+	// Issue #103: when the primary key is a belongsTo, its Type is the
+	// target's (internal/parse resolves it), so the diagnostic above named a
+	// type the author never wrote and told them to change the wrong field.
+	// It now names the primary key the type comes from -- through a chain of
+	// belongsTo primary keys for pk_belongs_to_chain_decimal_default_sort --
+	// and drops "give it a sortable type" for the belongsTo itself. float and
+	// json are the two reasons whose citation differs (rule 4 and §3.4).
+	"pk_belongs_to_float_default_sort",
+	"pk_belongs_to_json_default_sort",
+	"pk_belongs_to_chain_decimal_default_sort",
 	"sort_key_mutable_warning", // a warning, not an error -- see TestValidate_WarningDoesNotBlockGeneration
 
 	// version_sort_key_mutable_warning is issue #46's trap check: a
@@ -421,6 +432,10 @@ var successFixtures = map[string]bool{
 	"pk_decimal_no_list_ok":     true,
 	"pk_json_no_list_ok":        true,
 	"pk_float_explicit_sort_ok": true,
+
+	// Issue #103's counterpart: a belongsTo key onto an unsortable key is
+	// only rejected where `list` could page by it.
+	"pk_belongs_to_float_no_list_ok": true,
 
 	// declared_indexes_valid is the success counterpart of the four index
 	// fixtures above: two declared entries over the same filter pair in
