@@ -393,6 +393,16 @@ var goldenCases = []string{
 	"file_name_goarch_suffix",
 	"file_name_goos_goarch_suffix",
 	"file_name_leading_underscore",
+
+	// Issue #98. file_name_case_only_same_go_name: `abc` and `Abc` have one
+	// Go name and files that differ only in case, and renaming either fixes
+	// both, so there is one diagnostic (the identifier's), not two on one
+	// span. file_name_leading_underscore_then_test pins the decision on the
+	// other half: `_x_test` is told about its leading underscore only (one
+	// diagnostic per name, spec §13 2026-12-12), and `x_test`, the rename the
+	// hint leads to, is then refused for its `_test` suffix in a second round.
+	"file_name_case_only_same_go_name",
+	"file_name_leading_underscore_then_test",
 }
 
 // successFixtures are the .yaml files under testdata/ that both
