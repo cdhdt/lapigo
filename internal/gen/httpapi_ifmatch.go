@@ -37,22 +37,74 @@ func parsesIfMatch(e *ir.Entity) bool { return e.Version != nil && readsIfMatch(
 // entity's update or delete, which has no version to compare a tag to.
 func refusesIfMatch(e *ir.Entity) bool { return e.Version == nil && readsIfMatch(e) }
 
+// versionData is what the concern knows about an entity's version, for the
+// handlers that instantiate parseIfMatch and setETag with its type.
+type versionData struct {
+	// Versioned is true when the entity has a `version:` column.
+	Versioned bool
+	// GoType is the column's Go type, "int32" or "int64" (spec §3.6: int and
+	// bigint); empty when the entity is not versioned.
+	GoType string
+}
+
+// versionFor returns what e's version is.
+func versionFor(e *ir.Entity) versionData {
+	if e.Version == nil {
+		return versionData{}
+	}
+	return versionData{Versioned: true, GoType: e.Version.ValueGoType()}
+}
+
+// ifMatchData is what templates/httpapi_ifmatch.tmpl's ifmatch.go renders. Which
+// of the three functions it emits is decided here, in Go (spec §5.1), by the
+// same predicates that predict the declarations (plan A.3); the template only
+// tests the three flags.
+type ifMatchData struct {
+	fileData
+
+	// Parse is true when some entity compares an If-Match to its version
+	// (parseIfMatch); Refuse when some entity has an If-Match to refuse
+	// (refuseIfMatch); ETag when some entity answers with an ETag (setETag).
+	Parse, Refuse, ETag bool
+}
+
 // planHTTPAPIIfMatchFixed plans ifmatch.go when some entity names one of the
 // three functions.
+//
+// The import set follows the functions: every one names net/http, and
+// parseIfMatch and setETag read and format the version with strconv. An import
+// for a function that was not emitted would not compile, so the set is computed
+// from the same three flags the template tests.
 func planHTTPAPIIfMatchFixed(s *ir.Schema, _ string) ([]OutputFile, error) {
 	if !anyEntityHTTP(s, func(e *ir.Entity) bool { return answersWithETag(e) || readsIfMatch(e) }) {
 		return nil, nil
 	}
-	return []OutputFile{httpapiStubFile(httpapiFixedFilePath("ifmatch"), "httpapi/ifmatch.go", nil, nil)}, nil
+
+	data := ifMatchData{
+		Parse:  anyEntityHTTP(s, parsesIfMatch),
+		Refuse: anyEntityHTTP(s, refusesIfMatch),
+		ETag:   anyEntityHTTP(s, answersWithETag),
+	}
+	imports := []string{"net/http"}
+	if data.Parse || data.ETag {
+		imports = append(imports, "strconv")
+	}
+	data.fileData = fileData{Package: packageHTTPAPI, Imports: imports}
+
+	return []OutputFile{{
+		Path:     httpapiFixedFilePath("ifmatch"),
+		Package:  packageHTTPAPI,
+		Imports:  imports,
+		Template: "httpapi/ifmatch.go",
+		Data:     data,
+	}}, nil
 }
 
-// httpapiIfMatchDeclared is what the ifmatch concern's template emits for s:
-// nothing yet.
-func httpapiIfMatchDeclared(*ir.Schema) []string { return nil }
-
-// httpapiIfMatchPending is what spec §5.6 predicts for the ifmatch concern and
-// no template emits yet (plan A.3).
-func httpapiIfMatchPending(s *ir.Schema) []string {
+// httpapiIfMatchDeclared is what the ifmatch concern's template emits for s
+// (plan A.3): parseIfMatch for a versioned entity that updates or deletes,
+// refuseIfMatch for an unversioned one, setETag for a versioned one that gets,
+// creates or updates.
+func httpapiIfMatchDeclared(s *ir.Schema) []string {
 	var out []string
 	if anyEntityHTTP(s, parsesIfMatch) {
 		out = append(out, "parseIfMatch")
@@ -65,3 +117,7 @@ func httpapiIfMatchPending(s *ir.Schema) []string {
 	}
 	return out
 }
+
+// httpapiIfMatchPending is what spec §5.6 predicts for the ifmatch concern and
+// no template emits yet: nothing, now that ifmatch.go is written.
+func httpapiIfMatchPending(*ir.Schema) []string { return nil }

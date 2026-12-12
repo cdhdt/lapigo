@@ -1,0 +1,324 @@
+package httpapi
+
+// This file is not Go source in this repository: it is a driver
+// TestGeneratedHTTPAPI_NoDB copies, as ifmatch_nodb_test.go, into the httpapi
+// package of the generated module (see helpers_test.go.txt). It pins the
+// If-Match grammar and the ETag of spec §6.6 as ifmatch.go implements them
+// (plan B.7), on the unexported functions themselves: no router, no store, no
+// database.
+//
+// Every refusal is compared as the whole *apiError -- status, code, message and
+// fields -- which is the envelope's content (plan A.5), never as a substring.
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"testing"
+)
+
+// ifMatchRequest is a request carrying one If-Match header line per element of
+// lines, as a client that repeats the header would send them; no element, no
+// header at all. The lines are set on the map directly, so that what reaches
+// the function is exactly what the case says, whatever net/http would have
+// trimmed or merged on the wire.
+func ifMatchRequest(lines []string) *http.Request {
+	r := httptest.NewRequest(http.MethodPatch, "/articles/x", nil)
+	if lines != nil {
+		r.Header["If-Match"] = lines
+	}
+	return r
+}
+
+// ifMatchRefusal is the 400 of plan A.5 for an If-Match header, with the one
+// reason the field carries.
+func ifMatchRefusal(reason string) *apiError {
+	return &apiError{
+		status:  400,
+		code:    "bad_request",
+		message: "invalid If-Match header",
+		fields:  map[string]string{"If-Match": reason},
+	}
+}
+
+const (
+	ifMatchTagReason  = "must be * or a strong ETag of this resource"
+	ifMatchBareReason = "must be * on a resource without a version"
+)
+
+// ifMatchParseCase is one header and what parseIfMatch must make of it: a
+// version (want), `*` (star: a nil pointer and no error), or a refusal.
+type ifMatchParseCase struct {
+	name   string
+	lines  []string
+	star   bool
+	want   int64
+	refuse *apiError
+}
+
+// runParseIfMatch runs cases through parseIfMatch[V] and compares the whole
+// outcome. The nil-error branch is checked on the interface value itself: a
+// typed nil *apiError inside an error would make `err != nil` true.
+func runParseIfMatch[V int32 | int64](t *testing.T, cases []ifMatchParseCase) {
+	t.Helper()
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := parseIfMatch[V](ifMatchRequest(c.lines))
+			if c.refuse != nil {
+				if got != nil {
+					t.Errorf("version = %d, want none alongside the refusal", *got)
+				}
+				ae, ok := err.(*apiError)
+				if !ok {
+					t.Fatalf("err = %#v, want an *apiError", err)
+				}
+				if !reflect.DeepEqual(ae, c.refuse) {
+					t.Errorf("err = %#v, want %#v", ae, c.refuse)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("err = %#v, want nil", err)
+			}
+			if c.star {
+				if got != nil {
+					t.Errorf("version = %d, want nil for `*`", *got)
+				}
+				return
+			}
+			if got == nil {
+				t.Fatalf("version = nil, want %d", c.want)
+			}
+			if int64(*got) != c.want {
+				t.Errorf("version = %d, want %d", *got, c.want)
+			}
+		})
+	}
+}
+
+// ifMatchCommonCases are the headers on which int32 and int64 agree.
+func ifMatchCommonCases() []ifMatchParseCase {
+	tag := ifMatchRefusal(ifMatchTagReason)
+	return []ifMatchParseCase{
+		{name: "star", lines: []string{"*"}, star: true},
+		{name: "a strong tag", lines: []string{`"3"`}, want: 3},
+		{name: "zero", lines: []string{`"0"`}, want: 0},
+		{name: "a negative version", lines: []string{`"-4"`}, want: -4},
+		{name: "one", lines: []string{`"1"`}, want: 1},
+		{name: "absent", lines: nil, refuse: ifMatchRefusal("required")},
+		{name: "weak", lines: []string{`W/"3"`}, refuse: tag},
+		{name: "a list on one line", lines: []string{`"3", "4"`}, refuse: tag},
+		{name: "a list of stars", lines: []string{"*, *"}, refuse: tag},
+		{name: "two lines", lines: []string{`"3"`, `"3"`}, refuse: tag},
+		{name: "two lines with a star", lines: []string{"*", `"3"`}, refuse: tag},
+		{name: "empty value", lines: []string{""}, refuse: tag},
+		{name: "unquoted", lines: []string{"3"}, refuse: tag},
+		{name: "empty tag", lines: []string{`""`}, refuse: tag},
+		{name: "a lone opening quote", lines: []string{`"`}, refuse: tag},
+		{name: "a lone minus", lines: []string{`"-"`}, refuse: tag},
+		{name: "leading zero", lines: []string{`"03"`}, refuse: tag},
+		{name: "negative zero", lines: []string{`"-0"`}, refuse: tag},
+		{name: "a leading zero after the sign", lines: []string{`"-03"`}, refuse: tag},
+		{name: "a plus sign", lines: []string{`"+3"`}, refuse: tag},
+		{name: "a space inside", lines: []string{`" 3"`}, refuse: tag},
+		{name: "a space before", lines: []string{` "3"`}, refuse: tag},
+		{name: "a space after", lines: []string{`"3" `}, refuse: tag},
+		{name: "a decimal", lines: []string{`"3.5"`}, refuse: tag},
+		{name: "hexadecimal", lines: []string{`"0x10"`}, refuse: tag},
+		{name: "an underscore", lines: []string{`"1_000"`}, refuse: tag},
+		{name: "a letter", lines: []string{`"abc"`}, refuse: tag},
+		{name: "a star in quotes", lines: []string{`"*"`}, refuse: tag},
+		{name: "a missing closing quote", lines: []string{`"3`}, refuse: tag},
+		{name: "a missing opening quote", lines: []string{`3"`}, refuse: tag},
+		{name: "a star with a space", lines: []string{" *"}, refuse: tag},
+	}
+}
+
+func TestParseIfMatch_Int32(t *testing.T) {
+	tag := ifMatchRefusal(ifMatchTagReason)
+	cases := append(ifMatchCommonCases(),
+		ifMatchParseCase{name: "the largest version", lines: []string{`"2147483647"`}, want: 2147483647},
+		ifMatchParseCase{name: "the smallest version", lines: []string{`"-2147483648"`}, want: -2147483648},
+		ifMatchParseCase{name: "one past the largest", lines: []string{`"2147483648"`}, refuse: tag},
+		ifMatchParseCase{name: "one below the smallest", lines: []string{`"-2147483649"`}, refuse: tag},
+		ifMatchParseCase{name: "a 64-bit value", lines: []string{`"4294967297"`}, refuse: tag},
+	)
+	runParseIfMatch[int32](t, cases)
+}
+
+func TestParseIfMatch_Int64(t *testing.T) {
+	tag := ifMatchRefusal(ifMatchTagReason)
+	cases := append(ifMatchCommonCases(),
+		ifMatchParseCase{name: "past the int32 range", lines: []string{`"2147483648"`}, want: 2147483648},
+		ifMatchParseCase{name: "the largest version", lines: []string{`"9223372036854775807"`}, want: 9223372036854775807},
+		ifMatchParseCase{name: "the smallest version", lines: []string{`"-9223372036854775808"`}, want: -9223372036854775808},
+		ifMatchParseCase{name: "one past the largest", lines: []string{`"9223372036854775808"`}, refuse: tag},
+		ifMatchParseCase{name: "one below the smallest", lines: []string{`"-9223372036854775809"`}, refuse: tag},
+		ifMatchParseCase{name: "a hundred digits", lines: []string{`"` + "1234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890" + `"`}, refuse: tag},
+	)
+	runParseIfMatch[int64](t, cases)
+}
+
+// TestParseIfMatch_RefusalIsAWholeEnvelope pins what a refusal is on the wire,
+// once, in literal terms: the status, the code, the message and the field, not
+// built from the helper the table above uses.
+func TestParseIfMatch_RefusalIsAWholeEnvelope(t *testing.T) {
+	_, err := parseIfMatch[int32](ifMatchRequest([]string{`W/"3"`}))
+	want := &apiError{
+		status:  400,
+		code:    "bad_request",
+		message: "invalid If-Match header",
+		fields:  map[string]string{"If-Match": "must be * or a strong ETag of this resource"},
+	}
+	if ae, ok := err.(*apiError); !ok || !reflect.DeepEqual(ae, want) {
+		t.Errorf("err = %#v, want %#v", err, want)
+	}
+
+	_, err = parseIfMatch[int64](ifMatchRequest(nil))
+	want = &apiError{
+		status:  400,
+		code:    "bad_request",
+		message: "invalid If-Match header",
+		fields:  map[string]string{"If-Match": "required"},
+	}
+	if ae, ok := err.(*apiError); !ok || !reflect.DeepEqual(ae, want) {
+		t.Errorf("err = %#v, want %#v", err, want)
+	}
+}
+
+// TestParseIfMatch_ReadsTheHeaderOfAWireRequest: a header sent the way a client
+// sends it, through Header.Set and its canonical name, reaches the parser.
+func TestParseIfMatch_ReadsTheHeaderOfAWireRequest(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPatch, "/articles/x", nil)
+	r.Header.Set("if-match", `"7"`)
+	got, err := parseIfMatch[int32](r)
+	if err != nil {
+		t.Fatalf("err = %#v, want nil", err)
+	}
+	if got == nil || *got != 7 {
+		t.Errorf("version = %v, want 7", got)
+	}
+}
+
+// TestRefuseIfMatch: on an entity without a version there is nothing for a tag
+// to be compared to. `*` and no header are fine; any other precondition is a
+// refusal, so that a client who sent one is never told its write was protected.
+func TestRefuseIfMatch(t *testing.T) {
+	bare := ifMatchRefusal(ifMatchBareReason)
+	cases := []struct {
+		name   string
+		lines  []string
+		refuse *apiError
+	}{
+		{name: "absent", lines: nil},
+		{name: "star", lines: []string{"*"}},
+		{name: "a strong tag", lines: []string{`"3"`}, refuse: bare},
+		{name: "zero", lines: []string{`"0"`}, refuse: bare},
+		{name: "weak", lines: []string{`W/"3"`}, refuse: bare},
+		{name: "a list", lines: []string{`"3", "4"`}, refuse: bare},
+		{name: "a list of stars", lines: []string{"*, *"}, refuse: bare},
+		{name: "two lines of star", lines: []string{"*", "*"}, refuse: bare},
+		{name: "empty value", lines: []string{""}, refuse: bare},
+		{name: "a star in quotes", lines: []string{`"*"`}, refuse: bare},
+		{name: "a star with a space", lines: []string{" *"}, refuse: bare},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := refuseIfMatch(ifMatchRequest(c.lines))
+			if c.refuse == nil {
+				if err != nil {
+					t.Fatalf("err = %#v, want nil", err)
+				}
+				return
+			}
+			ae, ok := err.(*apiError)
+			if !ok {
+				t.Fatalf("err = %#v, want an *apiError", err)
+			}
+			if !reflect.DeepEqual(ae, c.refuse) {
+				t.Errorf("err = %#v, want %#v", ae, c.refuse)
+			}
+		})
+	}
+
+	want := &apiError{
+		status:  400,
+		code:    "bad_request",
+		message: "invalid If-Match header",
+		fields:  map[string]string{"If-Match": "must be * on a resource without a version"},
+	}
+	if ae, ok := refuseIfMatch(ifMatchRequest([]string{`"3"`})).(*apiError); !ok || !reflect.DeepEqual(ae, want) {
+		t.Errorf("refusal = %#v, want %#v", ae, want)
+	}
+}
+
+// TestSetETag: a strong tag, the version in decimal between double quotes and
+// no W/ prefix (spec §6.6), set as the one ETag line.
+func TestSetETag(t *testing.T) {
+	t.Run("int32", func(t *testing.T) {
+		for _, c := range []struct {
+			v    int32
+			want string
+		}{
+			{1, `"1"`}, {0, `"0"`}, {-7, `"-7"`}, {2147483647, `"2147483647"`}, {-2147483648, `"-2147483648"`},
+		} {
+			w := httptest.NewRecorder()
+			setETag(w, c.v)
+			h := w.Header()
+			if got := h["Etag"]; !reflect.DeepEqual(got, []string{c.want}) {
+				t.Errorf("setETag(%d): ETag = %q, want [%q]", c.v, got, c.want)
+			}
+			if len(h) != 1 {
+				t.Errorf("setETag(%d) set headers %v, want the ETag alone", c.v, h)
+			}
+		}
+	})
+	t.Run("int64", func(t *testing.T) {
+		for _, c := range []struct {
+			v    int64
+			want string
+		}{
+			{7, `"7"`}, {9223372036854775807, `"9223372036854775807"`}, {-9223372036854775808, `"-9223372036854775808"`},
+		} {
+			w := httptest.NewRecorder()
+			setETag(w, c.v)
+			if got := w.Header()["Etag"]; !reflect.DeepEqual(got, []string{c.want}) {
+				t.Errorf("setETag(%d): ETag = %q, want [%q]", c.v, got, c.want)
+			}
+		}
+	})
+	t.Run("replaces an earlier ETag", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		w.Header().Set("ETag", `"1"`)
+		setETag(w, int32(2))
+		if got := w.Header()["Etag"]; !reflect.DeepEqual(got, []string{`"2"`}) {
+			t.Errorf("ETag = %q, want [%q]", got, `"2"`)
+		}
+	})
+}
+
+// TestSetETag_RoundTripsThroughParseIfMatch: what a versioned entity answers
+// with is what its own parser accepts back, for each version of an int32 and
+// an int64 column at the edges of the range.
+func TestSetETag_RoundTripsThroughParseIfMatch(t *testing.T) {
+	for _, v := range []int32{-2147483648, -1, 0, 1, 2147483647} {
+		w := httptest.NewRecorder()
+		setETag(w, v)
+		r := httptest.NewRequest(http.MethodPatch, "/x", nil)
+		r.Header.Set("If-Match", w.Header().Get("ETag"))
+		got, err := parseIfMatch[int32](r)
+		if err != nil || got == nil || *got != v {
+			t.Errorf("int32 %d: round trip = (%v, %#v)", v, got, err)
+		}
+	}
+	for _, v := range []int64{-9223372036854775808, -1, 0, 1, 9223372036854775807} {
+		w := httptest.NewRecorder()
+		setETag(w, v)
+		r := httptest.NewRequest(http.MethodPatch, "/x", nil)
+		r.Header.Set("If-Match", w.Header().Get("ETag"))
+		got, err := parseIfMatch[int64](r)
+		if err != nil || got == nil || *got != v {
+			t.Errorf("int64 %d: round trip = (%v, %#v)", v, got, err)
+		}
+	}
+}

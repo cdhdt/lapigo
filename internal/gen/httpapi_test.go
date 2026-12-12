@@ -189,7 +189,7 @@ func wantHTTPAPIImports(t *testing.T, p, modulePath string) []string {
 	case "body":
 		return wantBodyHTTPImports(p, modulePath)
 	case "ifmatch":
-		return wantIfMatchHTTPImports(p, modulePath)
+		return wantIfMatchHTTPImports(t, p, modulePath)
 	case "list":
 		return wantListHTTPImports(p, modulePath)
 	case "get":
