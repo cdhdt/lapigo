@@ -353,6 +353,25 @@ func DerivedNames(pkg string, schema *ir.Schema) (idents, files []string, ok boo
 	return idents, files, true
 }
 
+// hintIdents is the list of fixed names a collision with fixed tells the author
+// to avoid: p's always-declared identifiers, plus fixed itself when it is one of
+// p's conditional ones.
+//
+// Not every conditional identifier of p. They are unexported and no schema's
+// name can equal one (only hand-built IR reaches the collision), so listing all
+// of them whenever the schema happens to declare them would change the hint of
+// a collision with Optional because of an unrelated json field (issue #110).
+// The one that was actually hit is named so the hint still says what collided.
+func hintIdents(p fixedPackage, fixed string) []string {
+	names := append([]string(nil), p.idents...)
+	for _, c := range p.conditional {
+		if c.name == fixed {
+			names = append(names, fixed)
+		}
+	}
+	return names
+}
+
 // checkFixedNames compares one package's derived declarations and files to
 // its fixed set: the identifiers it always declares and those of its
 // conditional ones that schema makes it declare.
@@ -371,7 +390,7 @@ func checkFixedNames(p fixedPackage, schema *ir.Schema, decls []packageDecl, fil
 				Message: fmt.Sprintf("%s %q produces Go identifier %q, which collides with the fixed declaration %q of the generated %s package",
 					d.kind, d.label, d.goName, fixed, p.name),
 				Hint: fmt.Sprintf("rename it so its Go identifier is not one of the %s package's fixed names: %s (spec §5.6)",
-					p.name, strings.Join(idents, ", ")),
+					p.name, strings.Join(hintIdents(p, fixed), ", ")),
 			})
 		}
 	}
