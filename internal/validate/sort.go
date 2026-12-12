@@ -97,6 +97,9 @@ func unsortableTypeReason(t ir.FieldType) string {
 // the primary key's own declaration, the only thing the author wrote that
 // causes it, and its hint names the three real fixes: a sortable key type, an
 // explicit `sort:` ending in another unique field, or no `list` endpoint.
+// The key is quoted with its `-` unconditionally: a synthesized sort is
+// always descending (internal/parse sets SortSpec.Desc with it), so there is
+// no ascending form to name.
 //
 // When the primary key is a belongsTo it has no type to give: its Type is the
 // target's, so the diagnostic names the primary key that type comes from
@@ -117,10 +120,6 @@ func validateSynthesizedSortKey(e *ir.Entity, k ir.SortKey, file string, diags *
 		return
 	}
 	f := k.Field
-	sign := ""
-	if e.Sort.Desc {
-		sign = "-"
-	}
 	citation := "(spec §3.3 rule 4)"
 	if f.Type == ir.FieldTypeJSON {
 		citation = "(spec §3.4)"
@@ -146,9 +145,9 @@ func validateSynthesizedSortKey(e *ir.Entity, k ir.SortKey, file string, diags *
 		EndColumn: f.Name.End.Column,
 		Message:   message,
 		Hint: fmt.Sprintf(
-			"%s %s; with no `sort:` written, `list` pages by the primary key, `%s%s` (spec §3.3)\n"+
+			"%s %s; with no `sort:` written, `list` pages by the primary key, `-%s` (spec §3.3)\n"+
 				"%s, declare an explicit `sort:` that ends in another unique field, or list `endpoints:` without `list`",
-			unsortableTypeReason(f.Type), citation, sign, f.Name.Value, fix),
+			unsortableTypeReason(f.Type), citation, f.Name.Value, fix),
 	})
 }
 
