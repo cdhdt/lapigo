@@ -1,0 +1,678 @@
+package httpapi
+
+// This file is not Go source in this repository: it is a driver
+// TestGeneratedHTTPAPI_NoDB copies, as body_nodb_test.go, into the httpapi
+// package of the generated module (see helpers_test.go.txt). It drives
+// readJSONObject, the one function that reads a request body (spec §6.5, §6.8,
+// §6.9.5; step 8 plan, task 3), without a database and without a router: the
+// function is called with a recorder and a request, and the *apiError it
+// returns is compared whole to a literal.
+//
+// Every helper here is named body*, and every test TestReadJSONObject_*: the
+// other concerns' drivers share this package, and a name two of them declare is
+// a compile error for all.
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+	"testing/iotest"
+)
+
+// bodyAPIError is the *apiError a refusal must be, written out: the status, the
+// code and the fixed message of plan A.5, and the fields it names.
+func bodyAPIError(status int, code, message string, fields map[string]string) *apiError {
+	return &apiError{status: status, code: code, message: message, fields: fields}
+}
+
+// The fixed refusals of plan A.5, once, so that a test reads as the row it
+// pins.
+var (
+	bodyWantUnsupported = bodyAPIError(415, "unsupported_media_type", "Content-Type must be application/json", nil)
+	bodyWantTooLarge    = bodyAPIError(413, "body_too_large", "request body exceeds 1048576 bytes", nil)
+	bodyWantEmpty       = bodyAPIError(400, "bad_request", "request body is empty", nil)
+	bodyWantUnreadable  = bodyAPIError(400, "bad_request", "request body could not be read", nil)
+	bodyWantNotUTF8     = bodyAPIError(400, "bad_request", "request body is not valid UTF-8", nil)
+	bodyWantNotJSON     = bodyAPIError(400, "bad_request", "request body is not valid JSON", nil)
+	bodyWantNotObject   = bodyAPIError(400, "bad_request", "request body must be a JSON object", nil)
+	bodyWantTrailing    = bodyAPIError(400, "bad_request", "request body has data after the JSON object", nil)
+)
+
+// bodyMembers is the member function a test hands readJSONObject: it records
+// every call, in order, and answers for the key: a key the test lists takes
+// the reason listed ("" takes the value), any other is unknownField, as a
+// generated handler's switch answers for a key its input type does not carry.
+type bodyMembers struct {
+	accept map[string]string
+	calls  []string // "key=raw", in the order the keys were handed over
+}
+
+func (m *bodyMembers) member(key string, raw json.RawMessage) string {
+	m.calls = append(m.calls, key+"="+string(raw))
+	if reason, ok := m.accept[key]; ok {
+		return reason
+	}
+	return unknownField
+}
+
+// bodyAccepts is the member function of a type with three members the tests
+// use: title, views and metadata, none of them refused.
+func bodyAccepts() *bodyMembers {
+	return &bodyMembers{accept: map[string]string{"title": "", "views": "", "metadata": ""}}
+}
+
+// bodyRequest is a POST of body whose Content-Type is contentType; an empty
+// contentType sends none.
+func bodyRequest(contentType string, body io.Reader) *http.Request {
+	req := httptest.NewRequest("POST", "/articles", body)
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
+	}
+	return req
+}
+
+// bodyJSON is a POST of body as application/json.
+func bodyJSON(body string) *http.Request {
+	return bodyRequest("application/json", strings.NewReader(body))
+}
+
+// bodyRead runs readJSONObject on req and returns what it answered, as the
+// *apiError it must be (nil for success).
+func bodyRead(t *testing.T, req *http.Request, m *bodyMembers) *apiError {
+	t.Helper()
+
+	err := readJSONObject(httptest.NewRecorder(), req, m.member)
+	if err == nil {
+		return nil
+	}
+	var ae *apiError
+	if !errors.As(err, &ae) {
+		t.Fatalf("readJSONObject returned %T (%v), want an *apiError", err, err)
+	}
+	return ae
+}
+
+// bodyExpect fails unless got is exactly want.
+func bodyExpect(t *testing.T, what string, got, want *apiError) {
+	t.Helper()
+
+	if reflect.DeepEqual(got, want) {
+		return
+	}
+	g, w := "<nil>", "<nil>"
+	if got != nil {
+		g = fmt.Sprintf("%+v", *got)
+	}
+	if want != nil {
+		w = fmt.Sprintf("%+v", *want)
+	}
+	t.Errorf("%s:\n got %s\nwant %s", what, g, w)
+}
+
+// bodyNoCalls fails if the member function was called: a request refused before
+// its members, which is every refusal but the member one, must not have handed
+// the closure anything.
+func bodyNoCalls(t *testing.T, what string, m *bodyMembers) {
+	t.Helper()
+
+	if len(m.calls) != 0 {
+		t.Errorf("%s: member was called with %v, want no call", what, m.calls)
+	}
+}
+
+// bodyForbidden is a request body that fails the test when it is read: the
+// proof that a refusal came before any byte was taken.
+type bodyForbidden struct{ t *testing.T }
+
+func (b bodyForbidden) Read([]byte) (int, error) {
+	b.t.Helper()
+	b.t.Errorf("the request body was read")
+	return 0, io.EOF
+}
+
+// TestReadJSONObject_ContentType: spec §6.9.5. The header is parsed, not
+// compared, so a charset parameter and a capital letter are fine; an absent,
+// other, unreadable or repeated one is a 415, and the body is not read.
+func TestReadJSONObject_ContentType(t *testing.T) {
+	refused := []struct {
+		name string
+		set  func(*http.Request)
+	}{
+		{"absent", func(r *http.Request) { r.Header.Del("Content-Type") }},
+		{"empty", func(r *http.Request) { r.Header.Set("Content-Type", "") }},
+		{"text/plain", func(r *http.Request) { r.Header.Set("Content-Type", "text/plain") }},
+		{"a vendor type", func(r *http.Request) { r.Header.Set("Content-Type", "application/vnd.api+json") }},
+		{"a parameter without a value", func(r *http.Request) { r.Header.Set("Content-Type", "application/json; charset") }},
+		{"a list", func(r *http.Request) { r.Header.Set("Content-Type", "application/json, text/plain") }},
+		{"two lines", func(r *http.Request) {
+			r.Header.Del("Content-Type")
+			r.Header.Add("Content-Type", "application/json")
+			r.Header.Add("Content-Type", "application/json")
+		}},
+		{"a form", func(r *http.Request) { r.Header.Set("Content-Type", "application/x-www-form-urlencoded") }},
+		{"json with a suffix on the subtype", func(r *http.Request) { r.Header.Set("Content-Type", "application/jsonx") }},
+	}
+	for _, c := range refused {
+		t.Run("refused "+c.name, func(t *testing.T) {
+			req := bodyRequest("", bodyForbidden{t})
+			c.set(req)
+			m := bodyAccepts()
+			bodyExpect(t, "answer", bodyRead(t, req, m), bodyWantUnsupported)
+			bodyNoCalls(t, "refused media type", m)
+		})
+	}
+
+	accepted := []string{
+		"application/json",
+		"application/json; charset=utf-8",
+		"Application/JSON",
+		"APPLICATION/JSON; CHARSET=UTF-8",
+		"application/json;",
+		"application/json ; charset=latin1",
+	}
+	for _, ct := range accepted {
+		t.Run("accepted "+ct, func(t *testing.T) {
+			m := bodyAccepts()
+			bodyExpect(t, "answer", bodyRead(t, bodyRequest(ct, strings.NewReader(`{"title":"a"}`)), m), nil)
+			if want := []string{`title="a"`}; !reflect.DeepEqual(m.calls, want) {
+				t.Errorf("members = %q, want %q", m.calls, want)
+			}
+		})
+	}
+}
+
+// TestReadJSONObject_ContentTypeBeforeBody: plan A.5's order puts the media
+// type before everything the body can say, so a text/plain request that is also
+// empty, too large or not JSON is a 415.
+func TestReadJSONObject_ContentTypeBeforeBody(t *testing.T) {
+	for name, body := range map[string]string{"empty": "", "not json": "x", "large": strings.Repeat(" ", 1<<20+1)} {
+		t.Run(name, func(t *testing.T) {
+			m := bodyAccepts()
+			bodyExpect(t, "answer", bodyRead(t, bodyRequest("text/plain", strings.NewReader(body)), m), bodyWantUnsupported)
+			bodyNoCalls(t, name, m)
+		})
+	}
+
+	req := bodyRequest("text/plain", bodyForbidden{t})
+	req.ContentLength = 1<<20 + 1
+	bodyExpect(t, "a declared length over the bound", bodyRead(t, req, bodyAccepts()), bodyWantUnsupported)
+}
+
+// TestReadJSONObject_TooLargeByLength: a Content-Length over the bound is a 413
+// before one byte is read (spec §6.8).
+func TestReadJSONObject_TooLargeByLength(t *testing.T) {
+	m := bodyAccepts()
+	req := bodyRequest("application/json", bodyForbidden{t})
+	req.ContentLength = 1048577
+	bodyExpect(t, "Content-Length: 1048577", bodyRead(t, req, m), bodyWantTooLarge)
+	bodyNoCalls(t, "a declared length over the bound", m)
+
+	// The bound itself is not over it: a declared 1048576 is read.
+	req = bodyRequest("application/json", strings.NewReader("{}"))
+	req.ContentLength = 1048576
+	bodyExpect(t, "Content-Length: 1048576", bodyRead(t, req, bodyAccepts()), nil)
+}
+
+// bodyPadded is a JSON object of exactly size bytes: the object, then spaces,
+// which JSON allows after a value.
+func bodyPadded(object string, size int) string {
+	return object + strings.Repeat(" ", size-len(object))
+}
+
+// TestReadJSONObject_TooLargeByRead: a body whose length nobody declared is
+// bounded by the reader. One byte over is a 413, exactly the bound is read
+// (spec §6.8).
+func TestReadJSONObject_TooLargeByRead(t *testing.T) {
+	over := bodyRequest("application/json", strings.NewReader(bodyPadded("{}", 1048577)))
+	over.ContentLength = -1
+	m := bodyAccepts()
+	bodyExpect(t, "1048577 bytes, no Content-Length", bodyRead(t, over, m), bodyWantTooLarge)
+	bodyNoCalls(t, "a body over the bound", m)
+
+	exact := bodyRequest("application/json", strings.NewReader(bodyPadded(`{"title":"a"}`, 1048576)))
+	exact.ContentLength = -1
+	m = bodyAccepts()
+	bodyExpect(t, "1048576 bytes, no Content-Length", bodyRead(t, exact, m), nil)
+	if want := []string{`title="a"`}; !reflect.DeepEqual(m.calls, want) {
+		t.Errorf("members = %q, want %q", m.calls, want)
+	}
+
+	// A lying Content-Length: smaller than the body, which the reader catches.
+	liar := bodyRequest("application/json", strings.NewReader(bodyPadded("{}", 1048577)))
+	liar.ContentLength = 2
+	bodyExpect(t, "a Content-Length under the real size", bodyRead(t, liar, bodyAccepts()), bodyWantTooLarge)
+}
+
+// TestReadJSONObject_TooLargeAfterValue: a valid object followed by a megabyte
+// of spaces is a 413, not a 400 for data after the object: the whole body is
+// read under the bound before anything is parsed (plan C.2).
+func TestReadJSONObject_TooLargeAfterValue(t *testing.T) {
+	m := bodyAccepts()
+	req := bodyRequest("application/json", strings.NewReader("{}"+strings.Repeat(" ", 1<<20)))
+	req.ContentLength = -1
+	bodyExpect(t, "{} and a megabyte of spaces", bodyRead(t, req, m), bodyWantTooLarge)
+	bodyNoCalls(t, "a body over the bound", m)
+}
+
+// TestReadJSONObject_BranchOrder: the 413 branch comes before the generic one,
+// and is found by errors.As, so an *http.MaxBytesError that something wrapped
+// is still a 413; any other read error is a 400 whose message is fixed.
+func TestReadJSONObject_BranchOrder(t *testing.T) {
+	wrapped := fmt.Errorf("reading: %w", &http.MaxBytesError{Limit: 1048576})
+	bodyExpect(t, "a wrapped *http.MaxBytesError",
+		bodyRead(t, bodyRequest("application/json", iotest.ErrReader(wrapped)), bodyAccepts()), bodyWantTooLarge)
+
+	bodyExpect(t, "a bare *http.MaxBytesError",
+		bodyRead(t, bodyRequest("application/json", iotest.ErrReader(&http.MaxBytesError{Limit: 1})), bodyAccepts()), bodyWantTooLarge)
+
+	other := errors.New("connection reset: secret detail")
+	bodyExpect(t, "another read error",
+		bodyRead(t, bodyRequest("application/json", iotest.ErrReader(other)), bodyAccepts()), bodyWantUnreadable)
+
+	// Half a body, then the error: what was read is not parsed.
+	m := bodyAccepts()
+	half := io.MultiReader(strings.NewReader(`{"title":"a"`), iotest.ErrReader(other))
+	bodyExpect(t, "a body interrupted midway", bodyRead(t, bodyRequest("application/json", half), m), bodyWantUnreadable)
+	bodyNoCalls(t, "an interrupted body", m)
+}
+
+// TestReadJSONObject_Empty: no byte at all is its own message, whether the
+// request carries http.NoBody, an empty reader or no body (spec §6.9.5 does not
+// require one on a server request, and the function does not trust it).
+func TestReadJSONObject_Empty(t *testing.T) {
+	for name, req := range map[string]*http.Request{
+		"no body":      bodyRequest("application/json", nil),
+		"empty reader": bodyRequest("application/json", strings.NewReader("")),
+		"http.NoBody": func() *http.Request {
+			r := bodyRequest("application/json", nil)
+			r.Body = http.NoBody
+			return r
+		}(),
+		"a nil Body": func() *http.Request {
+			r := bodyRequest("application/json", nil)
+			r.Body = nil
+			return r
+		}(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := bodyAccepts()
+			bodyExpect(t, "answer", bodyRead(t, req, m), bodyWantEmpty)
+			bodyNoCalls(t, name, m)
+		})
+	}
+}
+
+// TestReadJSONObject_InvalidUTF8: encoding/json replaces an invalid sequence by
+// U+FFFD without an error, so a string the client sent would be stored as
+// another one. The body must be UTF-8 before it is read as JSON, and this
+// comes before "not JSON" (plan A.5).
+func TestReadJSONObject_InvalidUTF8(t *testing.T) {
+	refused := map[string]string{
+		"a lone continuation byte":      "{\"title\":\"\xff\"}",
+		"an overlong NUL":               "{\"title\":\"\xc0\x80\"}",
+		"an encoded surrogate":          "{\"title\":\"\xed\xa0\x80\"}",
+		"a truncated sequence":          "{\"title\":\"\xe2\x82\"}",
+		"in a key":                      "{\"ti\xfftle\":\"a\"}",
+		"outside any string":            "{\"title\":\"a\"}\xff",
+		"before the not-JSON verdict":   "{\"title\":\"\xff\"",
+		"a lone high surrogate escape":  `{"title":"\ud800"}`,
+		"a lone low surrogate escape":   `{"title":"\udc00"}`,
+		"a high escape then a letter":   `{"title":"\ud800a"}`,
+		"a high escape then a non-low":  `{"title":"\ud800\u0041"}`,
+		"a low escape then a high one":  `{"title":"\udc00\ud800"}`,
+		"a lone surrogate escape (key)": `{"\ud800":"a"}`,
+		"a lone surrogate in a nested":  `{"metadata":{"a":["\udfff"]}}`,
+		"the last high surrogate":       `{"title":"\udbff"}`,
+		"a high escape then text that looks like a low one": `{"title":"\ud800abdc00"}`,
+		"a high escape then a backslash escape":             `{"title":"\ud800\n"}`,
+		"a pair, then a lone one in the next member":        `{"title":"\ud83d\ude00","metadata":"\ud800"}`,
+		"a pair, then a lone low one in the next member":    `{"title":"\ud83d\ude00","metadata":"\ude00"}`,
+	}
+	for name, body := range refused {
+		t.Run(name, func(t *testing.T) {
+			m := bodyAccepts()
+			bodyExpect(t, "answer", bodyRead(t, bodyJSON(body), m), bodyWantNotUTF8)
+			bodyNoCalls(t, name, m)
+		})
+	}
+
+	// What is valid is untouched: multi-byte text, a surrogate pair written as
+	// two escapes, and a backslash followed by what only looks like an escape.
+	accepted := map[string]string{
+		"multi-byte text":                    `{"title":"é€😀"}`,
+		"a surrogate pair":                   `{"title":"\ud83d\ude00"}`,
+		"a pair in upper case":               `{"title":"\uD83D\uDE00"}`,
+		"an escaped backslash then ud800":    `{"title":"\\ud800"}`,
+		"a BMP escape":                       `{"title":"\u00e9\ue000"}`,
+		"the first pair":                     `{"title":"\ud800\udc00"}`,
+		"the last pair":                      `{"title":"\udbff\udfff"}`,
+		"a pair ending on the lowest low":    `{"title":"\ud83d\udc00"}`,
+		"a pair ending on the highest low":   `{"title":"\ud83d\udfff"}`,
+		"a pair, then a pair":                `{"title":"\ud83d\ude00\ud83d\ude00"}`,
+		"pairs in two members":               `{"title":"\ud83d\ude00","metadata":"\ud83d\ude00"}`,
+		"text that only looks like one":      `{"title":"ud800 \\udc00 \\ud800\\udc00"}`,
+		"a NUL escape, which is not a lone surrogate": `{"title":"\u0000"}`,
+	}
+	for name, body := range accepted {
+		t.Run("accepted "+name, func(t *testing.T) {
+			m := bodyAccepts()
+			bodyExpect(t, "answer", bodyRead(t, bodyJSON(body), m), nil)
+			if len(m.calls) == 0 {
+				t.Error("no member was handed over")
+			}
+		})
+	}
+
+	// The escape is read where the string is: the pair after an escaped
+	// backslash is lone, and a refusal.
+	bodyExpect(t, `an escaped backslash, then a real lone surrogate escape`,
+		bodyRead(t, bodyJSON(`{"title":"\\\ud800"}`), bodyAccepts()), bodyWantNotUTF8)
+}
+
+// TestReadJSONObject_NotJSON: what is UTF-8 and is no JSON value at all. A body
+// of white space only is one of them, not "empty": empty is no byte.
+func TestReadJSONObject_NotJSON(t *testing.T) {
+	for _, body := range []string{
+		`{`,
+		`{"title"`,
+		`{"title":`,
+		`{"title":}`,
+		`{"title":"a"`,
+		`{"title":"a",}`,
+		`{,"title":"a"}`,
+		`{"title" "a"}`,
+		`{title:"a"}`,
+		`{'title':'a'}`,
+		`{"title":"a" "views":1}`,
+		`{"title":tru}`,
+		`{"title":01}`,
+		`{"title":"a` + "\t" + `b"}`,
+		`{"title":"\x"}`,
+		`{"title":"\u12"}`,
+		`{1:2}`,
+		`{null:2}`,
+		`nope`,
+		`}`,
+		"\ufeff{}",
+		`   `,
+		"\n",
+		`{"a":` + strings.Repeat("[", 10001),
+	} {
+		t.Run(fmt.Sprintf("%.30q", body), func(t *testing.T) {
+			m := bodyAccepts()
+			bodyExpect(t, "answer", bodyRead(t, bodyJSON(body), m), bodyWantNotJSON)
+		})
+	}
+}
+
+// TestReadJSONObject_NotAnObject: encoding/json accepts `null` into a struct
+// and leaves it zero, so a PATCH of `null` would be an empty PATCH that answers
+// 200. Anything but one object is refused, and no member is handed over.
+func TestReadJSONObject_NotAnObject(t *testing.T) {
+	for _, body := range []string{`null`, `[]`, `[{}]`, `"x"`, `""`, `1`, `-1.5e3`, `true`, `false`, " \n null \t"} {
+		t.Run(fmt.Sprintf("%q", body), func(t *testing.T) {
+			m := bodyAccepts()
+			bodyExpect(t, "answer", bodyRead(t, bodyJSON(body), m), bodyWantNotObject)
+			bodyNoCalls(t, body, m)
+		})
+	}
+}
+
+// TestReadJSONObject_TrailingData: encoding/json's Decode stops after the first
+// value, so `{} {}` and `{} x` would be read as `{}`. The body is one object
+// and white space.
+func TestReadJSONObject_TrailingData(t *testing.T) {
+	for _, body := range []string{`{} {}`, `{} x`, `{}}`, `{}{}`, `{} []`, `{"title":"a"} null`, `{} ,`, `{}` + "\x00", `{} "a"`} {
+		t.Run(fmt.Sprintf("%q", body), func(t *testing.T) {
+			bodyExpect(t, "answer", bodyRead(t, bodyJSON(body), bodyAccepts()), bodyWantTrailing)
+		})
+	}
+
+	// The error comes from the whole body, not from the members: even when the
+	// object is fine, the trailing data is what is reported, and no field.
+	bodyExpect(t, "an unknown member, then trailing data",
+		bodyRead(t, bodyJSON(`{"nope":1} {}`), bodyAccepts()), bodyWantTrailing)
+
+	// White space after the object is not data.
+	m := bodyAccepts()
+	bodyExpect(t, "trailing white space", bodyRead(t, bodyJSON("{\"title\":\"a\"} \n\t\r "), m), nil)
+	bodyExpect(t, "leading white space", bodyRead(t, bodyJSON(" \n\t\r {\"views\":1}"), m), nil)
+	if want := []string{`title="a"`, `views=1`}; !reflect.DeepEqual(m.calls, want) {
+		t.Errorf("members = %q, want %q", m.calls, want)
+	}
+}
+
+// TestReadJSONObject_NotAnObjectBeforeTrailing pins the order of the two
+// refusals that can both hold: the first value decides "an object" before the
+// rest decides "alone".
+func TestReadJSONObject_NotAnObjectBeforeTrailing(t *testing.T) {
+	bodyExpect(t, "two scalars", bodyRead(t, bodyJSON(`1 2`), bodyAccepts()), bodyWantNotObject)
+	bodyExpect(t, "two arrays", bodyRead(t, bodyJSON(`[] []`), bodyAccepts()), bodyWantNotObject)
+}
+
+// TestReadJSONObject_ExactKeys: encoding/json matches a key without regard to
+// case, so {"TITLE":"a"} would fill Title, and a client could set a member the
+// input type does not expose by guessing a casing. A key is its exact text, as
+// JSON reads it: an escaped letter is the letter.
+func TestReadJSONObject_ExactKeys(t *testing.T) {
+	for _, key := range []string{"TITLE", "Title", "tITLE", "title ", " title", "titl\u00e9", "titles", "", "slug", "Slug", "id", "-"} {
+		t.Run(fmt.Sprintf("%q", key), func(t *testing.T) {
+			m := bodyAccepts()
+			body, err := json.Marshal(map[string]string{key: "a"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bodyExpect(t, "answer", bodyRead(t, bodyJSON(string(body)), m),
+				bodyAPIError(400, "bad_request", "invalid request body members", map[string]string{key: "unknown field"}))
+		})
+	}
+
+	// The same key written with an escape is the same key.
+	m := bodyAccepts()
+	bodyExpect(t, "ti\\u0074le", bodyRead(t, bodyJSON(`{"ti\u0074le":"a","vie\u0077s":2}`), m), nil)
+	if want := []string{`title="a"`, `views=2`}; !reflect.DeepEqual(m.calls, want) {
+		t.Errorf("members = %q, want %q", m.calls, want)
+	}
+}
+
+// TestReadJSONObject_DuplicateKeys: encoding/json keeps the last of two equal
+// keys without a word. A repeated key is refused, by name, and the first of its
+// two occurrences is the only one the member function sees.
+func TestReadJSONObject_DuplicateKeys(t *testing.T) {
+	m := bodyAccepts()
+	bodyExpect(t, "title twice", bodyRead(t, bodyJSON(`{"title":"a","title":"b"}`), m),
+		bodyAPIError(400, "bad_request", "invalid request body members", map[string]string{"title": "repeated"}))
+	if want := []string{`title="a"`}; !reflect.DeepEqual(m.calls, want) {
+		t.Errorf("members = %q, want %q: only the first occurrence is handed over", m.calls, want)
+	}
+
+	// Three times is still one line; a repeated key that is unknown is
+	// repeated, not unknown; the order of the members does not matter.
+	m = bodyAccepts()
+	bodyExpect(t, "mixed", bodyRead(t, bodyJSON(`{"views":1,"slug":1,"title":"a","slug":2,"views":2,"views":3}`), m),
+		bodyAPIError(400, "bad_request", "invalid request body members", map[string]string{"slug": "repeated", "views": "repeated"}))
+	if want := []string{`views=1`, `slug=1`, `title="a"`}; !reflect.DeepEqual(m.calls, want) {
+		t.Errorf("members = %q, want %q", m.calls, want)
+	}
+
+	// A refusal of the first occurrence is overwritten by the repetition, so
+	// the reason a client reads does not depend on which came first.
+	m = &bodyMembers{accept: map[string]string{"views": "must be an integer from -2147483648 to 2147483647"}}
+	bodyExpect(t, "a refused member, repeated", bodyRead(t, bodyJSON(`{"views":"x","views":1}`), m),
+		bodyAPIError(400, "bad_request", "invalid request body members", map[string]string{"views": "repeated"}))
+
+	// Two keys that differ by escape only are one key.
+	bodyExpect(t, "an escaped duplicate", bodyRead(t, bodyJSON(`{"title":"a","\u0074itle":"b"}`), bodyAccepts()),
+		bodyAPIError(400, "bad_request", "invalid request body members", map[string]string{"title": "repeated"}))
+}
+
+// TestReadJSONObject_MemberReasons: every member's refusal is gathered in one
+// answer, in one fields object, whatever the order the members came in, and the
+// walk does not stop at the first.
+func TestReadJSONObject_MemberReasons(t *testing.T) {
+	m := &bodyMembers{accept: map[string]string{
+		"title": "must be a string",
+		"views": "must be an integer from -2147483648 to 2147483647",
+		"ok":    "",
+	}}
+	body := `{"views":"x","ok":true,"TITLE":1,"title":2,"id":"u","metadata":null,"ok2":1}`
+	bodyExpect(t, "several faults", bodyRead(t, bodyJSON(body), m),
+		bodyAPIError(400, "bad_request", "invalid request body members", map[string]string{
+			"views":    "must be an integer from -2147483648 to 2147483647",
+			"TITLE":    "unknown field",
+			"title":    "must be a string",
+			"id":       "unknown field",
+			"metadata": "unknown field",
+			"ok2":      "unknown field",
+		}))
+	if want := []string{`views="x"`, `ok=true`, `TITLE=1`, `title=2`, `id="u"`, `metadata=null`, `ok2=1`}; !reflect.DeepEqual(m.calls, want) {
+		t.Errorf("members = %q, want %q", m.calls, want)
+	}
+
+	// The envelope of the answer, byte for byte: the keys are sorted by
+	// encoding/json, and the key a client sent comes back escaped.
+	got, err := json.Marshal(bodyRead(t, bodyJSON(`{"<b>":1,"a\"b":2}`), bodyAccepts()).fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"\u003cb\u003e":"unknown field","a\"b":"unknown field"}`; string(got) != want {
+		t.Errorf("fields = %s, want %s", got, want)
+	}
+}
+
+// TestReadJSONObject_RawMembers: the member function is handed each member's
+// value exactly as written, nested values and number spelling included, in the
+// order of the body; the empty object hands over nothing.
+func TestReadJSONObject_RawMembers(t *testing.T) {
+	m := bodyAccepts()
+	body := `{ "views" : 1.50 , "metadata" : {"a" : [1, 2, {"b":null}], "c":"\u00e9"} , "title":null, "z" :  "x" }`
+	m.accept["z"] = ""
+	bodyExpect(t, "answer", bodyRead(t, bodyJSON(body), m), nil)
+	want := []string{`views=1.50`, `metadata={"a" : [1, 2, {"b":null}], "c":"\u00e9"}`, `title=null`, `z="x"`}
+	if !reflect.DeepEqual(m.calls, want) {
+		t.Errorf("members = %q, want %q", m.calls, want)
+	}
+
+	m = bodyAccepts()
+	bodyExpect(t, "the empty object", bodyRead(t, bodyJSON(`{}`), m), nil)
+	bodyNoCalls(t, "the empty object", m)
+
+	// A value the function keeps must not change under it when the next one is
+	// read: each raw is its own copy.
+	var kept []json.RawMessage
+	err := readJSONObject(httptest.NewRecorder(), bodyJSON(`{"title":"first","views":2222222}`), func(_ string, raw json.RawMessage) string {
+		kept = append(kept, raw)
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("readJSONObject: %v", err)
+	}
+	if len(kept) != 2 || string(kept[0]) != `"first"` || string(kept[1]) != `2222222` {
+		t.Errorf("kept = %q, want [\"first\" 2222222]", kept)
+	}
+}
+
+// TestReadJSONObject_SuccessIsANilError: success is a nil error interface, not
+// a nil *apiError inside one, which a caller's `if err != nil` would take for a
+// failure.
+func TestReadJSONObject_SuccessIsANilError(t *testing.T) {
+	err := readJSONObject(httptest.NewRecorder(), bodyJSON(`{"title":"a"}`), bodyAccepts().member)
+	if err != nil {
+		t.Errorf("readJSONObject = %#v, want a nil error", err)
+	}
+}
+
+// bodyPieces are the strings the next two tests build string values from:
+// plain text, the escapes that stand for themselves, every edge of the
+// surrogate ranges, and text that only looks like an escape.
+var bodyPieces = []string{
+	`a`, `\\`, `\"`, `\n`, `\u00e9`, `ud83d`,
+	`\ud83d`, `\ude00`, `\ud800`, `\udbff`, `\udc00`, `\udfff`, `\ue000`,
+}
+
+// TestReadJSONObject_LoneSurrogatesMatchTheDecoder: for every string of up to
+// four of the pieces above as a value, the body is refused exactly when
+// encoding/json would turn something of it into U+FFFD, which no piece writes
+// on purpose. The two sides are independent: one reads the escapes by hand, the
+// other is the decoder whose silence is the defect.
+func TestReadJSONObject_LoneSurrogatesMatchTheDecoder(t *testing.T) {
+	checked, refused := 0, 0
+	var walk func(prefix string, depth int)
+	walk = func(prefix string, depth int) {
+		if prefix != "" {
+			body := `{"title":"` + prefix + `"}`
+			var decoded map[string]string
+			if err := json.Unmarshal([]byte(body), &decoded); err != nil {
+				t.Fatalf("%s: the corpus must be valid JSON: %v", body, err)
+			}
+			replaced := strings.ContainsRune(decoded["title"], '\uFFFD')
+
+			got := bodyRead(t, bodyJSON(body), bodyAccepts())
+			var want *apiError
+			if replaced {
+				want = bodyWantNotUTF8
+				refused++
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("%s: answer %v, want %v", body, got, want)
+			}
+			checked++
+		}
+		if depth == 4 {
+			return
+		}
+		for _, p := range bodyPieces {
+			walk(prefix+p, depth+1)
+		}
+	}
+	walk("", 0)
+
+	// Not a vacuous run: the corpus has both kinds, and its size is what the
+	// pieces make it (13 + 13^2 + 13^3 + 13^4).
+	if checked != 30940 || refused == 0 || refused == checked {
+		t.Errorf("checked %d bodies, %d of them refused: the corpus is not the one intended", checked, refused)
+	}
+}
+
+// TestReadJSONObject_AnyMutationIsAnswered: whatever one byte of a body is
+// deleted or replaced by, readJSONObject answers -- nil or an *apiError -- and
+// does not panic, in particular in its scan of the escapes, which indexes the
+// body ahead of itself.
+func TestReadJSONObject_AnyMutationIsAnswered(t *testing.T) {
+	seeds := []string{
+		`{"title":"\ud83d\ude00","views":1}`,
+		`{"title":"\ud800","metadata":{"a":["\\u12\n"]}}`,
+		`{"title":"\u00e9\udc00\ud83d"}`,
+		`{"\ud83d\ude00":"\\"}`,
+	}
+	alphabet := []byte(`\"u{}[],:d8c0 aA` + "\x00\xff")
+	runs := 0
+	for _, seed := range seeds {
+		for i := 0; i <= len(seed); i++ {
+			var variants []string
+			if i < len(seed) {
+				variants = append(variants, seed[:i]+seed[i+1:]) // a deletion
+			}
+			for _, c := range alphabet {
+				b := string([]byte{c})
+				variants = append(variants, seed[:i]+b+seed[i:]) // an insertion
+				if i < len(seed) {
+					variants = append(variants, seed[:i]+b+seed[i+1:]) // a replacement
+				}
+			}
+			for _, body := range variants {
+				bodyRead(t, bodyJSON(body), bodyAccepts())
+				runs++
+			}
+		}
+	}
+	if runs == 0 {
+		t.Fatal("no mutation was run")
+	}
+}
