@@ -1,9 +1,195 @@
 {{- /*
-The httpapi body concern's template (step 8 plan, task 3): body.go. Task 0
-plans it at its final path; it renders the header and the package clause and
-nothing else until task 3 writes it.
+The httpapi body concern's template (step 8 plan, task 3): body.go.
+
+Static: readJSONObject does not know an input type, so nothing in it is
+decided by the schema. The file exists when some entity creates or updates
+(httpapi_body.go); the members each handler accepts are written by that
+handler's template, from bodyMembersFor.
 */ -}}
 
 {{- define "httpapi/body.go" -}}
 {{template "header" .}}
+
+// maxBodyBytes is the largest request body a handler reads: 1 MiB (spec §6.8).
+// A body over it is a 413, whether its Content-Length says so or the reader
+// finds out.
+const maxBodyBytes = 1 << 20
+
+// unknownField is the reason a member is refused for being no member of the
+// input type: a read-only field, an immutable one on update, a key the schema
+// does not have, or a known key spelled in another case.
+const unknownField = "unknown field"
+
+// readJSONObject reads the body of r and hands every member of its one JSON
+// object to member, in the order they were written, each as its exact key and
+// its value as written. member returns "" when it took the value, or the fixed
+// reason it refuses it with; a key it does not know is unknownField.
+//
+// It is stricter than encoding/json on purpose (spec §6.5, §6.9.5). The body
+// must be application/json, at most maxBodyBytes, valid UTF-8, one object and
+// nothing after it. Keys are matched exactly, where encoding/json ignores case,
+// and a key that appears twice is refused where encoding/json keeps the last.
+// Each member is decoded into its own field by the caller, so the text of a
+// decoder's error never reaches a response: every refusal here is an *apiError
+// with a fixed message. The returned error is nil or an *apiError.
+//
+// The checks run in this order, and the order is part of the contract: the
+// media type; the declared length; the bytes themselves under the bound, whole,
+// before anything is parsed (so a valid value followed by a megabyte of white
+// space is a 413, not a 400); UTF-8; JSON; an object; nothing after it; a lone
+// surrogate escape; and last the members, which are handed to member only
+// once the rest has passed.
+func readJSONObject(w http.ResponseWriter, r *http.Request, member func(key string, raw json.RawMessage) string) error {
+	refuse := func(status int, code, message string) error {
+		return &apiError{status: status, code: code, message: message}
+	}
+	badRequest := func(message string) error {
+		return refuse(http.StatusBadRequest, "bad_request", message)
+	}
+	tooLarge := func() error {
+		return refuse(http.StatusRequestEntityTooLarge, "body_too_large", "request body exceeds "+strconv.Itoa(maxBodyBytes)+" bytes")
+	}
+	notJSON := func() error {
+		return badRequest("request body is not valid JSON")
+	}
+
+	// The header is parsed, not compared: a charset parameter and a capital
+	// letter are fine. One header line exactly; a repeated header is a list,
+	// which names no single media type.
+	types := r.Header.Values("Content-Type")
+	if len(types) != 1 {
+		return refuse(http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+	}
+	mediaType, _, err := mime.ParseMediaType(types[0])
+	if err != nil || mediaType != "application/json" {
+		return refuse(http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+	}
+
+	if r.ContentLength > maxBodyBytes {
+		return tooLarge()
+	}
+	if r.Body == nil {
+		return badRequest("request body is empty")
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	// The 413 branch comes before the generic one: it is the only way the
+	// status is reachable. errors.As finds the *http.MaxBytesError whether the
+	// reader returns it as it is or something wrapped it.
+	var tooBig *http.MaxBytesError
+	if errors.As(err, &tooBig) {
+		return tooLarge()
+	}
+	if err != nil {
+		return badRequest("request body could not be read")
+	}
+	if len(body) == 0 {
+		return badRequest("request body is empty")
+	}
+	// encoding/json replaces an invalid sequence by U+FFFD without an error, so
+	// a string a client sent would be stored as another one.
+	if !utf8.Valid(body) {
+		return badRequest("request body is not valid UTF-8")
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(body))
+	first, err := dec.Token()
+	if err != nil {
+		return notJSON()
+	}
+	if first != json.Delim('{') {
+		return badRequest("request body must be a JSON object")
+	}
+
+	// The members are collected first and handed over after the whole body has
+	// passed every check below, so that member never runs for a body that is
+	// refused.
+	var members []struct {
+		key string
+		raw json.RawMessage
+	}
+	for dec.More() {
+		keyToken, err := dec.Token()
+		if err != nil {
+			return notJSON()
+		}
+		// After More, the next token of an object is a key, and a key is a
+		// string: Token reports anything else as an error, returned above.
+		key, _ := keyToken.(string)
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return notJSON()
+		}
+		members = append(members, struct {
+			key string
+			raw json.RawMessage
+		}{key, raw})
+	}
+	if _, err := dec.Token(); err != nil { // the closing brace
+		return notJSON()
+	}
+	// Decode stops after the first value, so `{} {}` and `{} x` would be read
+	// as `{}`: whatever follows the object, bar white space, is refused.
+	if _, err := dec.Token(); err != io.EOF {
+		return badRequest("request body has data after the JSON object")
+	}
+
+	// A lone surrogate written as an escape (a high one not followed by a low
+	// one, or a low one alone) is not an invalid byte, so the check above does
+	// not see it, and encoding/json turns it into U+FFFD as well. The body is
+	// one valid object by now, so a backslash is always inside a string and
+	// starts an escape, and a \u has four hexadecimal digits after it.
+	for i := 0; i < len(body); i++ {
+		if body[i] != '\\' {
+			continue
+		}
+		i++ // the escaped byte, which may itself be a backslash
+		if body[i] != 'u' {
+			continue
+		}
+		unit, _ := strconv.ParseUint(string(body[i+1:i+5]), 16, 16)
+		i += 4
+		switch {
+		case unit >= 0xD800 && unit <= 0xDBFF:
+			// A high surrogate is followed by \u and a low one, or it is lone.
+			var low uint64
+			if body[i+1] == '\\' && body[i+2] == 'u' {
+				low, _ = strconv.ParseUint(string(body[i+3:i+7]), 16, 16)
+			}
+			if low < 0xDC00 || low > 0xDFFF {
+				return badRequest("request body is not valid UTF-8")
+			}
+			i += 6
+		case unit >= 0xDC00 && unit <= 0xDFFF:
+			return badRequest("request body is not valid UTF-8")
+		}
+	}
+
+	// Only the first of two equal keys is handed over; the repetition replaces
+	// whatever reason the first got, so that what a client reads does not
+	// depend on which came first. Every refusal is gathered, in one answer.
+	var fields map[string]string
+	seen := make(map[string]bool)
+	for _, m := range members {
+		reason := "repeated"
+		if !seen[m.key] {
+			reason = member(m.key, m.raw)
+		}
+		seen[m.key] = true
+		if reason != "" {
+			if fields == nil {
+				fields = make(map[string]string)
+			}
+			fields[m.key] = reason
+		}
+	}
+	if fields != nil {
+		return &apiError{
+			status:  http.StatusBadRequest,
+			code:    "bad_request",
+			message: "invalid request body members",
+			fields:  fields,
+		}
+	}
+	return nil
+}
 {{- end -}}
