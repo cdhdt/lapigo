@@ -1,0 +1,4 @@
+lapigo.yaml:5:40: default "1e131072" is out of range for decimal field "price"
+   5 |       price: { type: decimal, default: 1e131072 }
+     |                                        ^^^^^^^^
+   numeric holds at most 131072 digits before the decimal point and 16383 after it

@@ -1,0 +1,4 @@
+lapigo.yaml:5:41: default "2026-12-12T10:00:00" is not a valid timestamp for field "seen"
+   5 |       seen: { type: timestamp, default: "2026-12-12T10:00:00" }
+     |                                         ^^^^^^^^^^^^^^^^^^^^^
+   a timestamp default is RFC 3339 with an explicit offset, a year from 0001 to 9999 and at most six fractional digits, e.g. `2026-12-12T10:00:00Z`; use `default: now` for the time of the insert

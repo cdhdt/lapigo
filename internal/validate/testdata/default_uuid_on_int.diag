@@ -1,0 +1,4 @@
+lapigo.yaml:5:36: field "quota" has type "int", which cannot take `default: uuid`
+   5 |       quota: { type: int, default: uuid }
+     |                                    ^^^^
+   `default: uuid` generates a uuid as text; give the field type `uuid`, `string` or `text`, or write a literal default

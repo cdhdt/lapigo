@@ -1,0 +1,4 @@
+lapigo.yaml:5:36: default "1.5" is not a valid int for field "quota"
+   5 |       quota: { type: int, default: 1.5 }
+     |                                    ^^^
+   an int default is a whole number in decimal digits, e.g. `default: 5`

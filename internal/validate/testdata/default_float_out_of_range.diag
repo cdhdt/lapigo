@@ -1,0 +1,4 @@
+lapigo.yaml:5:38: default "1e400" is out of range for float field "ratio"
+   5 |       ratio: { type: float, default: 1e400 }
+     |                                      ^^^^^
+   float is a double precision number: magnitudes from about 5e-324 to 1.8e308

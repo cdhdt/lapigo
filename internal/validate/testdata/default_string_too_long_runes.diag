@@ -1,0 +1,4 @@
+lapigo.yaml:5:46: default "éééé" has 4 characters, more than the max of 3 for field "code"
+   5 |       code: { type: string, max: 3, default: "éééé" }
+     |                                              ^^^^^^
+   the column is varchar(3) and refuses a longer value; shorten the default or raise `max`

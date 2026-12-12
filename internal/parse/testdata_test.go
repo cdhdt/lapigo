@@ -25,6 +25,9 @@ func stripPositions(s *ir.Schema) {
 		e.NameSpan, e.TableSpan = source.Span{}, source.Span{}
 		for _, f := range e.Fields {
 			f.Name.Pos, f.Name.End = source.Pos{}, source.Pos{}
+			if f.Default != nil {
+				f.Default.Span = source.Span{}
+			}
 			for i := range f.EnumValues {
 				f.EnumValues[i].Name.Pos, f.EnumValues[i].Name.End = source.Pos{}, source.Pos{}
 			}
