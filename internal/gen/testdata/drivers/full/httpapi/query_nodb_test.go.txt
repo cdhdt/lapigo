@@ -1,0 +1,292 @@
+package httpapi
+
+// This file is not Go source in this repository: it is a driver
+// TestGeneratedHTTPAPI_NoDB copies, as query_nodb_test.go, into the httpapi
+// package of the generated module (see helpers_test.go.txt). It tests query.go:
+// the structure of the raw query string, `limit`, and the bound on `after`
+// (spec §6.8, §6.9.4, §7.4; step 8 plan, task 4).
+//
+// A parser here answers with an *apiError; the envelope that carries it to a
+// client is respondError's, written by the core concern and tested there.
+// What is asserted is the whole error value: status, code, message and the
+// fields it names, each compared to a literal.
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+
+	"__MODULE__/internal/gen/store"
+)
+
+// queryRequest is a request whose raw query is exactly q, as a client could
+// send it: no encoding, no normalisation.
+func queryRequest(q string) *http.Request {
+	return httptest.NewRequest("GET", "/x?"+q, nil)
+}
+
+// invalidQueryString is the one error a raw query that does not parse gets.
+var invalidQueryString = &apiError{status: 400, code: "bad_request", message: "invalid query string"}
+
+// invalidQueryParameters is the error for a query that parses and is refused
+// parameter by parameter, naming each in fields.
+func invalidQueryParameters(fields map[string]string) *apiError {
+	return &apiError{status: 400, code: "bad_request", message: "invalid query parameters", fields: fields}
+}
+
+// TestParseQuery_RawQueryErrors: a query string net/url cannot parse is a 400
+// with no fields, even when the parameters it would have named are allowed.
+// the Query method of r.URL drops such a query silently and returns an empty map, which
+// would let `?a=1;b=2` through as "no parameters"; parseQuery reads the raw
+// query itself and never uses it.
+func TestParseQuery_RawQueryErrors(t *testing.T) {
+	for _, q := range []string{"a=1;b=2", "%zz=1", "status=draft;limit=5", "status=%zz", "%"} {
+		t.Run(q, func(t *testing.T) {
+			got, err := parseQuery(queryRequest(q), "a", "b", "status", "limit")
+			if !reflect.DeepEqual(err, error(invalidQueryString)) {
+				t.Errorf("error = %#v, want %#v", err, invalidQueryString)
+			}
+			if got != nil {
+				t.Errorf("parameters = %#v, want nil", got)
+			}
+		})
+	}
+}
+
+// TestParseQuery_Structure: the parameters of a query that is well formed, and
+// the 400 for one that is not -- an unknown name, a repeated one, an empty
+// value -- with every fault of the query reported together.
+func TestParseQuery_Structure(t *testing.T) {
+	allowed := []string{"status", "author_id", "limit", "after"}
+	cases := []struct {
+		name    string
+		query   string
+		want    map[string]string
+		wantErr *apiError
+	}{
+		{name: "no query", query: "", want: map[string]string{}},
+		{name: "one parameter", query: "status=draft", want: map[string]string{"status": "draft"}},
+		{name: "every allowed parameter", query: "status=draft&author_id=9&limit=5&after=abc",
+			want: map[string]string{"status": "draft", "author_id": "9", "limit": "5", "after": "abc"}},
+		{name: "percent-encoded name", query: "st%61tus=draft", want: map[string]string{"status": "draft"}},
+		{name: "encoded plus", query: "status=a%2Bb", want: map[string]string{"status": "a+b"}},
+		{name: "a plus is a space", query: "status=a+b", want: map[string]string{"status": "a b"}},
+		{name: "the values are not judged here", query: "status=%00%FF&limit=abc",
+			want: map[string]string{"status": "\x00\xff", "limit": "abc"}},
+		{name: "unknown parameter", query: "utm_source=x",
+			wantErr: invalidQueryParameters(map[string]string{"utm_source": "unknown parameter"})},
+		{name: "names are case sensitive", query: "LIMIT=5",
+			wantErr: invalidQueryParameters(map[string]string{"LIMIT": "unknown parameter"})},
+		{name: "empty name", query: "=x",
+			wantErr: invalidQueryParameters(map[string]string{"": "unknown parameter"})},
+		{name: "a name that is not UTF-8", query: "%FF=1",
+			wantErr: invalidQueryParameters(map[string]string{"\xff": "unknown parameter"})},
+		{name: "known beside unknown", query: "status=draft&utm_source=x",
+			wantErr: invalidQueryParameters(map[string]string{"utm_source": "unknown parameter"})},
+		{name: "repeated", query: "status=draft&status=published",
+			wantErr: invalidQueryParameters(map[string]string{"status": "repeated"})},
+		{name: "repeated with the same value", query: "limit=5&limit=5",
+			wantErr: invalidQueryParameters(map[string]string{"limit": "repeated"})},
+		{name: "empty value", query: "status=",
+			wantErr: invalidQueryParameters(map[string]string{"status": "empty"})},
+		{name: "no equals sign", query: "status",
+			wantErr: invalidQueryParameters(map[string]string{"status": "empty"})},
+		{name: "repeated and empty is repeated", query: "status=&status=",
+			wantErr: invalidQueryParameters(map[string]string{"status": "repeated"})},
+		{name: "unknown and repeated is unknown", query: "utm=a&utm=b",
+			wantErr: invalidQueryParameters(map[string]string{"utm": "unknown parameter"})},
+		{name: "every fault at once", query: "utm=1&status=a&status=b&limit=&after=ok",
+			wantErr: invalidQueryParameters(map[string]string{
+				"utm": "unknown parameter", "status": "repeated", "limit": "empty",
+			})},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := parseQuery(queryRequest(c.query), allowed...)
+			if c.wantErr != nil {
+				if !reflect.DeepEqual(err, error(c.wantErr)) {
+					t.Errorf("error = %#v, want %#v", err, c.wantErr)
+				}
+				if got != nil {
+					t.Errorf("parameters = %#v, want nil beside an error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("error = %#v, want nil", err)
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("parameters = %#v, want %#v", got, c.want)
+			}
+		})
+	}
+}
+
+// TestParseQuery_NothingAllowed: with no allowed name every parameter is
+// unknown, which is what the endpoints other than list rely on.
+func TestParseQuery_NothingAllowed(t *testing.T) {
+	_, err := parseQuery(queryRequest("limit=5"))
+	want := invalidQueryParameters(map[string]string{"limit": "unknown parameter"})
+	if !reflect.DeepEqual(err, error(want)) {
+		t.Errorf("error = %#v, want %#v", err, want)
+	}
+}
+
+// TestBadQuery: the error a handler answers with when the values of a query
+// that parsed are refused, one entry per parameter.
+func TestBadQuery(t *testing.T) {
+	got := badQuery(map[string]string{"limit": "must be an integer from 1 to 100", "status": "must be one of: draft, published"})
+	want := &apiError{
+		status: 400, code: "bad_request", message: "invalid query parameters",
+		fields: map[string]string{"limit": "must be an integer from 1 to 100", "status": "must be one of: draft, published"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("badQuery = %#v, want %#v", got, want)
+	}
+}
+
+// TestRequireNoQuery: an endpoint that takes no parameter refuses any, the
+// pagination names included (spec §6.7: an unknown query parameter is a 400).
+func TestRequireNoQuery(t *testing.T) {
+	cases := []struct {
+		name    string
+		target  string
+		wantErr *apiError
+	}{
+		{"no query", "/x", nil},
+		{"a bare question mark", "/x?", nil},
+		{"a parameter", "/x?x=1", invalidQueryParameters(map[string]string{"x": "unknown parameter"})},
+		{"a name alone", "/x?a", invalidQueryParameters(map[string]string{"a": "unknown parameter"})},
+		{"limit is not special here", "/x?limit=5", invalidQueryParameters(map[string]string{"limit": "unknown parameter"})},
+		{"an unparseable query", "/x?;", invalidQueryString},
+		{"an unparseable escape", "/x?%zz=1", invalidQueryString},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := requireNoQuery(httptest.NewRequest("GET", c.target, nil))
+			if c.wantErr == nil {
+				// A typed nil would be a non-nil error: compare to the
+				// interface's own nil, not to a nil *apiError.
+				if err != nil {
+					t.Errorf("error = %#v, want nil", err)
+				}
+				return
+			}
+			if !reflect.DeepEqual(err, error(c.wantErr)) {
+				t.Errorf("error = %#v, want %#v", err, c.wantErr)
+			}
+		})
+	}
+}
+
+// TestParseLimit: 1 to 100, a base-ten integer spelled with digits alone. A
+// value outside the range is refused, not clamped (spec §6.8): the reason is
+// the same for every refusal, and the value returned with it is 0.
+func TestParseLimit(t *testing.T) {
+	const reason = "must be an integer from 1 to 100"
+	cases := []struct {
+		raw  string
+		want int
+		why  string
+	}{
+		{"1", 1, ""},
+		{"20", 20, ""},
+		{"100", 100, ""},
+		{"007", 7, ""},
+		{"0000000000000000000000000050", 50, ""},
+		{"0", 0, reason},
+		{"00", 0, reason},
+		{"101", 0, reason},
+		{"0101", 0, reason},
+		{"1000", 0, reason},
+		{"-1", 0, reason},
+		{"-0", 0, reason},
+		{"+5", 0, reason},
+		{"5+", 0, reason},
+		{"5a", 0, reason},
+		{"5/", 0, reason},
+		{"5:", 0, reason},
+		{"/", 0, reason},
+		{":", 0, reason},
+		{"abc", 0, reason},
+		{"1.5", 0, reason},
+		{"1e2", 0, reason},
+		{"0x10", 0, reason},
+		{"1_0", 0, reason},
+		{" 5", 0, reason},
+		{"5 ", 0, reason},
+		{"5\n", 0, reason},
+		{"٣", 0, reason},
+		{"", 0, reason},
+		{"99999999999999999999999999999999999999", 0, reason},
+		{"4294967297", 0, reason},
+		{"9223372036854775809", 0, reason},
+	}
+	for _, c := range cases {
+		t.Run(c.raw, func(t *testing.T) {
+			got, why := parseLimit(c.raw)
+			if got != c.want || why != c.why {
+				t.Errorf("parseLimit(%q) = (%d, %q), want (%d, %q)", c.raw, got, why, c.want, c.why)
+			}
+		})
+	}
+}
+
+// TestParseLimit_MatchesTheStore: parseLimit does not import the store, so
+// nothing in the compiler ties its bound to the store's. The generator writes
+// both from one constant; this is what shows they still agree. A request the
+// handler lets through at the bound must not be refused by List, and one past
+// it must be refused here before List is reached.
+func TestParseLimit_MatchesTheStore(t *testing.T) {
+	if store.MaxLimit != 100 {
+		t.Fatalf("store.MaxLimit = %d, want 100", store.MaxLimit)
+	}
+	if got, why := parseLimit("100"); got != 100 || why != "" {
+		t.Errorf("parseLimit(\"100\") = (%d, %q), want (100, \"\")", got, why)
+	}
+	if got, why := parseLimit("101"); got != 0 || why != "must be an integer from 1 to 100" {
+		t.Errorf("parseLimit(\"101\") = (%d, %q), want (0, the reason)", got, why)
+	}
+}
+
+// TestCheckCursor: an `after` of up to 32 KiB is let through to the decoder,
+// longer is refused before any decoding. The length is counted in bytes, which
+// is what the request carried.
+func TestCheckCursor(t *testing.T) {
+	if maxCursorLength != 32768 {
+		t.Fatalf("maxCursorLength = %d, want 32768", maxCursorLength)
+	}
+	refused := &apiError{
+		status: 400, code: "invalid_cursor", message: "invalid cursor",
+		fields: map[string]string{"after": "not a cursor this list issued"},
+	}
+	cases := []struct {
+		name    string
+		after   string
+		wantErr *apiError
+	}{
+		{"empty", "", nil},
+		{"short", "eyJ2IjoxfQ", nil},
+		{"at the bound", strings.Repeat("a", 32768), nil},
+		{"one byte past", strings.Repeat("a", 32769), refused},
+		{"far past", strings.Repeat("a", 1<<20), refused},
+		{"two-byte runes at the bound", strings.Repeat("é", 16384), nil},
+		{"two-byte runes one byte past", strings.Repeat("é", 16384) + "a", refused},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := checkCursor(c.after)
+			if c.wantErr == nil {
+				if err != nil {
+					t.Errorf("error = %#v, want nil", err)
+				}
+				return
+			}
+			if !reflect.DeepEqual(err, error(c.wantErr)) {
+				t.Errorf("error = %#v, want %#v", err, c.wantErr)
+			}
+		})
+	}
+}
