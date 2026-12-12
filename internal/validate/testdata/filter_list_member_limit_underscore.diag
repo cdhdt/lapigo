@@ -1,0 +1,4 @@
+lapigo.yaml:7:15: filter "limit_" would be member "Limit" of list query type "ThingListQuery", which is the page size
+   7 |     filters: [limit_]
+     |               ^^^^^^
+   ThingListQuery's own members are Limit (the page size) and After (the page cursor); rename the field so its Go name is neither, or remove `limit_` from `filters` (spec §5.6)

@@ -240,7 +240,7 @@ func TestFixedDeclarations_ReturnsACopy(t *testing.T) {
 		t.Errorf("FixedDeclarations(model) = %q, %q after a caller edited its result; the table must be unaffected", gotIdents, gotFiles)
 	}
 	if i, f := FixedDeclarations("store"); i != nil || f != nil {
-		t.Errorf("FixedDeclarations(store) = %q, %q, want nil, nil: store has no row yet", i, f)
+		t.Errorf("FixedDeclarations(store) = %q, %q, want nil, nil: every fixed name of store is conditional (storenames.go)", i, f)
 	}
 }
 
@@ -396,7 +396,10 @@ func TestConditionalFixedIdents_AreNilWithoutTheirCondition(t *testing.T) {
 	if got := ConditionalFixedIdents("hooks", jsonEntitySchema("X", nil, ir.EndpointCreate)); got != nil {
 		t.Errorf("ConditionalFixedIdents(hooks, json on create) = %q, want nil: hooks declares no helper", got)
 	}
-	if got := ConditionalFixedIdents("store", jsonEntitySchema("X", nil, ir.EndpointCreate)); got != nil {
-		t.Errorf("ConditionalFixedIdents(store, ...) = %q, want nil: store has no row", got)
+	if got := ConditionalFixedIdents("store", &ir.Schema{}); got != nil {
+		t.Errorf("ConditionalFixedIdents(store, no entity) = %q, want nil: the store renders nothing for an empty schema", got)
+	}
+	if got := ConditionalFixedIdents("httpapi", jsonEntitySchema("X", nil, ir.EndpointCreate)); got != nil {
+		t.Errorf("ConditionalFixedIdents(httpapi, ...) = %q, want nil: httpapi has no row", got)
 	}
 }

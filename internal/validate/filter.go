@@ -59,6 +59,92 @@ func validateFilters(e *ir.Entity, file string, diags *diag.Diagnostics) {
 	}
 }
 
+// ListQueryMember is one member of an entity's generated <E>ListQuery that the
+// query has of its own, whatever the schema filters on, and what it is for.
+type ListQueryMember struct {
+	// Name is the Go identifier of the struct member.
+	Name string
+	// Role says what the member is, in the words of the diagnostic and of
+	// internal/gen's own refusal: "the page size".
+	Role string
+}
+
+// listQueryFixedMembers is what the store's list template declares on every
+// <E>ListQuery besides one pointer per filter (templates/store_list.tmpl). A
+// filter is a member named after its field's Go name, so a filter whose Go
+// name is one of these would declare the member twice.
+//
+// It is a table here, not read off the template, because this package cannot
+// see the templates; the link is a test, as for every other fixed set of §5.6:
+// internal/gen's TestListQueryFixedMembers_EqualWhatTheTemplateRenders renders
+// the fixture matrix, reads the members of every <E>ListQuery that is not a
+// filter back out of the output, and fails when this table and that output
+// differ in either direction, and
+// TestGenerate_RefusesAFilterNamedAfterAListQueryMember holds Generate's own
+// (position-less) refusal to the same table.
+var listQueryFixedMembers = []ListQueryMember{
+	{Name: "Limit", Role: "the page size"},
+	{Name: "After", Role: "the page cursor"},
+}
+
+// ListQueryFixedMembers returns a copy of the members every <E>ListQuery has of
+// its own, in declaration order. Exported for internal/gen's tests, which hold
+// the table to the template and to Generate.
+func ListQueryFixedMembers() []ListQueryMember {
+	return append([]ListQueryMember(nil), listQueryFixedMembers...)
+}
+
+// validateFilterListQueryMembers reports issue #115: a filter of an entity that
+// lists is a member of its <E>ListQuery named after the field's Go name
+// (`limit_`, `Limit` and `lImit` are all `Limit`), and Limit and After are the
+// members the query already has. Without this, only Generate refused it, late
+// and without a position.
+//
+// An entity with no `list` has no ListQuery and nothing to collide in: its
+// filters are legal whatever they are called. A filter whose wire name is
+// already reserved for pagination (validateFilterReservedNames) is not
+// reported a second time: `limit` is Limit, and the one rename that fixes the
+// wire name fixes the member too.
+//
+// Like validateFilterReservedNames, the diagnostic blames Filter.Span, the
+// `filters:` entry.
+func validateFilterListQueryMembers(e *ir.Entity, file string, diags *diag.Diagnostics) {
+	if !e.HasList() {
+		return
+	}
+	query := e.GoName + "ListQuery"
+	for _, filt := range e.Filters {
+		f := filt.Field
+		if ir.IsReservedQueryParam(f.Column) {
+			continue
+		}
+		for _, m := range listQueryFixedMembers {
+			if f.GoName != m.Name {
+				continue
+			}
+			diags.Add(diag.Diagnostic{
+				Severity:  diag.Error,
+				File:      file,
+				Pos:       filt.Span.Start,
+				EndColumn: filt.Span.End.Column,
+				Message:   fmt.Sprintf("filter %q would be member %q of list query type %q, which is %s", f.Name.Value, m.Name, query, m.Role),
+				Hint: fmt.Sprintf("%s's own members are %s; rename the field so its Go name is neither, or remove `%s` from `filters` (spec §5.6)",
+					query, listQueryMemberWords(), f.Name.Value),
+			})
+		}
+	}
+}
+
+// listQueryMemberWords renders listQueryFixedMembers for a hint: "Limit (the
+// page size) and After (the page cursor)".
+func listQueryMemberWords() string {
+	words := make([]string, len(listQueryFixedMembers))
+	for i, m := range listQueryFixedMembers {
+		words[i] = fmt.Sprintf("%s (%s)", m.Name, m.Role)
+	}
+	return strings.Join(words, " and ")
+}
+
 // validateFilterReservedNames reports spec §6.9.4: a filter whose wire name
 // -- Field.Column, per §6.9.2's "one vocabulary, used everywhere a field is
 // named on the wire" -- is "limit" or "after" would be shadowed by

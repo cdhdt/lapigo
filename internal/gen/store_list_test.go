@@ -1,6 +1,7 @@
 package gen
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -11,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/cdhdt/lapigo/internal/validate"
 )
 
 // wantListImports is the exact import set the plan must carry for each store
@@ -400,20 +403,32 @@ func TestStoreList_NoUserTextInStatement(t *testing.T) {
 	}
 }
 
-// TestStoreList_FilterNamedLikeAPaginationMember pins the refusal of a filter
-// whose Go member name is Limit or After. The validator accepts such a schema
-// -- it compares the wire name with the reserved ones, case-sensitively, and
-// the Go name is cased -- and the query type would then declare the member
-// twice, in a file that does not compile.
+// TestStoreList_FilterNamedLikeAPaginationMember pins Generate's own refusal
+// of a filter whose Go member name is Limit or After. The validator rejects
+// such a schema since issue #115 (internal/validate's
+// validateFilterListQueryMembers), so the schemas here are parsed without it:
+// the subject is the second line of defence, for a caller that reaches
+// Generate without validating, and the query type it would otherwise produce
+// declares the member twice, in a file that does not compile.
+//
+// The members come from validate.ListQueryFixedMembers, the table the
+// validator reads, so a member added to it without the matching case in
+// planStoreListEntity fails here. "Limit" and "After" are kept as literal
+// cases as well: a table that lost one would otherwise shrink the loop in
+// silence.
 func TestStoreList_FilterNamedLikeAPaginationMember(t *testing.T) {
 	cases := []struct{ field, want string }{
 		{"Limit", `store list: gen: entity "thing": filter "Limit" would be ThingListQuery's member Limit, which is the page size`},
 		{"limit_", `store list: gen: entity "thing": filter "limit_" would be ThingListQuery's member Limit, which is the page size`},
 		{"After", `store list: gen: entity "thing": filter "After" would be ThingListQuery's member After, which is the page cursor`},
 	}
+	for _, m := range validate.ListQueryFixedMembers() {
+		want := fmt.Sprintf(`store list: gen: entity "thing": filter %q would be ThingListQuery's member %s, which is %s`, m.Name, m.Name, m.Role)
+		cases = append(cases, struct{ field, want string }{m.Name, want})
+	}
 	for _, c := range cases {
 		t.Run(c.field, func(t *testing.T) {
-			s := loadSchemaFromYAML(t, "entities:\n"+
+			s := parseUnvalidated(t, "entities:\n"+
 				"  thing:\n"+
 				"    fields:\n"+
 				"      id: { type: uuid, pk: true }\n"+
@@ -432,6 +447,62 @@ func TestStoreList_FilterNamedLikeAPaginationMember(t *testing.T) {
 				t.Errorf("Generate returned files alongside its error")
 			}
 		})
+	}
+}
+
+// TestListQueryFixedMembers_EqualWhatTheTemplateRenders is the link issue #115
+// asks for between the list of members every <E>ListQuery has of its own
+// (internal/validate's table, which the validator compares each filter's Go
+// name with) and the template: for every entity of the fixture matrix that
+// lists, the members of the rendered query type are one per filter, in
+// declaration order, then exactly the table's, in order, and nothing else.
+//
+// A member added to templates/store_list.tmpl without a row in the table fails
+// here, and so does a row the template does not declare -- the two ways the
+// validator and the generator could stop agreeing about which filter names are
+// free.
+func TestListQueryFixedMembers_EqualWhatTheTemplateRenders(t *testing.T) {
+	var want []string
+	for _, m := range validate.ListQueryFixedMembers() {
+		want = append(want, m.Name)
+	}
+	if !reflect.DeepEqual(want, []string{"Limit", "After"}) {
+		t.Fatalf("validate.ListQueryFixedMembers names %v, want [Limit After]: update this literal with the table, deliberately", want)
+	}
+
+	checked := 0
+	for _, name := range goldenCases {
+		schema := loadFixture(t, name)
+		files, err := Generate(schema, testModulePath)
+		if err != nil {
+			t.Fatalf("Generate %s: %v", name, err)
+		}
+		for _, e := range schema.Entities {
+			if !e.HasList() {
+				continue
+			}
+			path := genRoot + "/" + packageStore + "/" + e.Name + "_list.go"
+			src, ok := files[path]
+			if !ok {
+				t.Fatalf("fixture %s: no %s for the listing entity %s", name, path, e.Name)
+			}
+			var members []string
+			for _, m := range structMembers(t, parsedStoreFile(t, string(src)), e.GoName+"ListQuery") {
+				members = append(members, strings.SplitN(m, " ", 2)[0])
+			}
+			var wantMembers []string
+			for _, f := range e.Filters {
+				wantMembers = append(wantMembers, f.Field.GoName)
+			}
+			wantMembers = append(wantMembers, want...)
+			if !reflect.DeepEqual(members, wantMembers) {
+				t.Errorf("fixture %s, %sListQuery: members = %v, want one per filter then %v: %v", name, e.GoName, members, want, wantMembers)
+			}
+			checked++
+		}
+	}
+	if checked < 5 {
+		t.Fatalf("only %d listing entities checked: the fixture matrix lost its listing entities", checked)
 	}
 }
 

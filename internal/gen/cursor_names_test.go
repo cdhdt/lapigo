@@ -218,6 +218,11 @@ var nameTokens = []string{
 	"A", "ID", "1", "Article", "Cursor", "Keys", "Encode", "Decode", "Decoded",
 	"Fingerprint", "Envelope", "Format", "Version", "Err", "Invalid", "Scan",
 	"Store", "List", "Query", "Noop", "Hooks", "Position",
+	// The words the store's other fixed names are made of (store.go, sql.go,
+	// write.go, list.go, uuid.go): DB, ErrNotFound, queryTimeout, sqlBuilder,
+	// ErrConflict, mapWriteError, DefaultLimit, newUUID...
+	"DB", "Default", "Limit", "Max", "Map", "Write", "Error", "Not", "Found",
+	"New", "UUID", "Sql", "Builder", "Conflict", "Timeout", "Time", "Value",
 }
 
 // hostileGoNames returns every join of up to three nameTokens, each of which

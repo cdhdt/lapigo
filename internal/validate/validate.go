@@ -53,6 +53,7 @@ func Validate(schema *ir.Schema, file string) diag.Diagnostics {
 		validateSort(e, file, &diags)
 		validateFilters(e, file, &diags)
 		validateFilterReservedNames(e, file, &diags)
+		validateFilterListQueryMembers(e, file, &diags)
 		validateIndexes(e, file, &diags)
 		validateRelations(e, file, &diags)
 		validateEntityStructNames(e, file, &diags)
@@ -60,6 +61,7 @@ func Validate(schema *ir.Schema, file string) diag.Diagnostics {
 	}
 	validatePackageNames(schema, file, &diags)
 	validateHooksNames(schema, file, &diags)
+	validateStoreNames(schema, file, &diags)
 	validateEntityFileNames(schema, file, &diags)
 	validateFixedNames(schema, file, &diags)
 	return diags
