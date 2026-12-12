@@ -854,8 +854,11 @@ purpose: `internal/validate`'s `reservedMethodNames` is a list of *method* names
 types), so a table that predicted only types would leave §10's debt exactly
 where it was. Unexported names are in the set for the opposite reason — a
 generated `scanArticle` row helper is a real declaration and its drift is real
-drift — and including them costs the collision check nothing, since a
-schema-derived name is always export-cased and can never equal one.
+drift. Nothing about casing keeps a schema-derived name from equalling a fixed
+one: `store`'s cursor codec derives unexported names from the schema, and the
+first scheme for them (`<e>Cursor`, `encode<E>Cursor`) collided with the fixed
+`encodeCursor` for an entity named `encode`. What does is the construction
+described under the table's `store` rows below.
 
 For every entity with Go name `E`, and every enum field of that entity with Go
 name `F`, **conditioned on that entity's endpoint set** (§6.2's escape hatch 4
@@ -864,7 +867,7 @@ means the set is not fixed):
 | Package | Always | Only when |
 |---|---|---|
 | `model` | `E`, `EF`, one `EF<Value>` per enum member | `ECreateInput` (step 6) and `ECreateInput.Validate` (step 7) — `HasCreate()`; `EUpdateInput` (step 6) and `EUpdateInput.Validate` (step 7) — `HasUpdate()` |
-| `store` | `EStore`, `scanE` | `EListQuery` and `EStore.List` — `HasList()`; `EStore.Get` — `HasGet()`; `EStore.Create` — `HasCreate()`; `EStore.Update` — `HasUpdate()`; `EStore.Delete` — `HasDelete()` |
+| `store` | `EStore`, `scanE` | `fingerprintECursor`, `keysECursor`, `decodedECursor`, `encodeECursor`, `decodeECursor` — `HasList()` (the cursor codec, step 7, landed); `EListQuery` and `EStore.List` — `HasList()`; `EStore.Get` — `HasGet()`; `EStore.Create` — `HasCreate()`; `EStore.Update` — `HasUpdate()`; `EStore.Delete` — `HasDelete()` |
 | `hooks` | — | `EHooks`, `NoopEHooks`, and one method trio per generated write operation — `HasCreate()`, `HasUpdate()`, `HasDelete()` respectively |
 | `httpapi` | lands with step 8 | — |
 
@@ -885,7 +888,7 @@ and every package has one:
 | Package | Fixed |
 |---|---|
 | `model` | `Optional[T]` and its methods (§6.5) |
-| `store` | the cursor encoder, decoder and decode-error type (§7.4) |
+| `store` | the cursor codec (§7.4), emitted only when some entity declares `list`: `ErrInvalidCursor`, `cursorEnvelope`, `cursorFormatVersion`, `encodeCursor`, `decodeCursorKeys` |
 | `hooks` | `Error`, its `Error` method, `NewValidationError` (§6.4) |
 | `httpapi` | the router constructor (§6.2), the request-id middleware (§6.9.6), `respondError` (§6.7) |
 
@@ -893,6 +896,33 @@ Those names are part of the same comparison, both as identifiers a
 schema-derived name may not collide with and as declarations the equality test
 must predict — a per-entity table alone would fail direction 1 on the first
 package-level helper anyone writes.
+
+**`store`'s derived cursor names collide with nothing, by construction rather
+than by check.** The validator compares entities and enums, and it cannot see
+`store` identifiers at all, so the guarantee has to live in how the names are
+built. Each of the five is `prefix + E + "Cursor"`, where the prefix is one of
+`fingerprint`, `keys`, `decoded`, `encode`, `decode` — a non-empty run of
+lower-case letters — and `E` is the entity's Go name. That is sufficient for
+every pair of identifiers the schema grammar admits (`^[A-Za-z_][A-Za-z0-9_]*$`,
+then `goName`):
+
+1. A Go name is never empty, holds only ASCII letters and digits (the
+   conversion drops every underscore), and never begins with a lower-case
+   letter.
+2. So the leading run of lower-case letters in a derived name is exactly its
+   prefix, which identifies the family: two families never meet.
+3. Stripping the prefix and the `Cursor` suffix returns `E` exactly: within a
+   family two entities never meet, and `article` and `encode_article` yield
+   `encodeArticleCursor` and `encodeEncodeArticleCursor`.
+4. A fixed name is not of that form — its leading lower-case run is not a
+   family prefix, or its middle is empty (`encodeCursor`), and a Go name is not
+   empty. The store type's own names are out of reach too: `EStore` and
+   `EListQuery` begin upper-case, and `scanE`'s prefix is not one of the five.
+
+`TestCursorNames_AreInjective` runs the claim over every join of up to three
+words an entity could be named with, and its premises have tests of their own
+(`TestGoNameShape_HoldsForEveryIdentifier`, `TestCursorFamilyPrefixes_*`,
+`TestCursorFixedNames_CannotBeDerived`).
 
 **A package whose templates do not exist yet is listed as pending, and
 contributes no fixture to the matrix until it does.** `store` lands at step 7 and

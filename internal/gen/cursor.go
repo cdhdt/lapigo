@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"unicode"
 
 	"github.com/cdhdt/lapigo/internal/ir"
 )
@@ -150,6 +149,94 @@ func cursorFingerprint(e *ir.Entity) string {
 	return hex.EncodeToString(sum[:cursorFingerprintBytes])
 }
 
+// cursorNameSuffix ends every name the cursor codec derives from an entity.
+const cursorNameSuffix = "Cursor"
+
+// cursorFixedNames are the package-level names store/cursor.go declares
+// whatever the schema says. Spec §5.6's store "fixed" row, as code.
+//
+// None of them can be produced by cursorIdents, and
+// TestCursorFixedNames_CannotBeDerived is what keeps that true when one is
+// added: a fixed name that is prefix + <a Go name> + "Cursor" is a name some
+// entity redeclares. encodeCursor is the case that looks like one and is not,
+// because its middle is empty and a Go name is never empty.
+var cursorFixedNames = []string{
+	"ErrInvalidCursor",
+	"cursorEnvelope",
+	"cursorFormatVersion",
+	"decodeCursorKeys",
+	"encodeCursor",
+}
+
+// cursorIdentSet is the five package-level identifiers the cursor codec
+// declares for one listing entity.
+type cursorIdentSet struct {
+	// Fingerprint is the constant pinning the query shape.
+	Fingerprint string
+	// Keys is the wire struct of the cursor's `k` member.
+	Keys string
+	// Decoded is the type decodeXCursor returns.
+	Decoded string
+	// Encode is the encoder function.
+	Encode string
+	// Decode is the decoder function.
+	Decode string
+}
+
+// cursorFamilyPrefixes returns the prefixes of cursorIdents's five families.
+// Every one is a non-empty run of [a-z] -- TestCursorFamilyPrefixes_AreLowerCaseWords
+// pins it, because the proof below needs it -- and none is "scan", the prefix
+// of the store type's own row helper (spec §5.6).
+func cursorFamilyPrefixes() []string {
+	return []string{"fingerprint", "keys", "decoded", "encode", "decode"}
+}
+
+// cursorIdents builds every identifier the cursor codec declares for an
+// entity whose Go name is goName, and is the ONLY place that spells them.
+//
+// Each is prefix + goName + "Cursor": `decodeArticleCursor`,
+// `keysArticleCursor`. One form for every derived name, with the prefix
+// naming the family and the suffix the same everywhere, and the form is what
+// makes the collisions of review finding 1 (PR #64) impossible -- not
+// unlikely, impossible, for any pair of identifiers the schema grammar
+// admits. The argument, in four steps:
+//
+//  1. A Go name is never empty and its first character is never a lower-case
+//     letter: it is a join of segments each of which goName capitalises (or
+//     opens with a digit). TestGoNameShape_HoldsForEveryIdentifier checks that
+//     against the real parser.
+//  2. Every family prefix is a run of [a-z] (cursorFamilyPrefixes). So the
+//     leading run of lower-case letters in a derived name is exactly its
+//     prefix -- the first character after it is the Go name's, which is not
+//     one -- and the prefix identifies the family.
+//  3. Within a family, the name is the prefix, then the Go name, then a fixed
+//     suffix. Strip the prefix and the suffix and the Go name is what is left:
+//     two entities cannot collide, and neither can an entity named
+//     `encode_article` with one named `article`. The first scheme failed here
+//     because its suffix-only forms let one entity's Go name absorb another
+//     family's prefix.
+//  4. A fixed name (cursorFixedNames) is not of that form: its leading
+//     lower-case run is not a family prefix, or its middle is not a Go name
+//     (encodeCursor's is empty). TestCursorFixedNames_CannotBeDerived checks
+//     that for the list. The store's other schema-derived names -- EStore,
+//     EListQuery (exported) and scanE -- are separate: the first two begin
+//     upper-case, which no name here does, and scanE's prefix "scan" is not
+//     ours.
+//
+// TestCursorNames_AreInjective runs the claim over every join of up to three
+// words an entity could be named with; the steps above are why it needs no
+// more than that.
+func cursorIdents(goName string) cursorIdentSet {
+	name := func(prefix string) string { return prefix + goName + cursorNameSuffix }
+	return cursorIdentSet{
+		Fingerprint: name("fingerprint"),
+		Keys:        name("keys"),
+		Decoded:     name("decoded"),
+		Encode:      name("encode"),
+		Decode:      name("decode"),
+	}
+}
+
 // cursorFileData is what templates/store_cursor.tmpl is executed against.
 // It is not fileData: the cursor codec is one file for the whole schema --
 // its fixed half is schema-independent and its typed half repeats per
@@ -178,9 +265,9 @@ type cursorEntity struct {
 	// GoName is the entity's Go name ("Article"), used for the model type
 	// and for the exported halves of the generated identifiers.
 	GoName string
-	// VarPrefix is GoName with its first rune lowercased ("article"): the
-	// stem of every unexported identifier this entity contributes.
-	VarPrefix string
+	// Idents are the identifiers this entity's codec declares
+	// (cursorIdents).
+	Idents cursorIdentSet
 	// Fingerprint is the constant's value (cursorFingerprint).
 	Fingerprint string
 	// ShapeLines is canonicalCursorShape split into lines, so the generated
@@ -306,7 +393,7 @@ func cursorEntityOf(e *ir.Entity) (cursorEntity, error) {
 	out := cursorEntity{
 		Name:        e.Name,
 		GoName:      e.GoName,
-		VarPrefix:   lowerFirst(e.GoName),
+		Idents:      cursorIdents(e.GoName),
 		Fingerprint: cursorFingerprint(e),
 		ShapeLines:  strings.Split(strings.TrimSuffix(canonicalCursorShape(e), "\n"), "\n"),
 	}
@@ -401,23 +488,4 @@ func storeCursorImports(entities []*ir.Entity, modulePath string) ([]string, err
 	// iteration order Go randomises per process (spec §5.3).
 	sort.Strings(out)
 	return out, nil
-}
-
-// lowerFirst returns s with its first rune lowercased -- the transform from
-// a generated exported name to the unexported stem this file's identifiers
-// are built on ("Article" to "article").
-//
-// It is injective over the names it is given, which is what keeps two
-// entities from colliding on one identifier: every Entity.GoName is
-// export-cased by internal/parse, so two distinct GoNames cannot differ in
-// the first rune's case alone. Runes, not bytes: an entity named "Éclair"
-// has a multi-byte first rune, and slicing one byte off it produces
-// invalid UTF-8 rather than an identifier.
-func lowerFirst(s string) string {
-	if s == "" {
-		return s
-	}
-	r := []rune(s)
-	r[0] = unicode.ToLower(r[0])
-	return string(r)
 }

@@ -155,12 +155,15 @@ func declarationSet(s *ir.Schema) map[string][]string {
 		if !e.HasList() {
 			continue
 		}
+		// Spelled out in full rather than read from cursorIdents: this is
+		// the table the rendered output is compared AGAINST, and a table
+		// that asked the generator for its own names would agree with it
+		// whatever it emitted.
 		g := e.GoName
-		p := lowerFirst(g)
 		store = append(store,
-			p+"CursorFingerprint",
-			p+"CursorKeys",
-			p+"Cursor",
+			"fingerprint"+g+"Cursor",
+			"keys"+g+"Cursor",
+			"decoded"+g+"Cursor",
 			"encode"+g+"Cursor",
 			"decode"+g+"Cursor",
 		)

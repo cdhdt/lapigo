@@ -129,7 +129,7 @@ func decodeCursorKeys[K any](encoded string, fingerprint string) (K, error) {
 	return env.Keys, nil
 }
 {{range .Entities}}{{$e := .}}
-// {{$e.VarPrefix}}CursorFingerprint pins the query shape a cursor for "{{comment $e.Name}}" is valid
+// {{$e.Idents.Fingerprint}} pins the query shape a cursor for "{{comment $e.Name}}" is valid
 // under (spec §7.4): the truncated SHA-256 of
 //
 {{- range $e.ShapeLines}}
@@ -142,31 +142,31 @@ func decodeCursorKeys[K any](encoded string, fingerprint string) (K, error) {
 // interchangeable cursors, so one entity's cursor replayed against the other
 // (spec §7.4, §12). Change the sort or the filters and the constant changes
 // with them, which is what retires the cursors already in flight.
-const {{$e.VarPrefix}}CursorFingerprint = {{goString $e.Fingerprint}}
+const {{$e.Idents.Fingerprint}} = {{goString $e.Fingerprint}}
 
-// {{$e.VarPrefix}}CursorKeys is the `k` member of a cursor for "{{comment $e.Name}}": one member per
+// {{$e.Idents.Keys}} is the `k` member of a cursor for "{{comment $e.Name}}": one member per
 // sort key, in sort order, each named after its column (spec §6.9.2).
 //
 // Every member is a pointer, and that is the presence check. encoding/json
 // leaves it nil both for a member that never appeared and for one carrying
 // the literal null, and both are invalid here -- a sort key is never
 // nullable (spec §3.3 rule 3), so a null has nothing it could mean.
-type {{$e.VarPrefix}}CursorKeys struct {
+type {{$e.Idents.Keys}} struct {
 {{- range $e.Keys}}
 	{{.GoName}} *{{.GoType}} {{.Tag}}
 {{- end}}
 }
 
-// {{$e.VarPrefix}}Cursor is a decoded cursor for "{{comment $e.Name}}": the sort-key values of the last
+// {{$e.Idents.Decoded}} is a decoded cursor for "{{comment $e.Name}}": the sort-key values of the last
 // row a page returned, type-checked, in the order the keyset predicate binds
 // them (spec §7.1).
-type {{$e.VarPrefix}}Cursor struct {
+type {{$e.Idents.Decoded}} struct {
 {{- range $e.Keys}}
 	{{.GoName}} {{.GoType}}
 {{- end}}
 }
 
-// encode{{$e.GoName}}Cursor builds the cursor for a page of "{{comment $e.Name}}" rows ending at
+// {{$e.Idents.Encode}} builds the cursor for a page of "{{comment $e.Name}}" rows ending at
 // row.
 //
 // row is the last row the page RETURNS -- never the extra row the limit+1
@@ -187,21 +187,21 @@ type {{$e.VarPrefix}}Cursor struct {
 // Rule 3 needs no code at all: nothing in this file ever compares cursor
 // strings, only the values they decode to.
 {{- end}}
-func encode{{$e.GoName}}Cursor(row *model.{{$e.GoName}}) (string, error) {
+func {{$e.Idents.Encode}}(row *model.{{$e.GoName}}) (string, error) {
 	if row == nil {
 		return "", fmt.Errorf("encode {{comment $e.Name}} cursor: nil row")
 	}
 {{- range $e.Keys}}
 	{{.Local}} := {{.EncodeExpr}}
 {{- end}}
-	return encodeCursor({{$e.VarPrefix}}CursorFingerprint, {{$e.VarPrefix}}CursorKeys{
+	return encodeCursor({{$e.Idents.Fingerprint}}, {{$e.Idents.Keys}}{
 {{- range $e.Keys}}
 		{{.GoName}}: &{{.Local}},
 {{- end}}
 	})
 }
 
-// decode{{$e.GoName}}Cursor decodes a cursor for "{{comment $e.Name}}", as the `after` query
+// {{$e.Idents.Decode}} decodes a cursor for "{{comment $e.Name}}", as the `after` query
 // parameter carries it (spec §6.9.4).
 //
 // Strict, member by member, before anything is bound: the envelope's own
@@ -221,16 +221,16 @@ func encode{{$e.GoName}}Cursor(row *model.{{$e.GoName}}) (string, error) {
 // A rejected cursor returns the ZERO value, never the members that had
 // already checked out. A caller that mishandled the error would otherwise be
 // handed a position that is half a page's and half nothing.
-func decode{{$e.GoName}}Cursor(encoded string) ({{$e.VarPrefix}}Cursor, error) {
-	var out {{$e.VarPrefix}}Cursor
+func {{$e.Idents.Decode}}(encoded string) ({{$e.Idents.Decoded}}, error) {
+	var out {{$e.Idents.Decoded}}
 
-	keys, err := decodeCursorKeys[{{$e.VarPrefix}}CursorKeys](encoded, {{$e.VarPrefix}}CursorFingerprint)
+	keys, err := decodeCursorKeys[{{$e.Idents.Keys}}](encoded, {{$e.Idents.Fingerprint}})
 	if err != nil {
-		return {{$e.VarPrefix}}Cursor{}, fmt.Errorf("{{comment $e.Name}} cursor: %w", err)
+		return {{$e.Idents.Decoded}}{}, fmt.Errorf("{{comment $e.Name}} cursor: %w", err)
 	}
 {{range $e.Keys}}
 	if keys.{{.GoName}} == nil {
-		return {{$e.VarPrefix}}Cursor{}, fmt.Errorf("{{comment $e.Name}} cursor: %w: member %q is missing or null", ErrInvalidCursor, {{goString .Column}})
+		return {{$e.Idents.Decoded}}{}, fmt.Errorf("{{comment $e.Name}} cursor: %w: member %q is missing or null", ErrInvalidCursor, {{goString .Column}})
 	}
 {{- if .CheckValid}}
 	if !keys.{{.GoName}}.Valid {
@@ -240,7 +240,7 @@ func decode{{$e.GoName}}Cursor(encoded string) ({{$e.VarPrefix}}Cursor, error) {
 		// null as a valid-less value. This is what stands between that
 		// value and a seek against NULL -- which compares unknown and
 		// returns an empty page -- if either half changes.
-		return {{$e.VarPrefix}}Cursor{}, fmt.Errorf("{{comment $e.Name}} cursor: %w: member %q did not decode to a usable value", ErrInvalidCursor, {{goString .Column}})
+		return {{$e.Idents.Decoded}}{}, fmt.Errorf("{{comment $e.Name}} cursor: %w: member %q did not decode to a usable value", ErrInvalidCursor, {{goString .Column}})
 	}
 {{- end}}
 {{- if .Normalise}}

@@ -433,7 +433,7 @@ func TestPgtypeUUID_NullIsUnreachableThroughAPointer(t *testing.T) {
 		t.Error("pgtype.UUID.UnmarshalJSON(null) left Valid true")
 	}
 
-	var keys articleCursorKeys
+	var keys keysArticleCursor
 	payload := "{\"created_at\":\"2026-09-11T10:34:56.789012Z\",\"id\":null}"
 	if err := json.Unmarshal([]byte(payload), &keys); err != nil {
 		t.Fatalf("unmarshalling %s: %v", payload, err)
@@ -475,7 +475,7 @@ func TestArticleCursor_Rejects(t *testing.T) {
 	// the shape check can refuse it (spec §7.4, §12).
 	keyCreatedAt := sampleArticle().CreatedAt.UTC()
 	keyID := sampleID
-	replayed, err := encodeCursor(userCursorFingerprint, articleCursorKeys{CreatedAt: &keyCreatedAt, ID: &keyID})
+	replayed, err := encodeCursor(fingerprintUserCursor, keysArticleCursor{CreatedAt: &keyCreatedAt, ID: &keyID})
 	if err != nil {
 		t.Fatalf("encodeCursor: %v", err)
 	}
@@ -539,7 +539,7 @@ func TestArticleCursor_Rejects(t *testing.T) {
 			t.Errorf("%s: error %v does not wrap ErrInvalidCursor, so httpapi cannot answer 400", c.name, err)
 			continue
 		}
-		if got != (articleCursor{}) {
+		if got != (decodedArticleCursor{}) {
 			t.Errorf("%s: rejected but returned %+v, want the zero cursor", c.name, got)
 		}
 		t.Logf("rejected %-36s %v", c.name+":", err)

@@ -20,9 +20,10 @@ import (
 // list of METHOD names, so a table predicting only types would leave spec
 // §10's debt exactly where it was. Unexported names are in for the opposite
 // reason: a generated scanArticle row helper is a real declaration and its
-// drift is real drift, and including it costs the collision check nothing,
-// since a schema-derived name is always export-cased and can never equal
-// one.
+// drift is real drift. That a schema-derived unexported name can never equal
+// a fixed one is not a property of casing -- the cursor codec's derived names
+// are unexported too -- but of cursorIdents's scheme (cursor.go), which
+// TestCursorNames_AreInjective checks.
 //
 // A method is keyed "Receiver.Method", the receiver's type name with any
 // pointer and any type parameters stripped. Keying it by the bare method

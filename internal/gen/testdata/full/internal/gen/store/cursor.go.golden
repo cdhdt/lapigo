@@ -124,7 +124,7 @@ func decodeCursorKeys[K any](encoded string, fingerprint string) (K, error) {
 	return env.Keys, nil
 }
 
-// articleCursorFingerprint pins the query shape a cursor for "article" is valid
+// fingerprintArticleCursor pins the query shape a cursor for "article" is valid
 // under (spec §7.4): the truncated SHA-256 of
 //
 //	lapigo-cursor-fingerprint-v1
@@ -138,24 +138,24 @@ func decodeCursorKeys[K any](encoded string, fingerprint string) (K, error) {
 // interchangeable cursors, so one entity's cursor replayed against the other
 // (spec §7.4, §12). Change the sort or the filters and the constant changes
 // with them, which is what retires the cursors already in flight.
-const articleCursorFingerprint = "438049d90cc210822a2f11aa70026b89"
+const fingerprintArticleCursor = "438049d90cc210822a2f11aa70026b89"
 
-// articleCursorKeys is the `k` member of a cursor for "article": one member per
+// keysArticleCursor is the `k` member of a cursor for "article": one member per
 // sort key, in sort order, each named after its column (spec §6.9.2).
 //
 // Every member is a pointer, and that is the presence check. encoding/json
 // leaves it nil both for a member that never appeared and for one carrying
 // the literal null, and both are invalid here -- a sort key is never
 // nullable (spec §3.3 rule 3), so a null has nothing it could mean.
-type articleCursorKeys struct {
+type keysArticleCursor struct {
 	CreatedAt *time.Time   `json:"created_at"`
 	ID        *pgtype.UUID `json:"id"`
 }
 
-// articleCursor is a decoded cursor for "article": the sort-key values of the last
+// decodedArticleCursor is a decoded cursor for "article": the sort-key values of the last
 // row a page returned, type-checked, in the order the keyset predicate binds
 // them (spec §7.1).
-type articleCursor struct {
+type decodedArticleCursor struct {
 	CreatedAt time.Time
 	ID        pgtype.UUID
 }
@@ -185,7 +185,7 @@ func encodeArticleCursor(row *model.Article) (string, error) {
 	}
 	keyCreatedAt := row.CreatedAt.UTC()
 	keyID := row.ID
-	return encodeCursor(articleCursorFingerprint, articleCursorKeys{
+	return encodeCursor(fingerprintArticleCursor, keysArticleCursor{
 		CreatedAt: &keyCreatedAt,
 		ID:        &keyID,
 	})
@@ -209,20 +209,20 @@ func encodeArticleCursor(row *model.Article) (string, error) {
 // A rejected cursor returns the ZERO value, never the members that had
 // already checked out. A caller that mishandled the error would otherwise be
 // handed a position that is half a page's and half nothing.
-func decodeArticleCursor(encoded string) (articleCursor, error) {
-	var out articleCursor
+func decodeArticleCursor(encoded string) (decodedArticleCursor, error) {
+	var out decodedArticleCursor
 
-	keys, err := decodeCursorKeys[articleCursorKeys](encoded, articleCursorFingerprint)
+	keys, err := decodeCursorKeys[keysArticleCursor](encoded, fingerprintArticleCursor)
 	if err != nil {
-		return articleCursor{}, fmt.Errorf("article cursor: %w", err)
+		return decodedArticleCursor{}, fmt.Errorf("article cursor: %w", err)
 	}
 
 	if keys.CreatedAt == nil {
-		return articleCursor{}, fmt.Errorf("article cursor: %w: member %q is missing or null", ErrInvalidCursor, "created_at")
+		return decodedArticleCursor{}, fmt.Errorf("article cursor: %w: member %q is missing or null", ErrInvalidCursor, "created_at")
 	}
 	out.CreatedAt = keys.CreatedAt.UTC()
 	if keys.ID == nil {
-		return articleCursor{}, fmt.Errorf("article cursor: %w: member %q is missing or null", ErrInvalidCursor, "id")
+		return decodedArticleCursor{}, fmt.Errorf("article cursor: %w: member %q is missing or null", ErrInvalidCursor, "id")
 	}
 	if !keys.ID.Valid {
 		// Unreachable while the member above is a pointer, and kept: the
@@ -231,14 +231,14 @@ func decodeArticleCursor(encoded string) (articleCursor, error) {
 		// null as a valid-less value. This is what stands between that
 		// value and a seek against NULL -- which compares unknown and
 		// returns an empty page -- if either half changes.
-		return articleCursor{}, fmt.Errorf("article cursor: %w: member %q did not decode to a usable value", ErrInvalidCursor, "id")
+		return decodedArticleCursor{}, fmt.Errorf("article cursor: %w: member %q did not decode to a usable value", ErrInvalidCursor, "id")
 	}
 	out.ID = *keys.ID
 
 	return out, nil
 }
 
-// userCursorFingerprint pins the query shape a cursor for "user" is valid
+// fingerprintUserCursor pins the query shape a cursor for "user" is valid
 // under (spec §7.4): the truncated SHA-256 of
 //
 //	lapigo-cursor-fingerprint-v1
@@ -252,23 +252,23 @@ func decodeArticleCursor(encoded string) (articleCursor, error) {
 // interchangeable cursors, so one entity's cursor replayed against the other
 // (spec §7.4, §12). Change the sort or the filters and the constant changes
 // with them, which is what retires the cursors already in flight.
-const userCursorFingerprint = "74268ab1fd0fbc2242fc024d25a62a11"
+const fingerprintUserCursor = "74268ab1fd0fbc2242fc024d25a62a11"
 
-// userCursorKeys is the `k` member of a cursor for "user": one member per
+// keysUserCursor is the `k` member of a cursor for "user": one member per
 // sort key, in sort order, each named after its column (spec §6.9.2).
 //
 // Every member is a pointer, and that is the presence check. encoding/json
 // leaves it nil both for a member that never appeared and for one carrying
 // the literal null, and both are invalid here -- a sort key is never
 // nullable (spec §3.3 rule 3), so a null has nothing it could mean.
-type userCursorKeys struct {
+type keysUserCursor struct {
 	ID *pgtype.UUID `json:"id"`
 }
 
-// userCursor is a decoded cursor for "user": the sort-key values of the last
+// decodedUserCursor is a decoded cursor for "user": the sort-key values of the last
 // row a page returned, type-checked, in the order the keyset predicate binds
 // them (spec §7.1).
-type userCursor struct {
+type decodedUserCursor struct {
 	ID pgtype.UUID
 }
 
@@ -284,7 +284,7 @@ func encodeUserCursor(row *model.User) (string, error) {
 		return "", fmt.Errorf("encode user cursor: nil row")
 	}
 	keyID := row.ID
-	return encodeCursor(userCursorFingerprint, userCursorKeys{
+	return encodeCursor(fingerprintUserCursor, keysUserCursor{
 		ID: &keyID,
 	})
 }
@@ -307,16 +307,16 @@ func encodeUserCursor(row *model.User) (string, error) {
 // A rejected cursor returns the ZERO value, never the members that had
 // already checked out. A caller that mishandled the error would otherwise be
 // handed a position that is half a page's and half nothing.
-func decodeUserCursor(encoded string) (userCursor, error) {
-	var out userCursor
+func decodeUserCursor(encoded string) (decodedUserCursor, error) {
+	var out decodedUserCursor
 
-	keys, err := decodeCursorKeys[userCursorKeys](encoded, userCursorFingerprint)
+	keys, err := decodeCursorKeys[keysUserCursor](encoded, fingerprintUserCursor)
 	if err != nil {
-		return userCursor{}, fmt.Errorf("user cursor: %w", err)
+		return decodedUserCursor{}, fmt.Errorf("user cursor: %w", err)
 	}
 
 	if keys.ID == nil {
-		return userCursor{}, fmt.Errorf("user cursor: %w: member %q is missing or null", ErrInvalidCursor, "id")
+		return decodedUserCursor{}, fmt.Errorf("user cursor: %w: member %q is missing or null", ErrInvalidCursor, "id")
 	}
 	if !keys.ID.Valid {
 		// Unreachable while the member above is a pointer, and kept: the
@@ -325,7 +325,7 @@ func decodeUserCursor(encoded string) (userCursor, error) {
 		// null as a valid-less value. This is what stands between that
 		// value and a seek against NULL -- which compares unknown and
 		// returns an empty page -- if either half changes.
-		return userCursor{}, fmt.Errorf("user cursor: %w: member %q did not decode to a usable value", ErrInvalidCursor, "id")
+		return decodedUserCursor{}, fmt.Errorf("user cursor: %w: member %q did not decode to a usable value", ErrInvalidCursor, "id")
 	}
 	out.ID = *keys.ID
 
