@@ -265,6 +265,38 @@ var goldenCases = []string{
 	// rendered zero diagnostics before schemaPackageDecls grew one
 	// packageDecl per enum constant.
 	"enum_constant_cross_field_collision",
+
+	// The leading_digit_* fixtures are issue #78: the identifier grammar
+	// accepts `_1x`, goName drops the underscore, and the Go name `1x` made
+	// the generator emit `type 1x struct` -- a schema that validated clean
+	// and failed Generate with "rendered output is not valid Go". One
+	// fixture per declaration that carries the name: an entity, a field, and
+	// a belongsTo (whose FK field is `1xID`). An enum field is a field, so
+	// field covers it.
+	//
+	// leading_digit_entity_with_enum is the cascade check: every enum type
+	// and constant of entity `_1x` is `1x...` too, and reporting each would
+	// bury the one name to rename under its own consequences, so the entity
+	// is the only diagnostic. leading_digit_not_a_collision is the same
+	// restraint for collisions: `_1x` and `__1x` both give `1x`, each is
+	// already rejected, and a third diagnostic blaming one for the other
+	// would be §13 2026-09-09's F2 again.
+	//
+	// An enum *value* has no fixture here, on purpose: its identifier is
+	// EnumGoType + GoName, so a value `1x` is `ArticleStatus1x`, valid Go,
+	// and stays legal (leading_digit_ok in successFixtures). The constant's
+	// own rule is tested on a hand-built IR in leadingdigit_test.go.
+	"leading_digit_entity",
+	"leading_digit_field",
+	"leading_digit_relation",
+	"leading_digit_entity_with_enum",
+	"leading_digit_not_a_collision",
+
+	// leading_digit_member_not_a_collision is the entity-level version: a
+	// plain field `_1x` and a belongsTo `__1x` both have the Go name `1x`
+	// (the relation's; its foreign-key field is `1xID`), a pair parse does
+	// not reject and validateEntityStructNames would otherwise report.
+	"leading_digit_member_not_a_collision",
 }
 
 // successFixtures are the .yaml files under testdata/ that both
@@ -324,6 +356,15 @@ var successFixtures = map[string]bool{
 	// `Column: name.Value + "_id"`), not "limit", so filtering on it must
 	// stay legal even though the reserved check now exists.
 	"filter_reserved_belongs_to_ok": true,
+
+	// leading_digit_ok is the false-positive check for issue #78's rule. A
+	// name whose first character after its underscores is a letter is fine
+	// (`a_1`, `_b_2`, `c_3`), and so is an enum value that begins with a
+	// digit or an underscore and a digit: the generated constant is
+	// EnumGoType + GoName (A1S1x, A1S2fa, A1S3D, A1S4), which begins with a
+	// letter. Rejecting such a value would refuse values like `2fa` and
+	// `4k` that compile.
+	"leading_digit_ok": true,
 }
 
 // TestValidate_NoOrphanFixtures fails when a testdata/*.yaml file is

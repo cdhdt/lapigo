@@ -1,0 +1,9 @@
+entities:
+  article:
+    fields:
+      id:   { type: uuid, pk: true }
+      _1x:  { type: string }
+      __1x: { type: belongsTo, target: user }
+  user:
+    fields:
+      id: { type: uuid, pk: true }

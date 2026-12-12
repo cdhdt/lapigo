@@ -133,6 +133,10 @@ func validateEntityStructNames(e *ir.Entity, file string, diags *diag.Diagnostic
 	members := entityMembers(e)
 	seen := make(map[string]entityMember, len(members))
 	for _, m := range members {
+		if beginsWithDigit(m.goName) {
+			// Already reported by validateLeadingDigits.
+			continue
+		}
 		if prior, ok := seen[m.goName]; ok {
 			diags.Add(diag.Diagnostic{
 				Severity:  diag.Error,
@@ -198,30 +202,40 @@ type packageDecl struct {
 func schemaPackageDecls(schema *ir.Schema) []packageDecl {
 	var decls []packageDecl
 	for _, e := range schema.Entities {
+		decls = append(decls, entityPackageDecls(e)...)
+	}
+	return decls
+}
+
+// entityPackageDecls returns e's own packageDecl followed by one per enum
+// field and one per enum value of it, in the order schemaPackageDecls
+// documents. It is its own function because validateLeadingDigits works one
+// entity at a time and needs the same declarations, not a second derivation
+// of them.
+func entityPackageDecls(e *ir.Entity) []packageDecl {
+	decls := []packageDecl{{
+		goName: e.GoName, kind: "entity", label: e.Name,
+		pos: e.NameSpan.Start, end: e.NameSpan.End,
+	}}
+	for _, f := range e.Fields {
+		if f.Type != ir.FieldTypeEnum {
+			continue
+		}
 		decls = append(decls, packageDecl{
-			goName: e.GoName, kind: "entity", label: e.Name,
-			pos: e.NameSpan.Start, end: e.NameSpan.End,
+			goName: f.EnumGoType,
+			kind:   "enum type",
+			label:  e.Name + "." + f.Name.Value,
+			pos:    f.Name.Pos,
+			end:    f.Name.End,
 		})
-		for _, f := range e.Fields {
-			if f.Type != ir.FieldTypeEnum {
-				continue
-			}
+		for _, v := range f.EnumValues {
 			decls = append(decls, packageDecl{
-				goName: f.EnumGoType,
-				kind:   "enum type",
-				label:  e.Name + "." + f.Name.Value,
-				pos:    f.Name.Pos,
-				end:    f.Name.End,
+				goName: f.EnumGoType + v.GoName,
+				kind:   "enum value",
+				label:  e.Name + "." + f.Name.Value + "." + v.Name.Value,
+				pos:    v.Name.Pos,
+				end:    v.Name.End,
 			})
-			for _, v := range f.EnumValues {
-				decls = append(decls, packageDecl{
-					goName: f.EnumGoType + v.GoName,
-					kind:   "enum value",
-					label:  e.Name + "." + f.Name.Value + "." + v.Name.Value,
-					pos:    v.Name.Pos,
-					end:    v.Name.End,
-				})
-			}
 		}
 	}
 	return decls
@@ -236,6 +250,11 @@ func validatePackageNames(schema *ir.Schema, file string, diags *diag.Diagnostic
 	decls := schemaPackageDecls(schema)
 	seen := make(map[string]packageDecl, len(decls))
 	for _, d := range decls {
+		if beginsWithDigit(d.goName) {
+			// Already reported by validateLeadingDigits; comparing it as
+			// well would blame a sibling for the name's own defect.
+			continue
+		}
 		prior, ok := seen[d.goName]
 		if !ok {
 			seen[d.goName] = d
