@@ -278,6 +278,21 @@ func encodeBlogPostCursor(row *model.BlogPost) (string, error) {
 // a string where a timestamp belongs is a 400, not a pgx error surfacing as a
 // 500).
 //
+// Last, the position decoded is encoded again and the result must be the very
+// string that was given, byte for byte (spec §7.4, issue #71). A cursor is
+// the one spelling the encoder mints for a position and nothing else, which
+// is a property the checks above cannot give: encoding/json matches member
+// names in any case, takes the last of two duplicates, ignores white space
+// and member order, resolves escapes, repairs invalid UTF-8, and base64 does
+// not look at the spare bits of its last digit, so each of those is a second
+// spelling of one position. A position with two cursors is a cache that holds
+// two entries for it and a log that names it twice, and it is the only thing
+// standing between a fuzzer and a decoder that accepts bytes nobody minted.
+// Timestamps are cut to the microsecond first, because that is all timestamptz
+// holds and all the encoder ever carries (spec §7.5 rule 1): a nanosecond
+// that pgx would truncate when binding is a position the column cannot
+// compare against.
+//
 // A rejected cursor returns the ZERO value, never the members that had
 // already checked out. A caller that mishandled the error would otherwise be
 // handed a position that is half a page's and half nothing.
@@ -304,7 +319,7 @@ func decodeBlogPostCursor(encoded string) (decodedBlogPostCursor, error) {
 	if day := time.Time(*keys.PublishedOn).UTC(); !day.Equal(time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC)) {
 		return decodedBlogPostCursor{}, fmt.Errorf("blog_post cursor: %w: member %q carries a time of day", ErrInvalidCursor, "published_on")
 	}
-	out.PublishedOn = time.Time(*keys.PublishedOn).UTC()
+	out.PublishedOn = time.Time(*keys.PublishedOn).UTC().Truncate(time.Microsecond)
 	if keys.Slug == nil {
 		return decodedBlogPostCursor{}, fmt.Errorf("blog_post cursor: %w: member %q is missing or null", ErrInvalidCursor, "slug")
 	}
@@ -312,6 +327,17 @@ func decodeBlogPostCursor(encoded string) (decodedBlogPostCursor, error) {
 		return decodedBlogPostCursor{}, fmt.Errorf("blog_post cursor: %w: member %q contains a NUL byte", ErrInvalidCursor, "slug")
 	}
 	out.Slug = *keys.Slug
+
+	// The encoder's error is not a different failure: a position that does
+	// not encode (a year outside [0, 9999] once written in UTC) is a spelling
+	// the encoder never mints either.
+	if canonical, err := encodeBlogPostCursor(&model.BlogPost{
+		Status:      out.Status,
+		PublishedOn: out.PublishedOn,
+		Slug:        out.Slug,
+	}); err != nil || canonical != encoded {
+		return decodedBlogPostCursor{}, fmt.Errorf("blog_post cursor: %w: not in canonical form", ErrInvalidCursor)
+	}
 
 	return out, nil
 }

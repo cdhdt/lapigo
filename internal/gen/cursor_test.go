@@ -260,8 +260,8 @@ const modelImportPlaceholder = "__MODEL_IMPORT_PATH__"
 // package store -- in package, because every identifier it exercises is
 // unexported -- and runs `go test` there. The driver is a .go.txt file
 // rather than a literal in this file so that it can be read, and diffed, as
-// the Go it is.
-func runGeneratedDriver(t *testing.T, fixture, driverFile, destName string) {
+// the Go it is. goTestArgs are further arguments to `go test`, e.g. -fuzz.
+func runGeneratedDriver(t *testing.T, fixture, driverFile, destName string, goTestArgs ...string) string {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping a generated-module test under -short: it shells out to `go test`")
@@ -300,7 +300,9 @@ func runGeneratedDriver(t *testing.T, fixture, driverFile, destName string) {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command("go", "test", "-count=1", "-v", "./"+fixture+"/"+genRoot+"/"+packageStore+"/")
+	args := append([]string{"test", "-count=1", "-v"}, goTestArgs...)
+	args = append(args, "./"+fixture+"/"+genRoot+"/"+packageStore+"/")
+	cmd := exec.Command("go", args...)
 	cmd.Dir = dir
 	// Same environment as the compile tier: -mod=mod because the copied go.mod
 	// carries requires the generated packages do not all use, and GOPROXY=off
@@ -313,4 +315,5 @@ func runGeneratedDriver(t *testing.T, fixture, driverFile, destName string) {
 	if err != nil {
 		t.Fatalf("the generated cursor codec fails its driver: %v", err)
 	}
+	return string(out)
 }
