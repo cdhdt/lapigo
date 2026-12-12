@@ -11,9 +11,11 @@ package store
 // drivers of the package, written alongside it, cannot collide with it.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math/big"
 	"reflect"
 	"sync"
@@ -719,13 +721,18 @@ func TestArticleUpdate_CommittedHookContext(t *testing.T) {
 	resetTables(t, c)
 	updSeedArticle(t, c, 1)
 	type key struct{}
-	var inTx, committedDeadline bool
+	var beforeDeadline, afterDeadline time.Time
+	var inTx, afterInTx, committedDeadline bool
 	var committedValue any
 	var visible string
 	other := testConn(t)
 	h := &updateArticleHooks{
 		before: func(ctx context.Context, _ pgx.Tx, _ *model.ArticleUpdateInput) error {
-			_, inTx = ctx.Deadline()
+			beforeDeadline, inTx = ctx.Deadline()
+			return nil
+		},
+		after: func(ctx context.Context, _ pgx.Tx, _ *model.Article) error {
+			afterDeadline, afterInTx = ctx.Deadline()
 			return nil
 		},
 		committed: func(ctx context.Context, _ *model.Article) {
@@ -742,6 +749,12 @@ func TestArticleUpdate_CommittedHookContext(t *testing.T) {
 	}
 	if !inTx {
 		t.Error("BeforeUpdate's context has no deadline, want the store's 5 s bound")
+	}
+	if !afterInTx {
+		t.Error("AfterUpdate's context has no deadline, want the store's 5 s bound (plan B.8: the hooks run inside it)")
+	}
+	if !afterDeadline.Equal(beforeDeadline) {
+		t.Errorf("AfterUpdate ran under the deadline %v and BeforeUpdate under %v, want the one bound of the one transaction", afterDeadline, beforeDeadline)
 	}
 	if committedDeadline {
 		t.Error("AfterUpdateCommitted's context has a deadline, want the caller's own context")
@@ -761,6 +774,7 @@ func TestArticleUpdate_CommittedHookPanicIsRecovered(t *testing.T) {
 	resetTables(t, c)
 	updSeedArticle(t, c, 1)
 	h := &updateArticleHooks{committed: func(context.Context, *model.Article) { panic("boom") }}
+	logged := updCaptureLog(t)
 
 	got, err := (&ArticleStore{DB: c, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("Committed"), nil)
 	if err != nil {
@@ -768,6 +782,69 @@ func TestArticleUpdate_CommittedHookPanicIsRecovered(t *testing.T) {
 	}
 	if got.Title != "Committed" || got.Version != 2 {
 		t.Errorf("Update returned (%q, version %d), want (\"Committed\", version 2)", got.Title, got.Version)
+	}
+	// The panic is not retried and not returned, so the log is the only trace
+	// of it (plan B.9): the whole record, level, message and both attributes.
+	if want := "level=ERROR msg=\"after update committed hook panicked\" entity=article panic=boom\n"; logged.String() != want {
+		t.Errorf("the log holds %q, want %q", logged.String(), want)
+	}
+}
+
+// updCaptureLog replaces the default slog logger, for the rest of the test,
+// with one that writes each record as `level=... msg=... attr=...` and no
+// timestamp to the returned buffer. The drivers of a package do not run in
+// parallel, so swapping the process-wide default is safe.
+func updCaptureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) == 0 && a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+// AfterUpdate may swallow a failed statement of its own and return nil: the
+// transaction is then aborted, and Commit reports that it rolled back instead
+// of committing. That is an error, not a success -- the write was lost -- and
+// it must say so, with nothing of the update left in the row and no
+// AfterUpdateCommitted run for a commit that did not happen.
+func TestArticleUpdate_CommitThatRolledBackIsAnError(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+	h := &updateArticleHooks{
+		after: func(ctx context.Context, tx pgx.Tx, _ *model.Article) error {
+			// The failure is deliberately ignored: this is the hook that
+			// "handled" its error and returns nil.
+			if _, err := tx.Exec(ctx, `SELECT 1/0`); err == nil {
+				t.Error("the statement that must fail succeeded")
+			}
+			return nil
+		},
+	}
+
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("Never committed"), nil)
+	if err == nil {
+		t.Fatalf("Update returned (%s, nil) after its transaction rolled back, want an error", asJSON(got))
+	}
+	if got != nil {
+		t.Errorf("Update returned the row %s alongside its error", asJSON(got))
+	}
+	if want := "article update: commit unexpectedly resulted in rollback"; err.Error() != want {
+		t.Errorf("Update error = %q, want %q", err.Error(), want)
+	}
+	if row := updReadArticle(t, c); row.Title != updArticleSeedTitle || row.Version != 1 {
+		t.Errorf("the row is (%q, version %d), want it untouched", row.Title, row.Version)
+	}
+	if want := []string{"BeforeUpdate", "AfterUpdate"}; !reflect.DeepEqual(h.events, want) {
+		t.Errorf("hooks ran %v, want %v (AfterUpdateCommitted must not run)", h.events, want)
 	}
 }
 
