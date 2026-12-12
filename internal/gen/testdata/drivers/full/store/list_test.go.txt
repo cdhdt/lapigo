@@ -1,0 +1,718 @@
+package store
+
+// This file is not Go source in this repository: it is the list driver
+// TestGeneratedStore_Postgres copies, as list_test.go, into the store package
+// of the `full` fixture's generated module, with __MODULE__ replaced by that
+// module's path. It exercises List: the statement it sends for every
+// combination of filters, with and without a cursor; that pagination returns
+// every row exactly once, in order, whatever the page size and however many
+// rows share a sort value; the peek that decides whether there is a next page;
+// and the refusals that must happen before anything is sent.
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODULE__/internal/gen/model"
+)
+
+// listArticleSelect is the head of every statement List sends for an article:
+// the columns are the migration's, quoted, in declaration order.
+const listArticleSelect = `SELECT "id", "title", "body", "summary", "status", "slug", "views", "rank", "score", "price", "featured", "lang", "visibility", "created_at", "due_on", "metadata", "author_id", "version" FROM "articles"`
+
+// listUUID is the n-th uuid of a deterministic sequence whose order is not the
+// order of n: the leading digits are scrambled, so rows inserted in order of n
+// are not in order of id, and a pager that leaned on insertion order would
+// show.
+func listUUID(n int) string {
+	return fmt.Sprintf("%08x-0000-4000-8000-%012x", uint32(n)*2654435761, n)
+}
+
+// listText renders u the way the database does.
+func listText(u pgtype.UUID) string {
+	b := u.Bytes
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// listTexts renders the ids of a page.
+func listTexts(items []model.Article) []string {
+	out := make([]string, 0, len(items))
+	for _, a := range items {
+		out = append(out, listText(a.ID))
+	}
+	return out
+}
+
+// listInsertArticle inserts an article with the columns that are not null and
+// nothing else. A zero authorID leaves author_id NULL.
+func listInsertArticle(t *testing.T, c *pgx.Conn, id string, status string, createdAt time.Time, authorID string) {
+	t.Helper()
+
+	var author any
+	if authorID != "" {
+		author = authorID
+	}
+	if _, err := c.Exec(context.Background(), `INSERT INTO articles (id, title, status, views, featured, version, created_at, author_id)
+		VALUES ($1, 't', $2, 0, false, 1, $3, $4)`, id, status, createdAt, author); err != nil {
+		t.Fatalf("inserting article %s: %v", id, err)
+	}
+}
+
+// listInsertUser inserts a user.
+func listInsertUser(t *testing.T, c *pgx.Conn, id, email, handle string) {
+	t.Helper()
+
+	if _, err := c.Exec(context.Background(), `INSERT INTO users (id, email, handle) VALUES ($1, $2, $3)`, id, email, handle); err != nil {
+		t.Fatalf("inserting user %s: %v", id, err)
+	}
+}
+
+// listPages reads every page of q, and returns the ids in the order they came
+// and the sizes of the pages. It stops the test if the listing does not end.
+func listPages(t *testing.T, s *ArticleStore, q ArticleListQuery) (ids []string, sizes []int) {
+	t.Helper()
+
+	for pages := 0; ; pages++ {
+		if pages > 10000 {
+			t.Fatalf("the listing has not ended after %d pages: the cursor does not advance", pages)
+		}
+		items, next, err := s.List(context.Background(), q)
+		if err != nil {
+			t.Fatalf("List page %d: %v", pages+1, err)
+		}
+		if items == nil {
+			t.Fatalf("List page %d returned a nil slice", pages+1)
+		}
+		ids = append(ids, listTexts(items)...)
+		sizes = append(sizes, len(items))
+		if next == nil {
+			return ids, sizes
+		}
+		q.After = *next
+	}
+}
+
+// listDBOrder is the order of every article of the table in the entity's sort,
+// from the database's own ORDER BY.
+func listDBOrder(t *testing.T, c *pgx.Conn, where string) []string {
+	t.Helper()
+
+	rows, err := c.Query(context.Background(), `SELECT id FROM articles `+where+` ORDER BY created_at DESC, id DESC`)
+	if err != nil {
+		t.Fatalf("reading the expected order: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scanning an id: %v", err)
+		}
+		out = append(out, listText(id))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("reading the expected order: %v", err)
+	}
+	return out
+}
+
+func TestArticleList_SQLText(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+
+	cursorAt := time.Date(2026, 9, 11, 10, 34, 56, 789012000, time.UTC)
+	cursorID := mustUUID(t, "11111111-1111-4111-8111-111111111111")
+	after, err := encodeArticleCursor(&model.Article{ID: cursorID, CreatedAt: cursorAt})
+	if err != nil {
+		t.Fatalf("encoding the cursor: %v", err)
+	}
+	status := model.ArticleStatusPublished
+	author := mustUUID(t, "22222222-2222-4222-8222-222222222222")
+
+	cases := []struct {
+		name     string
+		q        ArticleListQuery
+		wantSQL  string
+		wantArgs []any
+	}{
+		{
+			name:     "no filter, first page",
+			q:        ArticleListQuery{},
+			wantSQL:  listArticleSelect + ` ORDER BY "created_at" DESC, "id" DESC LIMIT $1`,
+			wantArgs: []any{21},
+		},
+		{
+			name:     "status, first page",
+			q:        ArticleListQuery{Status: &status},
+			wantSQL:  listArticleSelect + ` WHERE "status" = $1 ORDER BY "created_at" DESC, "id" DESC LIMIT $2`,
+			wantArgs: []any{status, 21},
+		},
+		{
+			name:     "author, first page",
+			q:        ArticleListQuery{AuthorID: &author},
+			wantSQL:  listArticleSelect + ` WHERE "author_id" = $1 ORDER BY "created_at" DESC, "id" DESC LIMIT $2`,
+			wantArgs: []any{author, 21},
+		},
+		{
+			name:     "status and author, first page, limit 5",
+			q:        ArticleListQuery{Status: &status, AuthorID: &author, Limit: 5},
+			wantSQL:  listArticleSelect + ` WHERE "status" = $1 AND "author_id" = $2 ORDER BY "created_at" DESC, "id" DESC LIMIT $3`,
+			wantArgs: []any{status, author, 6},
+		},
+		{
+			name:     "no filter, with a cursor",
+			q:        ArticleListQuery{After: after},
+			wantSQL:  listArticleSelect + ` WHERE ("created_at", "id") < ($1, $2) ORDER BY "created_at" DESC, "id" DESC LIMIT $3`,
+			wantArgs: []any{cursorAt, cursorID, 21},
+		},
+		{
+			name:     "status, with a cursor",
+			q:        ArticleListQuery{Status: &status, After: after},
+			wantSQL:  listArticleSelect + ` WHERE "status" = $1 AND ("created_at", "id") < ($2, $3) ORDER BY "created_at" DESC, "id" DESC LIMIT $4`,
+			wantArgs: []any{status, cursorAt, cursorID, 21},
+		},
+		{
+			name:     "author, with a cursor",
+			q:        ArticleListQuery{AuthorID: &author, After: after},
+			wantSQL:  listArticleSelect + ` WHERE "author_id" = $1 AND ("created_at", "id") < ($2, $3) ORDER BY "created_at" DESC, "id" DESC LIMIT $4`,
+			wantArgs: []any{author, cursorAt, cursorID, 21},
+		},
+		{
+			name:     "status and author, with a cursor, limit 100",
+			q:        ArticleListQuery{Status: &status, AuthorID: &author, After: after, Limit: 100},
+			wantSQL:  listArticleSelect + ` WHERE "status" = $1 AND "author_id" = $2 AND ("created_at", "id") < ($3, $4) ORDER BY "created_at" DESC, "id" DESC LIMIT $5`,
+			wantArgs: []any{status, author, cursorAt, cursorID, 101},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &recordingDB{Inner: c}
+			items, next, err := (&ArticleStore{DB: rec}).List(context.Background(), tc.q)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if len(items) != 0 || next != nil {
+				t.Fatalf("List on an empty table returned %d items and next %v", len(items), next)
+			}
+			if len(rec.Queries) != 1 {
+				t.Fatalf("List sent %d statements, want 1: %+v", len(rec.Queries), rec.Queries)
+			}
+			if got := rec.Queries[0].SQL; got != tc.wantSQL {
+				t.Errorf("List sent\n%s\nwant\n%s", got, tc.wantSQL)
+			}
+			if got := rec.Queries[0].Args; !reflect.DeepEqual(got, tc.wantArgs) {
+				t.Errorf("List bound\n%#v\nwant\n%#v", got, tc.wantArgs)
+			}
+		})
+	}
+}
+
+// The statement text is a function of which filters are present and of
+// whether there is a cursor, and of nothing else: not of the values, not of the
+// page size. That is what lets the driver's statement cache hold one entry per
+// combination.
+func TestArticleList_SQLTextDoesNotDependOnValues(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	rec := &recordingDB{Inner: c}
+	s := &ArticleStore{DB: rec}
+
+	for i, st := range []model.ArticleStatus{model.ArticleStatusDraft, model.ArticleStatusPublished} {
+		st := st
+		if _, _, err := s.List(context.Background(), ArticleListQuery{Status: &st, Limit: 3 + i}); err != nil {
+			t.Fatalf("List: %v", err)
+		}
+	}
+	if len(rec.Queries) != 2 || rec.Queries[0].SQL != rec.Queries[1].SQL {
+		t.Errorf("two queries differing in values sent different statements: %+v", rec.Queries)
+	}
+}
+
+// The reason the keyset predicate and the unique last key exist: a listing of
+// rows that share their sort value, read page by page, returns every row once
+// and in the database's own order, whatever the page size.
+func TestArticleList_ExactlyOnce(t *testing.T) {
+	requireNonUTCLocal(t)
+	c := testConn(t)
+	resetTables(t, c)
+
+	const total = 257
+	base := time.Date(2026, 3, 1, 8, 0, 0, 0, time.UTC)
+	for n := 0; n < total; n++ {
+		// Nine distinct created_at values for 257 rows: the first sort key
+		// ties on more than twenty-eight rows each.
+		listInsertArticle(t, c, listUUID(n), "draft", base.Add(time.Duration(n%9)*time.Hour), "")
+	}
+	want := listDBOrder(t, c, "")
+	if len(want) != total {
+		t.Fatalf("the table holds %d rows, want %d", len(want), total)
+	}
+
+	s := &ArticleStore{DB: c}
+	for _, limit := range []int{1, 7, 20, 100} {
+		t.Run(fmt.Sprintf("limit_%d", limit), func(t *testing.T) {
+			got, sizes := listPages(t, s, ArticleListQuery{Limit: limit})
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("the pages returned %d ids that differ from the database's order of %d:\n got %v\nwant %v", len(got), len(want), got, want)
+			}
+			wantPages := (total + limit - 1) / limit
+			if len(sizes) != wantPages {
+				t.Errorf("the listing took %d pages, want %d", len(sizes), wantPages)
+			}
+			for i, n := range sizes[:len(sizes)-1] {
+				if n != limit {
+					t.Errorf("page %d has %d rows, want %d", i+1, n, limit)
+				}
+			}
+			if last := sizes[len(sizes)-1]; last != total-limit*(wantPages-1) {
+				t.Errorf("the last page has %d rows, want %d", last, total-limit*(wantPages-1))
+			}
+		})
+	}
+}
+
+// The peek: a listing whose size is a multiple of the page size ends on a
+// full page with no cursor, and does not take one more, empty, page.
+func TestArticleList_LastPageNextIsNull(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	s := &ArticleStore{DB: c}
+	ctx := context.Background()
+
+	// Empty table: a non-nil, empty slice and no cursor.
+	items, next, err := s.List(ctx, ArticleListQuery{})
+	if err != nil {
+		t.Fatalf("List on an empty table: %v", err)
+	}
+	if items == nil || len(items) != 0 {
+		t.Errorf("List on an empty table returned %#v, want a non-nil empty slice", items)
+	}
+	if next != nil {
+		t.Errorf("List on an empty table returned the cursor %q, want none", *next)
+	}
+
+	base := time.Date(2026, 3, 1, 8, 0, 0, 0, time.UTC)
+	for n := 0; n < 40; n++ {
+		listInsertArticle(t, c, listUUID(n), "draft", base.Add(time.Duration(n)*time.Minute), "")
+	}
+
+	// 40 rows, pages of 20: two pages, and the second has no cursor.
+	_, sizes := listPages(t, s, ArticleListQuery{Limit: 20})
+	if !reflect.DeepEqual(sizes, []int{20, 20}) {
+		t.Errorf("40 rows in pages of 20 gave pages of %v, want [20 20]", sizes)
+	}
+
+	// 40 rows, pages of 40: one page, no cursor.
+	items, next, err = s.List(ctx, ArticleListQuery{Limit: 40})
+	if err != nil || len(items) != 40 || next != nil {
+		t.Errorf("List(limit 40) = (%d items, next %v, %v), want (40 items, no cursor, nil)", len(items), next, err)
+	}
+
+	// 40 rows, pages of 39: the cursor of the first page exists, and the
+	// second page holds the one row left.
+	items, next, err = s.List(ctx, ArticleListQuery{Limit: 39})
+	if err != nil || len(items) != 39 || next == nil {
+		t.Fatalf("List(limit 39) = (%d items, next %v, %v), want (39 items, a cursor, nil)", len(items), next, err)
+	}
+	items, next, err = s.List(ctx, ArticleListQuery{Limit: 39, After: *next})
+	if err != nil || len(items) != 1 || next != nil {
+		t.Errorf("the page after = (%d items, next %v, %v), want (1 item, no cursor, nil)", len(items), next, err)
+	}
+}
+
+// The cursor is built from the last row the page returned. The row the peek
+// fetched is not on the page, and a cursor built from it would skip it.
+func TestArticleList_CursorNamesTheLastReturnedRow(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	s := &ArticleStore{DB: c}
+
+	base := time.Date(2026, 3, 1, 8, 0, 0, 0, time.UTC)
+	for n := 0; n < 5; n++ {
+		listInsertArticle(t, c, listUUID(n), "draft", base.Add(time.Duration(n)*time.Minute), "")
+	}
+	items, next, err := s.List(context.Background(), ArticleListQuery{Limit: 2})
+	if err != nil || len(items) != 2 || next == nil {
+		t.Fatalf("List = (%d items, next %v, %v), want (2 items, a cursor, nil)", len(items), next, err)
+	}
+	want, err := encodeArticleCursor(&items[1])
+	if err != nil {
+		t.Fatalf("encoding: %v", err)
+	}
+	if *next != want {
+		t.Errorf("the cursor is %q, want the one of the last returned row, %q", *next, want)
+	}
+}
+
+// Six articles: three statuses, two authors and one without. Their ids end in
+// their number and their created_at is later with it, so the listing order is
+// 6, 5, 4, 3, 2, 1.
+const (
+	listAuthorA = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	listAuthorB = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+)
+
+func listID(n int) string { return fmt.Sprintf("00000000-0000-4000-8000-00000000000%d", n) }
+
+func listSeedSix(t *testing.T, c *pgx.Conn) {
+	t.Helper()
+
+	listInsertUser(t, c, listAuthorA, "a@example.com", "a")
+	listInsertUser(t, c, listAuthorB, "b@example.com", "b")
+	base := time.Date(2026, 3, 1, 8, 0, 0, 0, time.UTC)
+	for n, row := range []struct{ status, author string }{
+		{"draft", listAuthorA},
+		{"published", listAuthorA},
+		{"draft", listAuthorB},
+		{"published", listAuthorB},
+		{"draft", ""},
+		{"in_progress", listAuthorA},
+	} {
+		listInsertArticle(t, c, listID(n+1), row.status, base.Add(time.Duration(n)*time.Hour), row.author)
+	}
+}
+
+func TestArticleList_Filters(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	listSeedSix(t, c)
+	s := &ArticleStore{DB: c}
+
+	ids := func(ns ...int) []string {
+		out := []string{}
+		for _, n := range ns {
+			out = append(out, listID(n))
+		}
+		return out
+	}
+	status := func(v model.ArticleStatus) *model.ArticleStatus { return &v }
+	author := func(v string) *pgtype.UUID { u := mustUUID(t, v); return &u }
+
+	cases := []struct {
+		name string
+		q    ArticleListQuery
+		want []string
+	}{
+		{"no filter", ArticleListQuery{}, ids(6, 5, 4, 3, 2, 1)},
+		{"status draft", ArticleListQuery{Status: status(model.ArticleStatusDraft)}, ids(5, 3, 1)},
+		{"status published", ArticleListQuery{Status: status(model.ArticleStatusPublished)}, ids(4, 2)},
+		{"author A", ArticleListQuery{AuthorID: author(listAuthorA)}, ids(6, 2, 1)},
+		{"author B", ArticleListQuery{AuthorID: author(listAuthorB)}, ids(4, 3)},
+		{"draft by A", ArticleListQuery{Status: status(model.ArticleStatusDraft), AuthorID: author(listAuthorA)}, ids(1)},
+		{"published by B", ArticleListQuery{Status: status(model.ArticleStatusPublished), AuthorID: author(listAuthorB)}, ids(4)},
+		{"in progress by B matches nothing", ArticleListQuery{Status: status(model.ArticleStatusInProgress), AuthorID: author(listAuthorB)}, ids()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			items, next, err := s.List(context.Background(), tc.q)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if got := listTexts(items); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("List returned %v, want %v", got, tc.want)
+			}
+			if next != nil {
+				t.Errorf("List returned the cursor %q, want none", *next)
+			}
+			// The same listing, a page of one at a time, is the same sequence.
+			tc.q.Limit = 1
+			got, _ := listPages(t, s, tc.q)
+			if len(got) == 0 {
+				got = []string{}
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("one row at a time, List returned %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A cursor records a position in the sort order and not the filters it was
+// minted under (spec §7.4): the fingerprint holds the filter NAMES and not
+// their values. Resumed under other filters it continues from that position
+// in the new set, skipping nothing after it and repeating nothing before it.
+func TestArticleList_CursorAcrossFilterChange(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	listSeedSix(t, c)
+	s := &ArticleStore{DB: c}
+	ctx := context.Background()
+
+	draft := model.ArticleStatusDraft
+	published := model.ArticleStatusPublished
+	items, next, err := s.List(ctx, ArticleListQuery{Status: &draft, Limit: 2})
+	if err != nil || next == nil {
+		t.Fatalf("the first page = (%d items, next %v, %v), want a cursor", len(items), next, err)
+	}
+	if got, want := listTexts(items), []string{listID(5), listID(3)}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("the first page of the drafts is %v, want %v", got, want)
+	}
+
+	// Under another filter value: the published articles older than article 3.
+	items, nextAfter, err := s.List(ctx, ArticleListQuery{Status: &published, After: *next})
+	if err != nil {
+		t.Fatalf("resumed under another status: %v", err)
+	}
+	if got, want := listTexts(items), []string{listID(2)}; !reflect.DeepEqual(got, want) {
+		t.Errorf("resumed under another status, List returned %v, want %v (article 4 is published but newer than the position)", got, want)
+	}
+	if nextAfter != nil {
+		t.Errorf("resumed under another status, List returned the cursor %q, want none", *nextAfter)
+	}
+
+	// Under no filter: everything older than article 3.
+	items, _, err = s.List(ctx, ArticleListQuery{After: *next})
+	if err != nil {
+		t.Fatalf("resumed under no filter: %v", err)
+	}
+	if got, want := listTexts(items), []string{listID(2), listID(1)}; !reflect.DeepEqual(got, want) {
+		t.Errorf("resumed under no filter, List returned %v, want %v", got, want)
+	}
+}
+
+// Nothing a forged cursor carries reaches the database. The DB here fails the
+// test at the first call, so each case also proves that no statement was sent.
+func TestArticleList_ForgedCursorNeverQueries(t *testing.T) {
+	envelope := func(version int, fingerprint, keys string) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"v":%d,"f":%q,"k":%s}`, version, fingerprint, keys)))
+	}
+	userCursor, err := encodeUserCursor(&model.User{ID: mustUUID(t, listAuthorA)})
+	if err != nil {
+		t.Fatalf("encoding a user's cursor: %v", err)
+	}
+	validKeys := `{"created_at":"2026-03-01T08:00:00Z","id":"` + listAuthorA + `"}`
+
+	cases := []struct {
+		name   string
+		cursor string
+		want   string
+	}{
+		{"not base64url", "not a cursor!",
+			"article list: article cursor: invalid cursor: not unpadded base64url"},
+		{"padded base64url", base64.URLEncoding.EncodeToString([]byte("{}")),
+			"article list: article cursor: invalid cursor: not unpadded base64url"},
+		{"not JSON", base64.RawURLEncoding.EncodeToString([]byte("nope")),
+			"article list: article cursor: invalid cursor: the cursor is not well-formed JSON"},
+		{"another format version", envelope(2, fingerprintArticleCursor, validKeys),
+			"article list: article cursor: invalid cursor: format version 2, want 1"},
+		{"another entity's cursor", userCursor,
+			"article list: article cursor: invalid cursor: minted for another query shape"},
+		{"another fingerprint", envelope(1, "0123456789abcdef0123456789abcdef", validKeys),
+			"article list: article cursor: invalid cursor: minted for another query shape"},
+		{"a timestamp that is not one", envelope(1, fingerprintArticleCursor, `{"created_at":"yesterday","id":"`+listAuthorA+`"}`),
+			"article list: article cursor: invalid cursor: a timestamp member is not an RFC 3339 string"},
+		{"a key that is missing", envelope(1, fingerprintArticleCursor, `{"created_at":"2026-03-01T08:00:00Z"}`),
+			`article list: article cursor: invalid cursor: member "id" is missing or null`},
+	}
+	s := &ArticleStore{DB: failingDB{t}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			items, next, err := s.List(context.Background(), ArticleListQuery{After: tc.cursor})
+			if err == nil {
+				t.Fatalf("List accepted the cursor and returned %d items", len(items))
+			}
+			if !errors.Is(err, ErrInvalidCursor) {
+				t.Errorf("List error = %v, want one wrapping ErrInvalidCursor", err)
+			}
+			if err.Error() != tc.want {
+				t.Errorf("List error = %q, want %q", err.Error(), tc.want)
+			}
+			if items != nil || next != nil {
+				t.Errorf("List returned (%v, %v) alongside its error", items, next)
+			}
+		})
+	}
+}
+
+func TestArticleList_RefusesWhatCannotMatch(t *testing.T) {
+	s := &ArticleStore{DB: failingDB{t}}
+
+	for _, tc := range []struct {
+		name string
+		q    ArticleListQuery
+		want string
+	}{
+		{"negative limit", ArticleListQuery{Limit: -1}, "article list: invalid list query: limit -1 outside 1..100"},
+		{"limit over the maximum", ArticleListQuery{Limit: 101}, "article list: invalid list query: limit 101 outside 1..100"},
+		{"an invalid uuid filter", ArticleListQuery{AuthorID: &pgtype.UUID{}}, "article list: invalid list query: filter author_id is not a valid uuid"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items, next, err := s.List(context.Background(), tc.q)
+			if !errors.Is(err, ErrInvalidQuery) {
+				t.Fatalf("List error = %v, want one wrapping ErrInvalidQuery", err)
+			}
+			if err.Error() != tc.want {
+				t.Errorf("List error = %q, want %q", err.Error(), tc.want)
+			}
+			if items != nil || next != nil {
+				t.Errorf("List returned (%v, %v) alongside its error", items, next)
+			}
+		})
+	}
+}
+
+func TestArticleList_Limits(t *testing.T) {
+	if DefaultLimit != 20 || MaxLimit != 100 {
+		t.Fatalf("DefaultLimit, MaxLimit = %d, %d, want 20, 100 (spec §6.8)", DefaultLimit, MaxLimit)
+	}
+	c := testConn(t)
+	resetTables(t, c)
+	base := time.Date(2026, 3, 1, 8, 0, 0, 0, time.UTC)
+	for n := 0; n < 130; n++ {
+		listInsertArticle(t, c, listUUID(n), "draft", base.Add(time.Duration(n)*time.Minute), "")
+	}
+	s := &ArticleStore{DB: c}
+
+	for _, tc := range []struct {
+		limit    int
+		wantRows int
+	}{{0, 20}, {1, 1}, {20, 20}, {100, 100}} {
+		items, next, err := s.List(context.Background(), ArticleListQuery{Limit: tc.limit})
+		if err != nil {
+			t.Fatalf("List(limit %d): %v", tc.limit, err)
+		}
+		if len(items) != tc.wantRows || next == nil {
+			t.Errorf("List(limit %d) = %d items, next %v; want %d items and a cursor", tc.limit, len(items), next, tc.wantRows)
+		}
+	}
+}
+
+func TestArticleList_NilDB(t *testing.T) {
+	const want = "article store: nil DB"
+	if _, _, err := (&ArticleStore{}).List(context.Background(), ArticleListQuery{}); err == nil || err.Error() != want {
+		t.Errorf("List on a store with no DB = %v, want %q", err, want)
+	}
+	var nilStore *ArticleStore
+	if _, _, err := nilStore.List(context.Background(), ArticleListQuery{}); err == nil || err.Error() != want {
+		t.Errorf("List on a nil store = %v, want %q", err, want)
+	}
+}
+
+// The second entity: one key, no filter. The statement for a single key is
+// still a row value, and the listing is exactly-once all the same.
+func TestUserList_SingleKeyExactlyOnce(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	for n := 0; n < 50; n++ {
+		listInsertUser(t, c, listUUID(n), fmt.Sprintf("u%d@example.com", n), fmt.Sprintf("u%d", n))
+	}
+	rows, err := c.Query(context.Background(), `SELECT id FROM users ORDER BY id DESC`)
+	if err != nil {
+		t.Fatalf("reading the expected order: %v", err)
+	}
+	var want []string
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scanning: %v", err)
+		}
+		want = append(want, listText(id))
+	}
+	rows.Close()
+
+	rec := &recordingDB{Inner: c}
+	s := &UserStore{DB: rec}
+	var got []string
+	q := UserListQuery{Limit: 7}
+	for pages := 0; ; pages++ {
+		if pages > 100 {
+			t.Fatal("the listing does not end")
+		}
+		items, next, err := s.List(context.Background(), q)
+		if err != nil {
+			t.Fatalf("List: %v", err)
+		}
+		for _, u := range items {
+			got = append(got, listText(u.ID))
+		}
+		if next == nil {
+			break
+		}
+		q.After = *next
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("the pages returned\n%v\nwant\n%v", got, want)
+	}
+
+	const userSelect = `SELECT "id", "email", "handle" FROM "users"`
+	if got := rec.Queries[0].SQL; got != userSelect+` ORDER BY "id" DESC LIMIT $1` {
+		t.Errorf("the first page sent\n%s", got)
+	}
+	if got := rec.Queries[1].SQL; got != userSelect+` WHERE ("id") < ($1) ORDER BY "id" DESC LIMIT $2` {
+		t.Errorf("the second page sent\n%s", got)
+	}
+}
+
+// The plan the statement gets: the keyset predicate is an Index Cond of the
+// sort index, with no Filter behind it. A cheap guard; the measured proof that
+// the cost of a page does not grow with its depth is the buffer test of §8.1.
+func TestArticleList_IndexCondUsed(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	rec := &recordingDB{Inner: c}
+	after, err := encodeArticleCursor(&model.Article{
+		ID:        mustUUID(t, listID(3)),
+		CreatedAt: time.Date(2026, 3, 1, 8, 0, 0, 0, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("encoding: %v", err)
+	}
+	if _, _, err := (&ArticleStore{DB: rec}).List(ctx, ArticleListQuery{After: after}); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	q := rec.Queries[0]
+
+	// The table is empty and the planner would not bother with an index: it
+	// is told not to scan the heap, so what it picks is the index it would pick
+	// on a large table.
+	for _, set := range []string{`SET enable_seqscan = off`, `SET enable_bitmapscan = off`, `SET enable_sort = off`} {
+		if _, err := c.Exec(ctx, set); err != nil {
+			t.Fatalf("%s: %v", set, err)
+		}
+	}
+	var planJSON []byte
+	if err := c.QueryRow(ctx, `EXPLAIN (FORMAT JSON) `+q.SQL, q.Args...).Scan(&planJSON); err != nil {
+		t.Fatalf("EXPLAIN: %v", err)
+	}
+	var plans []struct {
+		Plan map[string]any `json:"Plan"`
+	}
+	if err := json.Unmarshal(planJSON, &plans); err != nil || len(plans) != 1 {
+		t.Fatalf("decoding the plan: %v\n%s", err, planJSON)
+	}
+
+	var scans []map[string]any
+	var walk func(node map[string]any)
+	walk = func(node map[string]any) {
+		if nodeType, _ := node["Node Type"].(string); strings.HasPrefix(nodeType, "Index") {
+			scans = append(scans, node)
+		}
+		children, _ := node["Plans"].([]any)
+		for _, ch := range children {
+			walk(ch.(map[string]any))
+		}
+	}
+	walk(plans[0].Plan)
+	if len(scans) != 1 {
+		t.Fatalf("the plan has %d index scans, want 1:\n%s", len(scans), planJSON)
+	}
+	cond, _ := scans[0]["Index Cond"].(string)
+	if !strings.HasPrefix(cond, "(ROW(created_at, id) < ROW(") {
+		t.Errorf("the index scan's Index Cond is %q, want a row comparison on (created_at, id)", cond)
+	}
+	if filter, ok := scans[0]["Filter"]; ok {
+		t.Errorf("the index scan carries the Filter %q: part of the predicate is evaluated after the seek", filter)
+	}
+}
