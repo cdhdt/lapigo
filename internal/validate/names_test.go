@@ -345,7 +345,7 @@ func TestFixedNames_JSONHelpersCollideExactlyWhenDeclared(t *testing.T) {
 					Pos:       source.Pos{Line: 2, Column: 3},
 					EndColumn: 3 + len("x_jsonbUnit"),
 					Message:   `entity "x_jsonbUnit" produces Go identifier "jsonbUnit", which collides with the fixed declaration "jsonbUnit" of the generated model package`,
-					Hint:      "rename it so its Go identifier is not one of the model package's fixed names: Optional, ValidationError, jsonbNumberFits, jsonbRefusal, jsonbUnit (spec §5.6)",
+					Hint:      "rename it so its Go identifier is not one of the model package's fixed names: Optional, ValidationError, jsonbUnit (spec §5.6)",
 				}}
 			}
 			if !reflect.DeepEqual(diags, want) {
@@ -374,6 +374,13 @@ func TestFixedNames_EveryConditionalIdentIsRejected(t *testing.T) {
 				"x_"+ident, ident, ident)
 			if len(diags) != 1 || diags[0].Message != want {
 				t.Errorf("diagnostics = %+v, want exactly one, %q", diags, want)
+				return
+			}
+			// The hint names the identifier that collided, not its two
+			// siblings (issue #110).
+			wantHint := fmt.Sprintf("rename it so its Go identifier is not one of the model package's fixed names: Optional, ValidationError, %s (spec §5.6)", ident)
+			if diags[0].Hint != wantHint {
+				t.Errorf("hint = %q, want %q", diags[0].Hint, wantHint)
 			}
 		})
 	}
