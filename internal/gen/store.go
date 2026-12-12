@@ -121,23 +121,6 @@ func planStoreFiles(s *ir.Schema, modulePath string) ([]OutputFile, error) {
 	return files, nil
 }
 
-// storeStubFile is the OutputFile of a store file whose template is still a
-// stub: the header and the package clause, no import, no declaration. e is nil
-// for a fixed file.
-//
-// It is the one constructor the stubs share. A concern that gives a file a
-// body stops calling it for that file and builds the OutputFile itself, with
-// the file's real imports and its own data type.
-func storeStubFile(path, template string, e *ir.Entity) OutputFile {
-	return OutputFile{
-		Path:     path,
-		Package:  packageStore,
-		Imports:  nil,
-		Template: template,
-		Data:     fileData{Package: packageStore, Entity: e},
-	}
-}
-
 // storeDeclarations returns the store package's declarations that the
 // templates emit for s: the cursor codec's, then each concern's. Unsorted;
 // declarationSet sorts and deduplicates.
