@@ -1,0 +1,4 @@
+lapigo.yaml:5:40: default "cheap" is not a valid decimal for field "price"
+   5 |       price: { type: decimal, default: cheap }
+     |                                        ^^^^^
+   a decimal default is a plain decimal number such as `12.50` or `-3`; NaN, Infinity and hexadecimal forms are not accepted

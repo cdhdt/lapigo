@@ -1,0 +1,10 @@
+entities:
+  article:
+    fields:
+      id: { type: uuid, pk: true }
+      status: { type: enum, values: [draft, published], default: draft }
+  zzz_widget:
+    fields:
+      id: { type: uuid, pk: true }
+      size: { type: int, default: big }
+      label: { type: string, max: 2, default: abc }

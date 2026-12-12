@@ -1,0 +1,5 @@
+entities:
+  article:
+    fields:
+      id: { type: uuid, pk: true }
+      owner: { type: uuid, default: "123e4567-e89b-12d3-a456" }

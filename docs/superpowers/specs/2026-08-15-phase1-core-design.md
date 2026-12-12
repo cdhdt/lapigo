@@ -329,7 +329,7 @@ entities:
 | `values` | Enum members. Emits a `CHECK` constraint. |
 | `target` | `belongsTo` target entity. |
 | `on_delete` | `restrict` (default), `cascade`, `set_null`. |
-| `default` | `now`, `uuid`, or a literal. **Supplied at insert when the request omits the field.** The field stays settable — a client may send it on create and on update (§6.5). |
+| `default` | `now`, `uuid`, or a literal. **Supplied at insert when the request omits the field.** The field stays settable — a client may send it on create and on update (§6.5). The validator refuses a default the column cannot hold — see §3.1.1. |
 | `readonly` | Persisted and returned, **never accepted from a request** — not on create, not on update. This, not `default:`, is how a field is made unsettable. |
 | `immutable` | Accepted on create, rejected on update. |
 | `version` | Optimistic concurrency column. At most one per entity, and constrained by §3.6. Excluded from both input types (§6.5). |
@@ -345,6 +345,49 @@ a CRUD API in which the status can never be changed, and it deleted the
 commonest field shape in the format: optional, with a fallback. `default:` now
 means only what its name says, and the two options compose:
 `default: now, readonly: true` is the `created_at` shape, spelled out.
+
+#### 3.1.1 What a `default:` may be
+
+A default is written into the migration (§13, 2026-08-22: `now` as `CURRENT_TIMESTAMP`, a
+literal as a quoted SQL string Postgres coerces to the column's type, `uuid`
+not at all) and into the enum's `CHECK`. One the column cannot hold applies
+cleanly and then fails every create that leaves the field out, a `500` from a
+schema that validated clean (#68). The validator therefore refuses it, with the
+diagnostic on the value after `default:`. Postgres decides what "cannot hold"
+means, and the validator's test tier applies the emitted DDL, and a row that
+relies on the default, to a real server for every verdict it reaches.
+
+| Field type | A literal default must be |
+|---|---|
+| `enum` | exactly one of `values:` (the `CHECK` is a case-sensitive `IN` list) |
+| `string` with `max:` | at most `max` characters — runes, as `varchar(n)` counts them |
+| `string`, `text` | any text without NUL |
+| `int`, `bigint` | a whole number in decimal digits within 32 / 64 bits |
+| `float` | a JSON-grammar number within double precision (no `NaN`, no `Infinity`) |
+| `decimal` | a JSON-grammar number within numeric's limits (131072 digits before the point, scale at most 16383) |
+| `bool` | `true` or `false`, any case |
+| `date` | `YYYY-MM-DD`, a real day, year 0001 to 9999 |
+| `timestamp` | RFC 3339 with an explicit offset, year 0001 to 9999, at most six fractional digits |
+| `uuid` | `8-4-4-4-12` hexadecimal digits |
+| `json` | valid JSON that `jsonb` stores (no `\u0000`, numbers within numeric's limits) |
+
+`default: now` keeps its meaning and is accepted on `timestamp` and `date`
+fields only; `default: uuid` on `uuid` and `text` fields, and on a `string`
+whose `max:` is at least 36, the length of what it mints. Either on another
+type is rejected: the DDL does not apply (`now` on an `int`), the first
+create fails (`uuid` on an enum), or the column fills with text that is not
+what the keyword means (`now` on a `text`). A NUL character in any literal is rejected.
+
+The validator is deliberately **stricter than Postgres** where the server's
+leniency depends on its version or session settings, or would not survive the
+generated JSON API: `0x10`, `1_000`, `+5` and surrounding blanks for an
+integer; `yes`/`on`/`1` for a bool; `today`, `12/12/2026` and `infinity` for
+a date; an offset-less timestamp (read in the session's time zone, so one
+migration could store two instants); `NaN` and `Infinity`; and a `varchar(n)`
+default whose only excess is trailing blanks (Postgres truncates those
+silently, so the stored default would not be the one written). Every such row is listed, with its reason, in
+`internal/validate/defaults_corpus_test.go`, and the database test fails on a
+row that is stricter without saying why.
 
 `readonly:` subsumes `immutable:` — a field never accepted from a request is
 also never accepted on update — so writing both is legal and redundant.
@@ -2144,3 +2187,4 @@ A change here is a change to the contract — record it, do not make it silently
 | 2026-09-11 | §10, §5.6 | Step 6's row grows to include `model.Optional[T]` (all three states, all six methods) and the `CreateInput`/`UpdateInput` struct types — membership and member type only, not `Validate`. Step 7's row narrows to input validation, the store, the cursor codec and the keyset predicate. §5.6's table now attributes `ECreateInput`/`EUpdateInput` to step 6 and `ECreateInput.Validate`/`EUpdateInput.Validate` to step 7 | Issue #62, building step 6 (#27): §6.3's hook signatures name `*model.<Entity>CreateInput`/`UpdateInput` directly, and those two Go identifiers have to resolve for `internal/gen/compile_test.go`'s `go build ./...` to pass. Measured directly against the `full` and `no_list` fixtures (both declare `create`/`update`) with the hooks templates in place and nothing else changed: `full/internal/gen/hooks/article.go:22:57: undefined: model.ArticleCreateInput`, repeated for `ArticleUpdateInput`, `EventCreateInput` and `EventUpdateInput`. The old row order — "7 depends on 6" while 6 needs 7's own types to compile — was backwards, not merely incomplete: a step whose own package cannot type-check is not a step boundary, and `make check` is meant to be green at every one. Stubbing empty structs to force a green build instead was rejected: it would have `model`-package, `HasCreate()`-gated declarations originate from step 6's commit while §5.6 and `names.go` explicitly earmarked them for step 7's, and would ship a type with none of §6.5's actual content (no member carried the field it is named for). `Validate` stays step 7's because nothing about hooks needs it, and because it is still the first method §5.6's table predicts on a receiver `internal/validate`'s `reservedMethodNames` covers — step 6's hooks live on `<Entity>Hooks`/`Noop<Entity>Hooks`, receivers that carry no entity field, so §5.6's own containment debt (its "what this does not yet check") first becomes checkable in step 7, unmoved by this change. |
 | 2026-12-12 | §3.1, §3.2, §6.5 | An entity that declares `create` must have a primary key that is a plain `uuid` field — not another scalar, not a `belongsTo`; the validator rejects it with a position on the `pk` field. Identity and client-supplied keys are deferred to 1.5 (#76). | Building the store (step 7): §6.5 keeps `pk` out of `CreateInput` because §3.2 mints the key client-side, but §3.2 mints only `uuid`, and the DDL emits no identity or default for any other key type. A `bigint` or `slug` key validated clean and failed every create with `23502` (a 500); a `belongsTo` key received a random uuid and failed every create with `23503` (a 409). Same treatment as the `readonly` + required + no-default rule of §6.5. |
 | 2026-12-12 | §3.3 | Rule 4 gains `float`: no sort key may be `decimal`, `float` or `json`. The validator rejects it with the same diagnostic shape as `decimal`. Encoding non-finite values in the cursor is not done in phase 1; it can be reopened if a real need for sorting on a float appears. | Issue #72: a `double precision` column can hold `NaN`, `Infinity` and `-Infinity`, and a list page ending on such a row made `encodeCursor` fail with `json: unsupported value: NaN`, a `500` with every later page unreachable. Special strings in the cursor would add syntax to the wire format for an edge case. |
+| 2026-12-12 | §3.1.1 (new), §2.2 | The validator refuses a `default:` the column cannot hold: an enum default outside `values:`, a string longer than `max:` (in runes), a literal that is not a valid value of the field's type, and `now` / `uuid` on a type that cannot hold what they produce. `ir.DefaultValue` gains `Span`, the written value, which the diagnostic blames. Defined by Postgres's own verdict, held by a database test over a corpus; stricter than Postgres only where listed. | Issue #68: `{type: enum, values: [a, b], default: bogus}` and `{type: string, max: 3, default: toolong}` validated with zero diagnostics, and every create that omitted the field was a `500` (a CHECK violation, `value too long for type character varying(3)`). Applying the same schemas' DDL to a real server showed the same class on every other type (`'3000000000'` for an `int`, `'2026-02-30'` for a `date`, `CURRENT_TIMESTAMP` for an `int` column, which does not even apply). |
