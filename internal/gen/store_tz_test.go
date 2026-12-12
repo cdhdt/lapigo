@@ -166,7 +166,11 @@ func raceDetectorAvailable(t *testing.T) bool {
 // store's methods are meant to be called from many goroutines, one connection
 // each; a data race in what they share (the statement text builder, the
 // hooks accessor, the package-level state of the cursor codec) is found here
-// or nowhere.
+// or nowhere. The driver therefore runs two readers at once, each through its
+// own ArticleStore: with one, the only store call in flight at any moment was
+// the reader's and nothing could race. The writers use plain SQL. A counter
+// added to encodeCursor with no synchronisation fails this test with
+// "WARNING: DATA RACE" and passes it with only one reader.
 func TestStorePagination_Race(t *testing.T) {
 	dbURL := requireTestDatabase(t)
 	if testing.Short() {
