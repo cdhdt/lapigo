@@ -5,6 +5,8 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
 	"example.com/lapigotest/internal/gen/model"
 )
@@ -58,6 +60,12 @@ func (s *BlogPostStore) List(ctx context.Context, q BlogPostListQuery) ([]model.
 	}
 	if limit < 1 || limit > MaxLimit {
 		return nil, nil, fmt.Errorf("blog_post list: %w: limit %d outside 1..%d", ErrInvalidQuery, q.Limit, MaxLimit)
+	}
+	if q.Status != nil && strings.IndexByte(string(*q.Status), 0) >= 0 {
+		return nil, nil, fmt.Errorf("blog_post list: %w: filter status contains a NUL byte", ErrInvalidQuery)
+	}
+	if q.Status != nil && !utf8.ValidString(string(*q.Status)) {
+		return nil, nil, fmt.Errorf("blog_post list: %w: filter status is not valid UTF-8", ErrInvalidQuery)
 	}
 
 	// Decoded before anything is sent: a forged cursor never reaches the

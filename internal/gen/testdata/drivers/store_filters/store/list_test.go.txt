@@ -1,0 +1,374 @@
+package store
+
+// This file is not Go source in this repository: it is the list driver
+// TestGeneratedStore_Postgres copies, as list_test.go, into the store package
+// of the `store_filters` fixture's generated module, with __MODULE__ replaced
+// by that module's path. It is about one thing (issue #116): a filter value
+// that Postgres would refuse is refused by List before anything is sent, with
+// ErrInvalidQuery and a message that names the filter, and the last value
+// Postgres does hold is still accepted.
+//
+// It states each refusal three ways, because each alone can be satisfied by
+// the wrong guard:
+//
+//   - the store refuses the value, with the exact text, and sends nothing
+//     (failingDB fails the test on any statement);
+//   - Postgres, handed the same value as a parameter, answers the SQLSTATE the
+//     issue measured, or, for the values the driver mangles before Postgres
+//     sees them, a different value than the one sent;
+//   - a row holding the last value Postgres keeps is found by a List that
+//     filters on it, so a guard that is a hair too strict is as red as one
+//     that is a hair too loose.
+//
+// Every name here starts with "probe": the drivers of a fixture are compiled
+// together into one package.
+
+import (
+	"context"
+	"errors"
+	"math/big"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODULE__/internal/gen/model"
+)
+
+const probeID = "00000000-0000-4000-8000-000000000001"
+
+// probePow10 is 10^n.
+func probePow10(n int) *big.Int {
+	return new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(n)), nil)
+}
+
+// probeNumeric is the pgtype.Numeric of int * 10^exp.
+func probeNumeric(i *big.Int, exp int32) pgtype.Numeric {
+	return pgtype.Numeric{Int: i, Exp: exp, Valid: true}
+}
+
+// probeRefusals are the filter values List refuses, each with the text of its
+// error. Every message begins with the same "probe list: invalid list query: ".
+var probeRefusals = []struct {
+	name string
+	q    ProbeListQuery
+	want string
+}{
+	{"a string filter of invalid UTF-8", ProbeListQuery{Name: ptr("\xff\xfe")},
+		"probe list: invalid list query: filter name is not valid UTF-8"},
+	{"a string filter of a truncated sequence", ProbeListQuery{Name: ptr("ab\xe2\x82")},
+		"probe list: invalid list query: filter name is not valid UTF-8"},
+	{"a string filter of a UTF-16 surrogate", ProbeListQuery{Name: ptr("\xed\xa0\x80")},
+		"probe list: invalid list query: filter name is not valid UTF-8"},
+	{"a string filter of a NUL", ProbeListQuery{Name: ptr("a\x00b")},
+		"probe list: invalid list query: filter name contains a NUL byte"},
+	{"a string filter of a NUL and invalid UTF-8 names the NUL", ProbeListQuery{Name: ptr("\xff\x00")},
+		"probe list: invalid list query: filter name contains a NUL byte"},
+	{"a text filter of invalid UTF-8", ProbeListQuery{Note: ptr("\xff\xfe")},
+		"probe list: invalid list query: filter note is not valid UTF-8"},
+	{"a text filter of a code point past U+10FFFF", ProbeListQuery{Note: ptr("\xf4\x90\x80\x80")},
+		"probe list: invalid list query: filter note is not valid UTF-8"},
+	{"a text filter of a NUL", ProbeListQuery{Note: ptr("\x00")},
+		"probe list: invalid list query: filter note contains a NUL byte"},
+	{"an enum filter of a NUL", ProbeListQuery{State: ptr(model.ProbeState("x\x00"))},
+		"probe list: invalid list query: filter state contains a NUL byte"},
+	{"an enum filter of invalid UTF-8", ProbeListQuery{State: ptr(model.ProbeState("\xff"))},
+		"probe list: invalid list query: filter state is not valid UTF-8"},
+
+	{"a timestamp in year 300000", ProbeListQuery{At: ptr(time.Date(300000, 1, 1, 0, 0, 0, 0, time.UTC))},
+		"probe list: invalid list query: filter at is outside the timestamp range (4714-11-24 BC to 294276-12-31)"},
+	{"a timestamp on the first instant past the range", ProbeListQuery{At: ptr(time.Date(294277, 1, 1, 0, 0, 0, 0, time.UTC))},
+		"probe list: invalid list query: filter at is outside the timestamp range (4714-11-24 BC to 294276-12-31)"},
+	{"a timestamp a nanosecond before the range", ProbeListQuery{At: ptr(time.Date(-4713, 11, 24, 0, 0, 0, 0, time.UTC).Add(-time.Nanosecond))},
+		"probe list: invalid list query: filter at is outside the timestamp range (4714-11-24 BC to 294276-12-31)"},
+	{"a timestamp in year -5000", ProbeListQuery{At: ptr(time.Date(-5000, 1, 1, 0, 0, 0, 0, time.UTC))},
+		"probe list: invalid list query: filter at is outside the timestamp range (4714-11-24 BC to 294276-12-31)"},
+	{"a timestamp of a billion years back, which pgx wraps into range", ProbeListQuery{At: ptr(time.Date(-1000000000, 1, 1, 0, 0, 0, 0, time.UTC))},
+		"probe list: invalid list query: filter at is outside the timestamp range (4714-11-24 BC to 294276-12-31)"},
+	{"a timestamp whose instant, not its zone, is past the range", ProbeListQuery{At: ptr(time.Date(294277, 1, 1, 6, 0, 0, 0, time.FixedZone("UTC+5", 5*3600)))},
+		"probe list: invalid list query: filter at is outside the timestamp range (4714-11-24 BC to 294276-12-31)"},
+
+	{"a date a day before the range", ProbeListQuery{Day: ptr(time.Date(-4713, 11, 23, 0, 0, 0, 0, time.UTC))},
+		"probe list: invalid list query: filter day is outside the date range (4714-11-24 BC to 5874897-12-31)"},
+	{"a date a day past the range", ProbeListQuery{Day: ptr(time.Date(5874898, 1, 1, 0, 0, 0, 0, time.UTC))},
+		"probe list: invalid list query: filter day is outside the date range (4714-11-24 BC to 5874897-12-31)"},
+	{"a date in year -5000", ProbeListQuery{Day: ptr(time.Date(-5000, 1, 1, 0, 0, 0, 0, time.UTC))},
+		"probe list: invalid list query: filter day is outside the date range (4714-11-24 BC to 5874897-12-31)"},
+	{"a date of a billion years on, which pgx wraps into range", ProbeListQuery{Day: ptr(time.Date(1000000000, 1, 1, 0, 0, 0, 0, time.UTC))},
+		"probe list: invalid list query: filter day is outside the date range (4714-11-24 BC to 5874897-12-31)"},
+	{"a date whose UTC day is before the range", ProbeListQuery{Day: ptr(time.Date(-4713, 11, 24, 3, 0, 0, 0, time.FixedZone("UTC+5", 5*3600)))},
+		"probe list: invalid list query: filter day is outside the date range (4714-11-24 BC to 5874897-12-31)"},
+
+	{"a decimal with a scale of 16384", ProbeListQuery{Price: ptr(probeNumeric(big.NewInt(1), -16384))},
+		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
+	{"a zero decimal with a scale of 16384", ProbeListQuery{Price: ptr(probeNumeric(big.NewInt(0), -16384))},
+		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
+	{"a decimal with a scale of a billion, which pgx had not finished encoding after a minute", ProbeListQuery{Price: ptr(probeNumeric(big.NewInt(1), -1000000000))},
+		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
+	{"a decimal of 131073 digits before the point", ProbeListQuery{Price: ptr(probeNumeric(probePow10(131072), 0))},
+		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
+	{"a decimal of 10^131072 written with an exponent", ProbeListQuery{Price: ptr(probeNumeric(big.NewInt(1), 131072))},
+		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
+	{"a decimal whose digits and exponent together pass 131072", ProbeListQuery{Price: ptr(probeNumeric(probePow10(131071), 1))},
+		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
+	{"a negative decimal of 131073 digits", ProbeListQuery{Price: ptr(probeNumeric(new(big.Int).Neg(probePow10(131072)), 0))},
+		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
+	{"a decimal of 147456 digits at the deepest scale", ProbeListQuery{Price: ptr(probeNumeric(probePow10(147455), -16383))},
+		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
+	{"a decimal too wide to count digits of", ProbeListQuery{Price: ptr(probeNumeric(probePow10(200000), 0))},
+		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
+
+	// A filter that is not set to a value at all binds NULL, `col = NULL`
+	// matches nothing, and the page would be empty without a word.
+	{"an unset decimal", ProbeListQuery{Price: &pgtype.Numeric{}},
+		"probe list: invalid list query: filter price is not a valid decimal"},
+	{"an unset uuid", ProbeListQuery{Ref: &pgtype.UUID{}},
+		"probe list: invalid list query: filter ref is not a valid uuid"},
+
+	{"the first bad filter in declaration order is the one named", ProbeListQuery{Day: ptr(time.Date(5874898, 1, 1, 0, 0, 0, 0, time.UTC)), Name: ptr("\xff")},
+		"probe list: invalid list query: filter name is not valid UTF-8"},
+}
+
+func TestProbeList_RefusesWhatPostgresRefuses(t *testing.T) {
+	for _, tc := range probeRefusals {
+		t.Run(tc.name, func(t *testing.T) {
+			// The subtest's own t: a statement that reaches the database
+			// fails this case, and the cases after it still run.
+			s := &ProbeStore{DB: failingDB{t}}
+			items, next, err := s.List(context.Background(), tc.q)
+			if !errors.Is(err, ErrInvalidQuery) {
+				t.Fatalf("List error = %v, want one wrapping ErrInvalidQuery", err)
+			}
+			if err.Error() != tc.want {
+				t.Errorf("List error = %q, want %q", err.Error(), tc.want)
+			}
+			if items != nil || next != nil {
+				t.Errorf("List returned (%v, %v) alongside its error", items, next)
+			}
+		})
+	}
+}
+
+// probeSQLState is the SQLSTATE err carries, or "" when it carries none.
+func probeSQLState(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code
+	}
+	return ""
+}
+
+// What Postgres answers when the value is sent as it is: the errors the issue
+// measured, bare, in place of ErrInvalidQuery. Each is a value probeRefusals
+// refuses. A row of this table that stopped failing would mean the guard
+// refuses a value Postgres holds.
+func TestProbeList_PostgresRefusesTheSameValues(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+
+	for _, tc := range []struct {
+		name string
+		col  string
+		val  any
+		code string
+		text string
+	}{
+		{"a string of invalid UTF-8", "name", "\xff\xfe", "22021", `invalid byte sequence for encoding "UTF8": 0xff`},
+		{"a string of a truncated sequence", "name", "ab\xe2\x82", "22021", `invalid byte sequence for encoding "UTF8": 0xe2 0x82`},
+		{"a string of a UTF-16 surrogate", "name", "\xed\xa0\x80", "22021", `invalid byte sequence for encoding "UTF8": 0xed 0xa0 0x80`},
+		{"a string of a NUL", "name", "a\x00b", "22021", `invalid byte sequence for encoding "UTF8": 0x00`},
+		{"a text of invalid UTF-8", "note", "\xff\xfe", "22021", `invalid byte sequence for encoding "UTF8": 0xff`},
+		{"a text of a code point past U+10FFFF", "note", "\xf4\x90\x80\x80", "22021", `invalid byte sequence for encoding "UTF8": 0xf4 0x90 0x80 0x80`},
+		{"an enum of a NUL", "state", model.ProbeState("x\x00"), "22021", `invalid byte sequence for encoding "UTF8": 0x00`},
+		{"an enum of invalid UTF-8", "state", model.ProbeState("\xff"), "22021", `invalid byte sequence for encoding "UTF8": 0xff`},
+
+		{"a timestamp in year 300000", "at", time.Date(300000, 1, 1, 0, 0, 0, 0, time.UTC), "22008", "timestamp out of range"},
+		{"a timestamp past the range by a microsecond", "at", time.Date(294277, 1, 1, 0, 0, 0, 0, time.UTC), "22008", "timestamp out of range"},
+		{"a timestamp a microsecond before the range", "at", time.Date(-4713, 11, 23, 23, 59, 59, 999999000, time.UTC), "22008", "timestamp out of range"},
+		{"a timestamp in year -5000", "at", time.Date(-5000, 1, 1, 0, 0, 0, 0, time.UTC), "22008", "timestamp out of range"},
+		{"a date a day before the range", "day", time.Date(-4713, 11, 23, 0, 0, 0, 0, time.UTC), "22008", "date out of range"},
+		{"a date a day past the range", "day", time.Date(5874898, 1, 1, 0, 0, 0, 0, time.UTC), "22008", "date out of range"},
+		{"a date in year -5000", "day", time.Date(-5000, 1, 1, 0, 0, 0, 0, time.UTC), "22008", "date out of range"},
+
+		{"a decimal with a scale of 16384", "price", probeNumeric(big.NewInt(1), -16384), "22P03", `invalid scale in external "numeric" value`},
+		{"a zero decimal with a scale of 16384", "price", probeNumeric(big.NewInt(0), -16384), "22P03", `invalid scale in external "numeric" value`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var n int
+			err := c.QueryRow(context.Background(), "SELECT count(*) FROM probes WHERE "+tc.col+" = $1", tc.val).Scan(&n)
+			if got := probeSQLState(err); got != tc.code {
+				t.Fatalf("Postgres answered SQLSTATE %q (%v), want %q", got, err, tc.code)
+			}
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Message != tc.text {
+				t.Errorf("Postgres' message = %v, want %q", err, tc.text)
+			}
+		})
+	}
+}
+
+// The values probeRefusals refuses that Postgres never sees as such: pgx turns
+// them into a number of days or microseconds, or a count of digits, that
+// wraps, and what arrives is another value, with no error. A filter on it
+// would be a silently wrong page, which is the outcome spec §6.9.4 calls the
+// worst available.
+func TestProbeList_PgxWrapsTheValuesPostgresIsNeverShown(t *testing.T) {
+	c := testConn(t)
+	ctx := context.Background()
+
+	t.Run("a timestamp of a billion years back", func(t *testing.T) {
+		in := time.Date(-1000000000, 1, 1, 0, 0, 0, 0, time.UTC)
+		var out time.Time
+		if err := c.QueryRow(ctx, `SELECT $1::timestamptz`, in).Scan(&out); err != nil {
+			t.Fatalf("Postgres answered %v, want the wrapped value without an error", err)
+		}
+		if out.Equal(in) {
+			t.Errorf("the instant came back as itself (%v)", out)
+		}
+	})
+	t.Run("a date of a billion years on", func(t *testing.T) {
+		in := time.Date(1000000000, 1, 1, 0, 0, 0, 0, time.UTC)
+		var out time.Time
+		if err := c.QueryRow(ctx, `SELECT $1::date`, in).Scan(&out); err != nil {
+			t.Fatalf("Postgres answered %v, want the wrapped value without an error", err)
+		}
+		if out.Equal(in) {
+			t.Errorf("the date came back as itself (%v)", out)
+		}
+	})
+	for _, tc := range []struct {
+		name string
+		n    pgtype.Numeric
+		want string
+	}{
+		{"a decimal of 131073 digits", probeNumeric(probePow10(131072), 0), "0"},
+		{"a decimal of 10^131072", probeNumeric(big.NewInt(1), 131072), "0"},
+		{"a decimal of 10^262144, which comes back as 1", probeNumeric(big.NewInt(1), 262144), "1"},
+		{"a decimal of 10^200000", probeNumeric(probePow10(200000), 0), "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out string
+			if err := c.QueryRow(ctx, `SELECT $1::numeric::text`, tc.n).Scan(&out); err != nil {
+				t.Fatalf("Postgres answered %v, want the wrapped value without an error", err)
+			}
+			if out != tc.want {
+				t.Errorf("the number came back as %q, want the wrapped %q", out, tc.want)
+			}
+		})
+	}
+}
+
+// probeAccepted are the last values Postgres holds, and the ones next to
+// them that look like the refused ones. Each has a row that stores it, and a
+// List that filters on it must return that row and nothing else.
+var probeAccepted = []struct {
+	name string
+	// col is the column, and sql the literal the row stores in it.
+	col string
+	sql string
+	q   ProbeListQuery
+}{
+	{"the empty string", "name", `''`, ProbeListQuery{Name: ptr("")}},
+	{"a string of multi-byte characters", "name", `'héllo, 世界'`, ProbeListQuery{Name: ptr("héllo, 世界")}},
+	{"a string of the last code point", "name", `E'\U0010FFFF'`, ProbeListQuery{Name: ptr("\U0010FFFF")}},
+	{"a string of U+FFFE, which is valid UTF-8", "name", `E'￾'`, ProbeListQuery{Name: ptr("￾")}},
+	{"a text of the last code point", "note", `E'\U0010FFFF'`, ProbeListQuery{Note: ptr("\U0010FFFF")}},
+	{"an enum value", "state", `'closed'`, ProbeListQuery{State: ptr(model.ProbeStateClosed)}},
+
+	{"the first timestamp", "at", `'4714-11-24 00:00:00+00 BC'`, ProbeListQuery{At: ptr(time.Date(-4713, 11, 24, 0, 0, 0, 0, time.UTC))}},
+	{"the last timestamp", "at", `'294276-12-31 23:59:59.999999+00'`, ProbeListQuery{At: ptr(time.Date(294276, 12, 31, 23, 59, 59, 999999000, time.UTC))}},
+	{"the last timestamp, in a zone that writes it as the next year", "at", `'294276-12-31 23:59:59.999999+00'`,
+		ProbeListQuery{At: ptr(time.Date(294277, 1, 1, 4, 59, 59, 999999000, time.FixedZone("UTC+5", 5*3600)))}},
+	{"the first timestamp, in a zone that writes it the day before", "at", `'4714-11-24 00:00:00+00 BC'`,
+		ProbeListQuery{At: ptr(time.Date(-4713, 11, 23, 19, 0, 0, 0, time.FixedZone("UTC-5", -5*3600)))}},
+	{"a timestamp in year 1", "at", `'0001-01-01 00:00:00+00'`, ProbeListQuery{At: ptr(time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC))}},
+
+	{"the first date", "day", `'4714-11-24 BC'`, ProbeListQuery{Day: ptr(time.Date(-4713, 11, 24, 0, 0, 0, 0, time.UTC))}},
+	{"the last date", "day", `'5874897-12-31'`, ProbeListQuery{Day: ptr(time.Date(5874897, 12, 31, 0, 0, 0, 0, time.UTC))}},
+	{"the last date, at the end of its day", "day", `'5874897-12-31'`, ProbeListQuery{Day: ptr(time.Date(5874897, 12, 31, 23, 59, 59, 0, time.UTC))}},
+	{"the last date, in a zone that writes it as the next year", "day", `'5874897-12-31'`,
+		ProbeListQuery{Day: ptr(time.Date(5874898, 1, 1, 3, 0, 0, 0, time.FixedZone("UTC+5", 5*3600)))}},
+
+	{"a decimal of 131072 digits before the point", "price", `repeat('9', 131072)::numeric`,
+		ProbeListQuery{Price: ptr(probeNumeric(new(big.Int).Sub(probePow10(131072), big.NewInt(1)), 0))}},
+	{"a negative decimal of 131072 digits before the point", "price", `-repeat('9', 131072)::numeric`,
+		ProbeListQuery{Price: ptr(probeNumeric(new(big.Int).Neg(new(big.Int).Sub(probePow10(131072), big.NewInt(1))), 0))}},
+	{"a decimal of 10^131071, written with an exponent", "price", `('1' || repeat('0', 131071))::numeric`,
+		ProbeListQuery{Price: ptr(probeNumeric(big.NewInt(1), 131071))}},
+	{"a decimal of a scale of 16383", "price", `'1e-16383'::numeric`,
+		ProbeListQuery{Price: ptr(probeNumeric(big.NewInt(1), -16383))}},
+	{"a decimal at both ends of numeric's range", "price", `(repeat('9', 131072) || '.' || repeat('9', 16383))::numeric`,
+		ProbeListQuery{Price: ptr(probeNumeric(new(big.Int).Sub(probePow10(147455), big.NewInt(1)), -16383))}},
+	{"zero with a large exponent", "price", `0`, ProbeListQuery{Price: ptr(probeNumeric(big.NewInt(0), 1000000))}},
+	{"a decimal with no mantissa", "price", `0`, ProbeListQuery{Price: ptr(pgtype.Numeric{Valid: true})}},
+	{"NaN, which Postgres holds", "price", `'NaN'::numeric`, ProbeListQuery{Price: ptr(pgtype.Numeric{NaN: true, Valid: true})}},
+	{"Infinity, which Postgres holds", "price", `'Infinity'::numeric`, ProbeListQuery{Price: ptr(pgtype.Numeric{InfinityModifier: pgtype.Infinity, Valid: true})}},
+	// pgx writes NaN and the infinities without reading the mantissa or the
+	// exponent, so what those members hold is not a reason to refuse.
+	{"NaN with a scale numeric could not hold", "price", `'NaN'::numeric`, ProbeListQuery{Price: ptr(pgtype.Numeric{NaN: true, Exp: -1000000000, Valid: true})}},
+	{"-Infinity with a mantissa numeric could not hold", "price", `'-Infinity'::numeric`,
+		ProbeListQuery{Price: ptr(pgtype.Numeric{InfinityModifier: pgtype.NegativeInfinity, Int: probePow10(200000), Valid: true})}},
+}
+
+func TestProbeList_AcceptsTheLastValuePostgresHolds(t *testing.T) {
+	c := testConn(t)
+
+	for _, tc := range probeAccepted {
+		t.Run(tc.name, func(t *testing.T) {
+			resetTables(t, c)
+			ctx := context.Background()
+			// Another row, so that a filter that matched everything shows.
+			if _, err := c.Exec(ctx, `INSERT INTO probes (id) VALUES ('00000000-0000-4000-8000-000000000002')`); err != nil {
+				t.Fatalf("inserting the other row: %v", err)
+			}
+			if _, err := c.Exec(ctx, `INSERT INTO probes (id, `+tc.col+`) VALUES ($1, `+tc.sql+`)`, probeID); err != nil {
+				t.Fatalf("inserting the row that holds %s: %v", tc.sql[:min(len(tc.sql), 40)], err)
+			}
+
+			items, next, err := (&ProbeStore{DB: c}).List(ctx, tc.q)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if len(items) != 1 || items[0].ID != mustUUID(t, probeID) || next != nil {
+				t.Errorf("List returned %d items (next %v), want the one row that holds the value", len(items), next)
+			}
+		})
+	}
+}
+
+// A string longer than the column's `max:` is a legal filter: the limit is on
+// what is stored. It matches no row, and is no error.
+func TestProbeList_AFilterLongerThanTheColumnMaxMatchesNothing(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+	if _, err := c.Exec(ctx, `INSERT INTO probes (id, name) VALUES ($1, 'short')`, probeID); err != nil {
+		t.Fatalf("inserting: %v", err)
+	}
+
+	items, next, err := (&ProbeStore{DB: c}).List(ctx, ProbeListQuery{Name: ptr(strings.Repeat("x", 21))})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(items) != 0 || next != nil {
+		t.Errorf("List returned %d items (next %v), want none", len(items), next)
+	}
+}
+
+// A refused List leaves the connection fit for the next: nothing was sent, so
+// there is no aborted transaction to inherit.
+func TestProbeList_ARefusalLeavesTheConnectionUsable(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	s := &ProbeStore{DB: c}
+	ctx := context.Background()
+
+	if _, _, err := s.List(ctx, ProbeListQuery{Note: ptr("\xff")}); !errors.Is(err, ErrInvalidQuery) {
+		t.Fatalf("List error = %v, want one wrapping ErrInvalidQuery", err)
+	}
+	if _, _, err := s.List(ctx, ProbeListQuery{Note: ptr("fine")}); err != nil {
+		t.Errorf("the List after the refusal failed: %v", err)
+	}
+}

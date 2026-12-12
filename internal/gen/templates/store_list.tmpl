@@ -6,7 +6,9 @@ Nearly logic-free, per spec §5.1: every identifier, every fragment of
 statement text, every error format and every expression that is bound arrives
 already decided in a Data struct built by store_list.go. The only control flow
 is iteration over lists the IR already orders -- never a map (spec §5.3) -- and
-the {{if}}s that select which checks a filter of a given type has.
+the {{if}} that selects whether List defines numericFits (only a decimal filter
+calls it). The refusals of a filter are a list the generator built, one guard
+per value the database refuses, each an expression and a message.
 
 Every argument of b.lit is a raw string literal the generator wrote; nothing a
 request carries is ever text of a statement (CLAUDE.md, "Rules for generated
@@ -27,9 +29,12 @@ const (
 )
 
 // ErrInvalidQuery is what a list query the store refuses wraps: a page size
-// outside 1..MaxLimit, or a filter value that could never match a row. Nothing
-// had been sent to the database when it was returned. Test for it with
-// errors.Is; httpapi answers 400.
+// outside 1..MaxLimit, a filter value that could never match a row (an unset
+// uuid or decimal), or one the database would refuse or, worse, be sent as
+// another value: text that is not valid UTF-8 or holds a NUL byte, a
+// timestamp or date outside what Postgres holds, a decimal outside numeric's
+// range. Nothing had been sent to the database when it was returned. Test for
+// it with errors.Is; httpapi answers 400.
 var ErrInvalidQuery = errors.New("invalid list query")
 {{- end -}}
 
@@ -88,15 +93,41 @@ func (s *{{.StoreType}}) List(ctx context.Context, q {{.ListQuery}}) ([]model.{{
 	if limit < 1 || limit > MaxLimit {
 		return nil, nil, fmt.Errorf({{.LimitFormat}}, ErrInvalidQuery, q.Limit, MaxLimit)
 	}
-{{- range .Filters}}
-{{- if .CheckValid}}
-	if q.{{.GoName}} != nil && !q.{{.GoName}}.Valid {
-		return nil, nil, fmt.Errorf({{.InvalidFormat}}, ErrInvalidQuery)
+{{- if .NumericFits}}
+
+	// numericFits reports whether numeric can hold n, as pgx writes it: at
+	// most {{.NumericMaxIntegerDigits}} digits before the decimal point and a scale of at most
+	// {{.NumericMaxScale}}. Past the scale Postgres answers SQLSTATE 22P03. Past the digits it
+	// answers nothing: pgx writes the weight in 16 bits, so the number
+	// arrives as another one and the page is silently wrong. NaN and the
+	// infinities are numerics, whatever their other members hold.
+	numericFits := func(n pgtype.Numeric) bool {
+		if n.NaN || n.InfinityModifier != pgtype.Finite {
+			return true
+		}
+		if n.Exp < -{{.NumericMaxScale}} {
+			return false
+		}
+		if n.Int == nil || n.Int.Sign() == 0 {
+			return true
+		}
+		// A mantissa this long has more digits than numeric holds in all.
+		// Refused before it is counted: converting a number of the caller's
+		// choosing, a million digits wide, is not free.
+		if n.Int.BitLen() > {{.NumericMaxBits}} {
+			return false
+		}
+		digits := len(n.Int.String())
+		if n.Int.Sign() < 0 {
+			digits-- // the sign
+		}
+		return int64(digits)+int64(n.Exp) <= {{.NumericMaxIntegerDigits}}
 	}
 {{- end}}
-{{- if .CheckNUL}}
-	if q.{{.GoName}} != nil && strings.IndexByte(*q.{{.GoName}}, 0) >= 0 {
-		return nil, nil, fmt.Errorf({{.NULFormat}}, ErrInvalidQuery)
+{{- range .Filters}}
+{{- range .Guards}}
+	if {{.Cond}} {
+		return nil, nil, fmt.Errorf({{.Format}}, ErrInvalidQuery)
 	}
 {{- end}}
 {{- end}}

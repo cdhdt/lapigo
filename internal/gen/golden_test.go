@@ -75,6 +75,11 @@ var goldenCases = []string{
 	// required decimal member, which the model holds by value and which still
 	// share memory, and an optional enum. See the fixture's own header.
 	"store_copies",
+
+	// store_filters is the list filter corpus (issue #116): a filter of every
+	// type, tried one value at a time against Postgres. See the fixture's own
+	// header.
+	"store_filters",
 }
 
 // TestGolden_NoOrphanFixtures fails on a testdata/*.yaml that no case runs.

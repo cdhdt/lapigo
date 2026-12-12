@@ -17,7 +17,10 @@ const (
 )
 
 // ErrInvalidQuery is what a list query the store refuses wraps: a page size
-// outside 1..MaxLimit, or a filter value that could never match a row. Nothing
-// had been sent to the database when it was returned. Test for it with
-// errors.Is; httpapi answers 400.
+// outside 1..MaxLimit, a filter value that could never match a row (an unset
+// uuid or decimal), or one the database would refuse or, worse, be sent as
+// another value: text that is not valid UTF-8 or holds a NUL byte, a
+// timestamp or date outside what Postgres holds, a decimal outside numeric's
+// range. Nothing had been sent to the database when it was returned. Test for
+// it with errors.Is; httpapi answers 400.
 var ErrInvalidQuery = errors.New("invalid list query")

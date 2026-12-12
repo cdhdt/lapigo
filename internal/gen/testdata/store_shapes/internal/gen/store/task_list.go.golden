@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"example.com/lapigotest/internal/gen/model"
 )
@@ -62,8 +63,17 @@ func (s *TaskStore) List(ctx context.Context, q TaskListQuery) ([]model.Task, *s
 	if limit < 1 || limit > MaxLimit {
 		return nil, nil, fmt.Errorf("task list: %w: limit %d outside 1..%d", ErrInvalidQuery, q.Limit, MaxLimit)
 	}
+	if q.State != nil && strings.IndexByte(string(*q.State), 0) >= 0 {
+		return nil, nil, fmt.Errorf("task list: %w: filter state contains a NUL byte", ErrInvalidQuery)
+	}
+	if q.State != nil && !utf8.ValidString(string(*q.State)) {
+		return nil, nil, fmt.Errorf("task list: %w: filter state is not valid UTF-8", ErrInvalidQuery)
+	}
 	if q.Owner != nil && strings.IndexByte(*q.Owner, 0) >= 0 {
 		return nil, nil, fmt.Errorf("task list: %w: filter owner contains a NUL byte", ErrInvalidQuery)
+	}
+	if q.Owner != nil && !utf8.ValidString(*q.Owner) {
+		return nil, nil, fmt.Errorf("task list: %w: filter owner is not valid UTF-8", ErrInvalidQuery)
 	}
 
 	// Decoded before anything is sent: a forged cursor never reaches the

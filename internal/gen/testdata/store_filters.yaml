@@ -1,0 +1,28 @@
+# store_filters is the store package's filter corpus (issue #116): one listing
+# entity with a filter of every type a filter can have, so that the values a
+# filter of each type can hold and Postgres refuses are tried against a
+# database, one type at a time. Nothing in the other fixtures reaches a text,
+# timestamp, date or decimal filter: full's are an enum and a uuid, and
+# store_shapes' an enum and a string.
+#
+# `name` has a `max:` so that a filter longer than it is seen to be accepted:
+# the length limit is a property of what is stored, not of what a query may
+# compare against.
+entities:
+  probe:
+    fields:
+      id:    { type: uuid, pk: true }
+      name:  { type: string, max: 20 }
+      note:  { type: text }
+      state: { type: enum, values: [open, closed] }
+      qty:   { type: int }
+      big:   { type: bigint }
+      ratio: { type: float }
+      price: { type: decimal }
+      flag:  { type: bool }
+      at:    { type: timestamp }
+      day:   { type: date }
+      ref:   { type: uuid }
+    sort: [id]
+    filters: [name, note, state, qty, big, ratio, price, flag, at, day, ref]
+    endpoints: [list]
