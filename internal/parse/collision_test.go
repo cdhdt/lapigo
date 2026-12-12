@@ -1,8 +1,10 @@
 package parse
 
 import (
+	"reflect"
 	"testing"
 
+	"github.com/cdhdt/lapigo/internal/diag"
 	"github.com/cdhdt/lapigo/internal/source"
 )
 
@@ -85,5 +87,34 @@ func TestBuildEntity_InvalidFieldNameDoesNotTriggerSpuriousGoNameCollision(t *te
 	}
 	if len(diags) != 1 {
 		t.Errorf("diags = %+v, want exactly 1 (the invalid-identifier diagnostic alone)", diags)
+	}
+}
+
+// TestBuildEntity_LeadingDigitFieldsStillCollide pins what spec §5.6 says
+// about two fields whose Go names are equal and begin with a digit: `_1x` and
+// `__1x` are both `1x`, and internal/parse reports that pair itself, before
+// the validator runs, on any field with a valid identifier for a name. The
+// validator leaves a leading-digit name out of its own collision comparisons
+// (its leading-digit fixtures); this is the one comparison that does not,
+// which is why §5.6 limits that sentence to the validator's.
+func TestBuildEntity_LeadingDigitFieldsStillCollide(t *testing.T) {
+	src := "entities:\n" +
+		"  article:\n" +
+		"    fields:\n" +
+		"      id: { type: uuid, pk: true }\n" +
+		"      _1x: { type: string }\n" +
+		"      __1x: { type: string }\n"
+	_, diags := Parse(source.File{Name: "lapigo.yaml", Src: []byte(src)})
+
+	want := []diag.Diagnostic{{
+		Severity:  diag.Error,
+		File:      "lapigo.yaml",
+		Pos:       source.Pos{Line: 6, Column: 7},
+		EndColumn: 11,
+		Message:   `field "__1x" and field "_1x" both produce Go field name "1x"`,
+		Hint:      "rename one field so their Go names don't collide (spec §5.6)",
+	}}
+	if !reflect.DeepEqual([]diag.Diagnostic(diags), want) {
+		t.Errorf("diagnostics = %+v, want %+v", diags, want)
 	}
 }

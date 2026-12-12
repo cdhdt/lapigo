@@ -1,0 +1,5 @@
+lapigo.yaml:12:7: primary key "b" is a belongsTo; its type "decimal" comes from primary key "code" of entity "a" and may not be a sort key
+   12 |       b: { type: belongsTo, target: b, pk: true }
+      |       ^
+   decimal values are not safely comparable through a JSON-encoded cursor (spec §3.3 rule 4); with no `sort:` written, `list` pages by the primary key, `-b` (spec §3.3)
+   a belongsTo has no type to give: give the primary key `code` of entity `a` a sortable type, declare an explicit `sort:` that ends in another unique field, or list `endpoints:` without `list`

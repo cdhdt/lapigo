@@ -1,0 +1,4 @@
+lapigo.yaml:2:3: entity "load_test" is written to file "load_test.go", which the Go toolchain compiles only as a test file
+   2 |   load_test:
+     |   ^^^^^^^^^
+   rename it so its name does not end in _test: the Go toolchain leaves a file ending in _test.go out of the build (spec §5.6)

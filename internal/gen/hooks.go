@@ -86,7 +86,7 @@ func planHooksFiles(s *ir.Schema, modulePath string) ([]OutputFile, error) {
 	files := []OutputFile{planHooksErrorFile()}
 
 	for _, e := range s.Entities {
-		if !e.HasCreate() && !e.HasUpdate() && !e.HasDelete() {
+		if !e.HasWrite() {
 			// Spec §5.6: hooks exists for an entity only once it has a
 			// write operation to hook. An entity with none -- list_only's
 			// note -- contributes no file at all.

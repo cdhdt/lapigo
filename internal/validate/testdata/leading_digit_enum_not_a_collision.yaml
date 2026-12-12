@@ -1,0 +1,9 @@
+entities:
+  _1x:
+    fields:
+      id:     { type: uuid, pk: true }
+      status: { type: enum, values: [draft, published], required: true }
+  __1x:
+    fields:
+      id:     { type: uuid, pk: true }
+      status: { type: enum, values: [draft, published], required: true }

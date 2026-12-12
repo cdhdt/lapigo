@@ -1,0 +1,9 @@
+lapigo.yaml:2:3: entity "_1x" has Go name "1x", which begins with a digit
+   2 |   _1x:
+     |   ^^^
+   a Go identifier cannot begin with a digit, and the Go name drops every underscore; rename it so that its first character after any underscores is a letter (spec §5.6)
+
+lapigo.yaml:6:3: entity "__1x" has Go name "1x", which begins with a digit
+   6 |   __1x:
+     |   ^^^^
+   a Go identifier cannot begin with a digit, and the Go name drops every underscore; rename it so that its first character after any underscores is a letter (spec §5.6)
