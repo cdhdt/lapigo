@@ -61,6 +61,93 @@ func TestParse_TagDiagnosticSpansAreRunes(t *testing.T) {
 				Hint:      "remove the tag; the field's `type:` decides how the value is read",
 			},
 		},
+		{
+			// A tag against a closing brace is an Invalid token whose
+			// position is the brace's: the start is counted back in runes.
+			name: "a multi-byte tag against a closing brace",
+			src:  "entities:\n  article:\n    fields:\n      id: { type: uuid, pk: true }\n      x: { type: string, default: !é}\n",
+			want: diag.Diagnostic{
+				Severity:  diag.Error,
+				File:      "lapigo.yaml",
+				Pos:       source.Pos{Line: 5, Column: 35},
+				EndColumn: 37,
+				Message:   "`default` must not carry a tag (`!é`)",
+				Hint:      "remove the tag; the field's `type:` decides how the value is read",
+			},
+		},
+		{
+			name: "a tag against an opening brace",
+			src:  "entities:\n  article:\n    fields:\n      id: { type: uuid, pk: true }\n      x: { type: string, default: !!str{ }\n",
+			want: diag.Diagnostic{
+				Severity:  diag.Error,
+				File:      "lapigo.yaml",
+				Pos:       source.Pos{Line: 5, Column: 35},
+				EndColumn: 40,
+				Message:   "`default` must not carry a tag (`!!str`)",
+				Hint:      "remove the tag; the field's `type:` decides how the value is read",
+			},
+		},
+		{
+			name: "a verbatim tag against a closing brace",
+			src:  "entities:\n  article:\n    fields:\n      id: { type: uuid, pk: true }\n      x: { type: string, default: !<tag:yaml.org,2002:str>}\n",
+			want: diag.Diagnostic{
+				Severity:  diag.Error,
+				File:      "lapigo.yaml",
+				Pos:       source.Pos{Line: 5, Column: 35},
+				EndColumn: 59,
+				Message:   "`default` must not carry a tag (`!<tag:yaml.org,2002:str>`)",
+				Hint:      "remove the tag; the field's `type:` decides how the value is read",
+			},
+		},
+		{
+			name: "the only entry of a flow sequence, then a brace",
+			src:  "entities:\n  article:\n    fields:\n      id: { type: uuid, pk: true }\n      x: { type: enum, values: [!!str]}\n",
+			want: diag.Diagnostic{
+				Severity:  diag.Error,
+				File:      "lapigo.yaml",
+				Pos:       source.Pos{Line: 5, Column: 33},
+				EndColumn: 38,
+				Message:   "a value must not carry a tag (`!!str`)",
+				Hint:      "remove the tag; lapigo reads every value as written",
+			},
+		},
+		{
+			// Two brackets are glued to the tag; it ends at the first.
+			name: "a tag in a nested flow sequence",
+			src:  "entities:\n  article:\n    fields:\n      id: { type: uuid, pk: true }\n      x: { type: enum, values: [[a, !!str]] }\n",
+			want: diag.Diagnostic{
+				Severity:  diag.Error,
+				File:      "lapigo.yaml",
+				Pos:       source.Pos{Line: 5, Column: 37},
+				EndColumn: 42,
+				Message:   "a value must not carry a tag (`!!str`)",
+				Hint:      "remove the tag; lapigo reads every value as written",
+			},
+		},
+		{
+			name: "a tag on a line of its own in a flow mapping",
+			src:  "entities:\n  article:\n    fields:\n      id: { type: uuid, pk: true }\n      x: { type: enum,\n        values:\n          !!str}\n",
+			want: diag.Diagnostic{
+				Severity:  diag.Error,
+				File:      "lapigo.yaml",
+				Pos:       source.Pos{Line: 7, Column: 11},
+				EndColumn: 16,
+				Message:   "`values` must not carry a tag (`!!str`)",
+				Hint:      "remove the tag; lapigo reads every value as written",
+			},
+		},
+		{
+			name: "a tag on the second line of a flow sequence",
+			src:  "entities:\n  article:\n    fields:\n      id: { type: uuid, pk: true }\n      x: { type: enum, values: [a,\n         !!str] }\n",
+			want: diag.Diagnostic{
+				Severity:  diag.Error,
+				File:      "lapigo.yaml",
+				Pos:       source.Pos{Line: 6, Column: 10},
+				EndColumn: 15,
+				Message:   "a value must not carry a tag (`!!str`)",
+				Hint:      "remove the tag; lapigo reads every value as written",
+			},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

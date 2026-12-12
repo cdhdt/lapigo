@@ -147,6 +147,24 @@ var goldenCases = []string{
 	"tag_empty_max",
 	"tag_empty_sequence_entry",
 	"tag_verbatim_target",
+	// A tag with no value written right against a closing bracket. goccy
+	// reports these as an invalid tag character, as a flow sequence it
+	// cannot close, or glues the bracket to the tag token; none of them
+	// leaves a tag token in front of the error token.
+	"default_tag_empty_flow_close",
+	"default_tag_null_flow_close",
+	"default_tag_custom_flow_close",
+	"tag_empty_max_flow_close",
+	"tag_empty_flow_seq_in_flow_map",
+	"tag_empty_sort_flow_seq",
+	"tag_empty_values_flow_seq",
+	// The `]` is glued to the tag and a `}` follows it: goccy's error is the
+	// Invalid token of a tag ended by a brace, and its text still holds the `]`.
+	"tag_empty_flow_seq_then_close",
+	// The other side of the contract in spec §3.1.1: a tag goccy does parse,
+	// off a `default:`, is not worded as a tag. It is here so that the day
+	// that changes, the spec sentence that says so changes with it.
+	"tag_max_with_value",
 }
 
 // successFixtures are the .yaml files under testdata/ that parse cleanly and
