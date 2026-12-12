@@ -9,6 +9,11 @@
 #   - an `immutable` field, which PATCH must refuse to write;
 #   - a non-primary-key `default: uuid` field, which the store mints in Go
 #     (spec §3.2) exactly as it mints the key (issue #69);
+#   - a NULLABLE `default: uuid` field (`stamp.token`): the store mints it only
+#     when nobody set it, and an explicit null must stay a NULL. `task.ref` is
+#     required, so Validate refuses a null there before the minting code is
+#     reached and cannot tell a store that mints over a null from one that does
+#     not;
 #   - a first entity, `task`, whose five endpoints are all present;
 #   - `kinded`, a get-only entity whose primary key is an ENUM. The validator
 #     accepts any key type on an entity without `create` (pk.go), and Get names
@@ -33,3 +38,8 @@ entities:
       kind:  { type: enum, values: [a, b], pk: true }
       label: { type: string }
     endpoints: [get]
+  stamp:
+    fields:
+      id:    { type: uuid, pk: true }
+      token: { type: uuid, default: uuid }
+    endpoints: [create]
