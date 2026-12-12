@@ -212,9 +212,15 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 				`entity "load_test" is written to file "load_test.go", which the Go toolchain compiles only as a test file`,
 			},
 			// The entity has create, so its hooks file is skipped too, and the
-			// store package, which names both types, fails on each.
-			pkg:   "store",
-			build: []string{"undefined: hooks.LoadTestHooks", "undefined: hooks.NoopLoadTestHooks", "undefined: model.LoadTest"},
+			// store package, which names the three types and, in its Create
+			// file, the input type too, fails on each.
+			pkg: "store",
+			build: []string{
+				"undefined: hooks.LoadTestHooks",
+				"undefined: hooks.NoopLoadTestHooks",
+				"undefined: model.LoadTest",
+				"undefined: model.LoadTestCreateInput",
+			},
 		},
 		{
 			name: "entity file named _<GOOS> (#73)",
@@ -227,6 +233,7 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 				"undefined: hooks.Event" + otherOSWord + "Hooks",
 				"undefined: hooks.NoopEvent" + otherOSWord + "Hooks",
 				"undefined: model.Event" + otherOSWord,
+				"undefined: model.Event" + otherOSWord + "CreateInput",
 			},
 		},
 		{
@@ -240,6 +247,7 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 				"undefined: hooks.Job" + otherArchWord + "Hooks",
 				"undefined: hooks.NoopJob" + otherArchWord + "Hooks",
 				"undefined: model.Job" + otherArchWord,
+				"undefined: model.Job" + otherArchWord + "CreateInput",
 			},
 		},
 		{
