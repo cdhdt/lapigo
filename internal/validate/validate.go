@@ -56,6 +56,7 @@ func Validate(schema *ir.Schema, file string) diag.Diagnostics {
 		validateIndexes(e, file, &diags)
 		validateRelations(e, file, &diags)
 		validateEntityStructNames(e, file, &diags)
+		validateLeadingDigits(e, file, &diags)
 	}
 	validatePackageNames(schema, file, &diags)
 	validateFixedNames(schema, file, &diags)

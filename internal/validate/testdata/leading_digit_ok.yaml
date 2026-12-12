@@ -1,0 +1,7 @@
+entities:
+  a_1:
+    fields:
+      id:   { type: uuid, pk: true }
+      _b_2: { type: string }
+      c_3:  { type: belongsTo, target: a_1 }
+      s:    { type: enum, values: ["1x", "2fa", "3-d", "_4"] }

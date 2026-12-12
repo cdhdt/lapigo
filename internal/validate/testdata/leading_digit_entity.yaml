@@ -1,0 +1,4 @@
+entities:
+  _1x:
+    fields:
+      id: { type: uuid, pk: true }

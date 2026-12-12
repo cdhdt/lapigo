@@ -1,0 +1,4 @@
+lapigo.yaml:5:7: field "_1x" of entity "article" has Go name "1x", which begins with a digit
+   5 |       _1x: { type: string }
+     |       ^^^
+   a Go identifier cannot begin with a digit, and the Go name drops every underscore; rename it so that its first character after any underscores is a letter (spec §5.6)
