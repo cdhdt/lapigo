@@ -53,6 +53,12 @@ func TestHTTPAPIValuesDeclarations_Conditions(t *testing.T) {
 		{"a list with no filter reads nothing", httpapiEndpointsSchema(t, "list"), nil},
 		{"a get reads a uuid key", httpapiEndpointsSchema(t, "get"),
 			[]string{"badPathKey", "parseUUIDValue"}},
+		// update and delete alone: every fixture that has one also has get,
+		// so a condition reduced to HasGet() passes them all.
+		{"an update alone reads a uuid key", httpapiEndpointsSchema(t, "update"),
+			[]string{"badPathKey", "parseUUIDValue"}},
+		{"a delete alone reads a uuid key", httpapiEndpointsSchema(t, "delete"),
+			[]string{"badPathKey", "parseUUIDValue"}},
 		{"a create reads nothing", httpapiEndpointsSchema(t, "create"), nil},
 		{"a filter on a string and a path key on a date", `entities:
   a:
