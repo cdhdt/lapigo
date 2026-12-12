@@ -61,6 +61,13 @@ func jsonbCases() []jsonbCase {
 		meta("high surrogate followed by an ordinary escape", `"\ud800\u0041"`, "22P02", jsonbMsgSurrogate),
 		meta("high surrogate followed by a plain character", `"\ud800x"`, "22P02", jsonbMsgSurrogate),
 		meta("high surrogate followed by an escaped character that is not a u escape", `"\ud800\n"`, "22P02", jsonbMsgSurrogate),
+		// These four are as long as a pair, so the bound on the length does not
+		// stop them: only the check that a backslash follows (no x, no \n) and
+		// only the check that it is followed by a u (no \n, \/, \t after it) can.
+		meta("high surrogate followed by a plain character, long enough for a pair", `"\ud800xudc00"`, "22P02", jsonbMsgSurrogate),
+		meta("high surrogate followed by an escaped n, long enough for a pair", `"\ud800\ndc00"`, "22P02", jsonbMsgSurrogate),
+		meta("high surrogate followed by an escaped slash, long enough for a pair", `"\ud800\/dc00"`, "22P02", jsonbMsgSurrogate),
+		meta("high surrogate followed by an escaped tab in an object key, long enough for a pair", `{"k\ud800\tDC00":1}`, "22P02", jsonbMsgSurrogate),
 		meta("high surrogate at the end of its string, another string after it", `["\ud800","\udc00"]`, "22P02", jsonbMsgSurrogate),
 		meta("lone surrogate in an object key", `{"\ud800":1}`, "22P02", jsonbMsgSurrogate),
 		meta("lone surrogate nested in arrays and objects", `[["a",{"b":"\udfff"}]]`, "22P02", jsonbMsgSurrogate),
