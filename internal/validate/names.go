@@ -18,16 +18,23 @@ import (
 // method with some fixed name, and a field whose exported Go name is
 // "Validate" would redeclare it.
 //
-// internal/gen does not exist yet -- this package is built ahead of it, per
-// the phase 1 build order (spec §10: validator is step 3, templates are
-// steps 5-7) -- so this list cannot be derived from the templates it names;
-// it is asserted here from the spec text alone.
+// The list is asserted from the specification, not derived from the
+// templates, because deriving it is not possible (spec §5.6, "Linking the
+// table to the templates": a template is text/template text, not parseable
+// Go, and the identifier it emits depends on runtime data). What links it to
+// internal/gen instead is a test, in that package:
+// TestDeclarationSet_MethodsOnCoveredReceiversAreReserved renders the fixture
+// matrix, takes every method declarationSet predicts on a model,
+// CreateInput or UpdateInput receiver, and fails unless IsReservedMethodName
+// says it is reserved here. A method added to a template for one of those
+// receivers without an entry added here therefore fails the build instead of
+// producing a schema that validates clean and does not compile once
+// regenerated.
 //
-// This list MUST be kept in sync with internal/gen's templates once they
-// exist. A method added there without a matching entry added here is a
-// schema that validates clean today and fails to compile only once
-// regenerated against the real templates -- silently, since nothing but
-// this comment links the two.
+// The link is one-directional on purpose: this list is a superset of what is
+// emitted (it reserves Validate on the model, which is output-only, because
+// the same schema field becomes a Go field on all three types), so no test
+// asks that every entry here be emitted.
 var reservedMethodNames = []string{
 	"Validate",
 }
@@ -46,6 +53,22 @@ var reservedMethodNameSet = func() map[string]bool {
 	}
 	return m
 }()
+
+// IsReservedMethodName reports whether name is one of reservedMethodNames.
+//
+// Exported only for internal/gen's containment check (spec §5.6's own "what
+// this does not yet check", closed by issue #28): "reservedMethodNames is
+// deliberately a superset of what is emitted" is a claim, not yet
+// mechanically enforced anywhere before that issue, and internal/gen is the
+// one package positioned to enforce it -- it is the only place both halves
+// (what a template actually emits, and what this list reserves) are ever
+// in scope together. This does not expose reservedMethodNames itself: a
+// membership query is all the containment check needs, and it is also all
+// that keeps this package's own list private to the check that reads
+// individual names, rather than a second copy of the slice living in gen.
+func IsReservedMethodName(name string) bool {
+	return reservedMethodNameSet[name]
+}
 
 // entityMember is one contributor to an entity's Go struct namespace: either
 // a plain *ir.Field or a belongsTo relation, both of which become a field on

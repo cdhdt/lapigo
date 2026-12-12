@@ -1,0 +1,5 @@
+entities:
+  validation:
+    fields:
+      id:    { type: uuid, pk: true }
+      error: { type: enum, values: [a, b], required: true }

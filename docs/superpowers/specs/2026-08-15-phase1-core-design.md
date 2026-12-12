@@ -2,7 +2,7 @@
 
 Status: **accepted**, revision 2
 Date: 2026-08-15
-Amended: through 2026-09-11 — every amendment is listed in §13
+Amended: through 2026-12-12 — every amendment is listed in §13
 
 Revision 2 follows an adversarial review of revision 1 conducted against live
 PostgreSQL 17.10 and 18.6, pgx v5.10.0, Go 1.26.5 and goccy/go-yaml v1.19.2.
@@ -884,7 +884,7 @@ and every package has one:
 
 | Package | Fixed |
 |---|---|
-| `model` | `Optional[T]` and its methods (§6.5) |
+| `model` | `Optional[T]` and its methods (§6.5); `ValidationError` and its `Error` method (§6.5, §6.7). Files `optional.go` and `validate.go` |
 | `store` | the cursor encoder, decoder and decode-error type (§7.4) |
 | `hooks` | `Error`, its `Error` method, `NewValidationError` (§6.4) |
 | `httpapi` | the router constructor (§6.2), the request-id middleware (§6.9.6), `respondError` (§6.7) |
@@ -893,6 +893,23 @@ Those names are part of the same comparison, both as identifiers a
 schema-derived name may not collide with and as declarations the equality test
 must predict — a per-entity table alone would fail direction 1 on the first
 package-level helper anyone writes.
+
+A fixed **file** is as much a collision domain as a fixed identifier. `model`
+writes one file per entity, `<entity>.go`, beside its fixed `optional.go` and
+`validate.go`; an entity named `validate` or `optional` would make two output
+files claim one path, and an entity `validation_error`, or an enum field
+`error` on an entity `validation`, would emit `ValidationError` twice. The
+validator rejects each, attributed to the entity's or the enum field's own
+span like every other §5.6 collision, and compares file names
+case-insensitively (a path is not case-sensitive on every filesystem the output
+may land on; an identifier is). The table of fixed names lives in
+`internal/validate` and is linked to the templates the same way the rest of
+§5.6 is: `internal/gen` renders the schema with **no entities**, which by
+construction produces exactly the fixed set, and asserts the table equals it
+in both directions. `model` is the only package with a row so far; `store` and
+`httpapi` add theirs with the commit that gives them fixed declarations, and
+`hooks`' (`Error`, `NewValidationError`, `error.go`) is on an explicit
+inventory until then, so a package cannot become fixed and be forgotten.
 
 **A package whose templates do not exist yet is listed as pending, and
 contributes no fixture to the matrix until it does.** `store` lands at step 7 and
@@ -2139,3 +2156,4 @@ A change here is a change to the contract — record it, do not make it silently
 | 2026-09-10 | §2.2 | `Entity`'s struct listing gained the `Indexes []Index` field it was already carrying in code (added by the 2026-08-22 §3.5 amendment above, but never reflected here); `EndpointKind` gained `Method() string`; `Entity` gained `HasList`/`HasGet`/`HasCreate`/`HasUpdate`/`HasDelete`; `Entity` gained `SortedFilters() []Filter`; `FilterOp` gained `SQL() string` | Issue #25: the templates step 5+ will consume were about to inline `"METHOD /path"` strings, per-kind boolean chains, an ad hoc sort for §7.4's fingerprint, and a hardcoded `"="`, each in template code — exactly what §5.1 forbids. `Entity.Filters` itself stays in declaration order; `internal/ddl/ddl.go`'s `indexColumnLists` derives one index per declared filter in that order, so the canonical by-name view §7.4 needs is a separate method, not a sort in place. |
 | 2026-09-10 | §2.2 | `Endpoint.Path` is removed; `Entity` gained `Path(kind EndpointKind) string`, computed from `Kind`, `Table` and `PK.Column`. The single-resource wildcard is named after `PK.Column`, never hardcoded to `"{id}"` | Issue #47: `Path` was a stored field whose only inputs were `Kind`, `Entity.Table` and `Entity.PK.Column`, the exact shape `Field.GoType`/`PgType` already refuse for the same reason (§2.2's own field.go rationale). Worse, `buildEndpoints` runs during entity resolution, before a `belongsTo` PK's `Column` is finalised in `resolvePendingRelations`' fixed point, so a stored `Path` risked freezing a placeholder. A hardcoded `{id}` wildcard also bound a decoded path value to the wrong column on any entity whose PK was not literally named `id` — e.g. `slug`. |
 | 2026-09-11 | §10, §5.6 | Step 6's row grows to include `model.Optional[T]` (all three states, all six methods) and the `CreateInput`/`UpdateInput` struct types — membership and member type only, not `Validate`. Step 7's row narrows to input validation, the store, the cursor codec and the keyset predicate. §5.6's table now attributes `ECreateInput`/`EUpdateInput` to step 6 and `ECreateInput.Validate`/`EUpdateInput.Validate` to step 7 | Issue #62, building step 6 (#27): §6.3's hook signatures name `*model.<Entity>CreateInput`/`UpdateInput` directly, and those two Go identifiers have to resolve for `internal/gen/compile_test.go`'s `go build ./...` to pass. Measured directly against the `full` and `no_list` fixtures (both declare `create`/`update`) with the hooks templates in place and nothing else changed: `full/internal/gen/hooks/article.go:22:57: undefined: model.ArticleCreateInput`, repeated for `ArticleUpdateInput`, `EventCreateInput` and `EventUpdateInput`. The old row order — "7 depends on 6" while 6 needs 7's own types to compile — was backwards, not merely incomplete: a step whose own package cannot type-check is not a step boundary, and `make check` is meant to be green at every one. Stubbing empty structs to force a green build instead was rejected: it would have `model`-package, `HasCreate()`-gated declarations originate from step 6's commit while §5.6 and `names.go` explicitly earmarked them for step 7's, and would ship a type with none of §6.5's actual content (no member carried the field it is named for). `Validate` stays step 7's because nothing about hooks needs it, and because it is still the first method §5.6's table predicts on a receiver `internal/validate`'s `reservedMethodNames` covers — step 6's hooks live on `<Entity>Hooks`/`Noop<Entity>Hooks`, receivers that carry no entity field, so §5.6's own containment debt (its "what this does not yet check") first becomes checkable in step 7, unmoved by this change. |
+| 2026-12-12 | §5.6 | The `model` fixed row gains `ValidationError` and its `Error` method and names the two fixed files, `optional.go` and `validate.go`; the validator now rejects any entity or enum-field name whose Go identifier, or whose generated file name (case-insensitively), equals a fixed one, and the table of fixed names is linked to the templates by rendering the empty schema | Review of PR #65 (issue #28): `ValidationError` joined the fixed set with no row in this table and no check, and §5.6's "reject, never mangle" did not reach it. Measured with `go build` and `Generate` on schemas the validator accepted: an entity `validation_error`, or an entity `validation` with an enum field `error`, gave `ValidationError redeclared`; an entity `validate` gave `two output files claim the path "internal/gen/model/validate.go"`; an entity `optional` already did the same with `optional.go`, and was unreported since step 6. |
