@@ -16,6 +16,7 @@ import (
 
 	"github.com/cdhdt/lapigo/internal/diag"
 	"github.com/cdhdt/lapigo/internal/source"
+	"github.com/cdhdt/lapigo/internal/testtoolchain"
 )
 
 // TestGoToolchainFileIssue pins the exact wording of every kind of answer,
@@ -113,17 +114,20 @@ func TestValidateEntityFileNames_ThreeWayCaseCollisionKeepsFirstPrior(t *testing
 
 // TestKnownPlatformWords_EqualTheToolchainsLists is the link between this
 // package's copy of the platform words and the toolchain's own: it reads
-// internal/syslist/syslist.go from build.Default.GOROOT, takes the keys of its
-// KnownOS and KnownArch maps, and requires equality with knownGOOS and
-// knownGOARCH. In both directions: a word missing here is a file name the
-// validator would let through, a word only here would reject a legal entity.
+// internal/syslist/syslist.go from the root testtoolchain.Root names, takes the
+// keys of its KnownOS and KnownArch maps, and requires equality with
+// knownGOOS and knownGOARCH. In both directions: a word missing here is a file
+// name the validator would let through, a word only here would reject a legal
+// entity.
 //
-// build.Default.GOROOT is the root of the toolchain linked into this test
-// binary, which is also the go/build that TestGoToolchainFileIssue_AgreesWithGoBuild
-// consults: the two tests therefore speak of one toolchain. The `go` found on
-// PATH is not that toolchain when a test binary is run directly or under a
-// shim, and `go env GOROOT` of a different release would compare the list to
-// another release's (issue #99).
+// That root is the toolchain linked into this test binary, verified to be it
+// (its VERSION is runtime.Version()), which is also the go/build that
+// TestGoToolchainFileIssue_AgreesWithGoBuild consults: the two tests therefore
+// speak of one toolchain. Neither the `go` found on PATH nor a bare
+// build.Default.GOROOT is that toolchain in every setup: a test binary run
+// directly or under a shim has another `go` first, runtime.GOROOT() prefers
+// $GOROOT to the root it was linked with, and it answers "" under -trimpath
+// (issue #99).
 //
 // It reads the source because nothing exported carries the lists
 // (`go tool dist list` has the supported pairs, not the "past and future
@@ -131,9 +135,9 @@ func TestValidateEntityFileNames_ThreeWayCaseCollisionKeepsFirstPrior(t *testing
 // there, the test fails rather than skips: a guard that cannot run is not a
 // guard.
 func TestKnownPlatformWords_EqualTheToolchainsLists(t *testing.T) {
-	root := build.Default.GOROOT
-	if root == "" {
-		t.Fatal("build.Default.GOROOT is empty: the toolchain that built this test cannot be located")
+	root, err := testtoolchain.Root()
+	if err != nil {
+		t.Fatalf("the toolchain that built this test cannot be located: %v", err)
 	}
 	path := filepath.Join(root, "src", "internal", "syslist", "syslist.go")
 	fset := token.NewFileSet()

@@ -1,9 +1,6 @@
 package gen
 
 import (
-	"go/build"
-	"os"
-	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -79,29 +76,5 @@ func TestBuildBlame(t *testing.T) {
 				t.Errorf("unattributed = %q, want %q", unattributed, c.unattributed)
 			}
 		})
-	}
-}
-
-// TestToolchainGo_IsTheOneThatBuiltTheTest pins which `go` the tests that
-// shell out to the compiler use: the binary of build.Default.GOROOT, which is
-// the toolchain linked into this test binary, and not whatever `go` is first
-// on PATH (`go test` puts its own toolchain first, but a test binary run
-// directly, or a PATH shim, does not). The path is compared to a literal built
-// from the same GOROOT, and the file must exist and be a regular executable.
-func TestToolchainGo_IsTheOneThatBuiltTheTest(t *testing.T) {
-	if build.Default.GOROOT == "" {
-		t.Fatal("build.Default.GOROOT is empty: the toolchain that built this test cannot be located")
-	}
-	got := toolchainGo(t)
-	want := filepath.Join(build.Default.GOROOT, "bin", "go")
-	if got != want {
-		t.Errorf("toolchainGo = %q, want %q", got, want)
-	}
-	info, err := os.Stat(got)
-	if err != nil {
-		t.Fatalf("the toolchain's go binary: %v", err)
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-		t.Errorf("%s is not an executable regular file: mode %v", got, info.Mode())
 	}
 }

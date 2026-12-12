@@ -2,7 +2,6 @@ package gen
 
 import (
 	"fmt"
-	"go/build"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +14,7 @@ import (
 	"github.com/cdhdt/lapigo/internal/ir"
 	"github.com/cdhdt/lapigo/internal/parse"
 	"github.com/cdhdt/lapigo/internal/source"
+	"github.com/cdhdt/lapigo/internal/testtoolchain"
 	"github.com/cdhdt/lapigo/internal/validate"
 )
 
@@ -159,24 +159,6 @@ func buildBlame(out string, names []string) (blamed, unattributed []string) {
 	return blamed, unattributed
 }
 
-// toolchainGo is the go command of the toolchain that built this test binary,
-// build.Default.GOROOT/bin/go, and not the first `go` on PATH: the compiler
-// whose errors a test reads must be the one the test was built with. `go test`
-// happens to put its own toolchain first on PATH; a test binary run directly,
-// or under a PATH shim, does not.
-func toolchainGo(t *testing.T) string {
-	t.Helper()
-	root := build.Default.GOROOT
-	if root == "" {
-		t.Skip("the toolchain that built this test cannot be located: build.Default.GOROOT is empty")
-	}
-	bin := filepath.Join(root, "bin", "go")
-	if _, err := os.Stat(bin); err != nil {
-		t.Skipf("no go command in the toolchain that built this test: %v", err)
-	}
-	return bin
-}
-
 // TestRejectedNames_AreRealBuildFailures is the reproduction half of issues
 // #70, #73 and #75: each schema below validates clean on the code before this
 // change, and the code Generate writes for it does not build -- or builds
@@ -198,7 +180,12 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping under -short: it shells out to `go build`")
 	}
-	goCmd := toolchainGo(t)
+	goCmd, err := testtoolchain.Go()
+	if err != nil {
+		// Fail, not skip: this is the guard of #70, #73 and #75, and a guard
+		// that cannot run must not look like one that passed.
+		t.Fatalf("the toolchain that built this test cannot be located: %v", err)
+	}
 
 	// An OS and an architecture that are not the one the test runs on, so
 	// that the constrained file is really left out of this build.
