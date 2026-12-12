@@ -49,6 +49,13 @@ anything a request carries (plan B.4; internal/sqlsafety checks it).
 // the precondition is still checked, so that an empty PATCH cannot confirm a
 // stale ETag{{else}}and a missing row is ErrNotFound{{end}}. The update hooks run on it all the same.
 //
+// Update validates in once BeforeUpdate has run (spec §6.5, §13), in the
+// transaction, whatever a handler did before it opened one: a hook may have set
+// any member, a readonly one included, to something the database refuses. A
+// failure rolls the transaction back and comes back as the *model.ValidationError
+// itself, unwrapped, which a handler answers with a 422; the statement is
+// never sent.
+//
 // The whole call is one transaction, bounded by queryTimeout: BeforeUpdate and
 // AfterUpdate run inside it and may abort it by returning an error, which comes
 // back wrapped (a *hooks.Error stays reachable with errors.As).
@@ -80,6 +87,15 @@ func (s *{{.StoreType}}) Update(ctx context.Context, id {{.PKType}}, in *model.{
 	h := s.hooksOrNoop()
 	if err := h.BeforeUpdate(ctx, tx, in); err != nil {
 		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+
+	// BeforeUpdate may have set any member, a readonly one included, after the
+	// handler's Validate: the input is validated again, and what a hook left
+	// that the database would refuse comes back as the *model.ValidationError
+	// itself, not as a driver error. The deferred Rollback undoes whatever the
+	// hook wrote.
+	if err := in.Validate(); err != nil {
+		return nil, err
 	}
 
 	// The columns are chosen here, after BeforeUpdate: a hook may have set or

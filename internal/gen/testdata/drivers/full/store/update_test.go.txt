@@ -1055,23 +1055,208 @@ func TestArticleUpdate_NilInputAndNilDB(t *testing.T) {
 	}
 }
 
-// A value the database refuses as data is ErrInvalidValue and not a 500, and
-// the transaction is rolled back.
+// A value the database would refuse as data never reaches it (spec §6.5, §13,
+// issue #96): Update validates the input once BeforeUpdate has run, in the
+// transaction, and returns the *model.ValidationError itself. This one has no
+// hook: a caller that skipped Validate gets the same answer as a handler that
+// ran it.
 func TestArticleUpdate_InvalidValue(t *testing.T) {
 	c := testConn(t)
 	resetTables(t, c)
 	updSeedArticle(t, c, 1)
+	rec := &recordingDB{Inner: c}
 
-	_, err := (&ArticleStore{DB: c}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("a\x00b"), nil)
-	if !errors.Is(err, ErrInvalidValue) {
-		t.Fatalf("Update error = %v, want one wrapping ErrInvalidValue", err)
+	got, err := (&ArticleStore{DB: rec}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("a\x00b"), nil)
+	want := &model.ValidationError{Fields: map[string]string{"title": "must not contain a NUL character"}}
+	if got != nil || !reflect.DeepEqual(err, error(want)) {
+		t.Fatalf("Update = %v, %#v, want nil and %#v", got, err, want)
 	}
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "22021" {
-		t.Errorf("the wrapped driver error is %v, want SQLSTATE 22021", pgErr)
+	if len(rec.Queries) != 0 {
+		t.Errorf("%d statements were sent, want none: %+v", len(rec.Queries), rec.Queries)
 	}
-	if got := updReadArticle(t, c); got.Title != updArticleSeedTitle || got.Version != 1 {
-		t.Errorf("the row is (%q, version %d), want it untouched", got.Title, got.Version)
+	if row := updReadArticle(t, c); row.Title != updArticleSeedTitle || row.Version != 1 {
+		t.Errorf("the row is (%q, version %d), want it untouched", row.Title, row.Version)
+	}
+}
+
+// TestArticleUpdate_HookInvalidatesInput is issue #96 for Update: BeforeUpdate
+// can write any member, readonly ones included, after the handler's Validate.
+// Whatever it leaves that Validate refuses comes back as the
+// *model.ValidationError, never as the database's refusal (a 500), and nothing
+// is written -- not the row, not the version, not what the hook itself did in
+// the transaction.
+func TestArticleUpdate_HookInvalidatesInput(t *testing.T) {
+	jsonDoc := func(s string) json.RawMessage { return json.RawMessage(s) }
+	cases := []struct {
+		name  string
+		input func() *model.ArticleUpdateInput
+		hook  func(in *model.ArticleUpdateInput)
+		want  map[string]string
+	}{
+		{
+			name:  "a mandatory member set to null",
+			input: func() *model.ArticleUpdateInput { return updTitle("ok") },
+			hook:  func(in *model.ArticleUpdateInput) { in.Title.SetNull() },
+			want:  map[string]string{"title": "required"},
+		},
+		{
+			name:  "a NUL in a text member",
+			input: func() *model.ArticleUpdateInput { return updTitle("ok") },
+			hook:  func(in *model.ArticleUpdateInput) { in.Body.Set("a\x00b") },
+			want:  map[string]string{"body": "must not contain a NUL character"},
+		},
+		{
+			name:  "a title past its max",
+			input: func() *model.ArticleUpdateInput { return updTitle("ok") },
+			hook:  func(in *model.ArticleUpdateInput) { in.Title.Set(strings.Repeat("x", 201)) },
+			want:  map[string]string{"title": "must be at most 200 characters"},
+		},
+		{
+			name:  "an enum value the schema does not know",
+			input: func() *model.ArticleUpdateInput { return updTitle("ok") },
+			hook:  func(in *model.ArticleUpdateInput) { in.Status.Set(model.ArticleStatus("archived")) },
+			want:  map[string]string{"status": "must be one of: draft, in_progress, published"},
+		},
+		{
+			name:  "a member with a default, set to null",
+			input: func() *model.ArticleUpdateInput { return updTitle("ok") },
+			hook:  func(in *model.ArticleUpdateInput) { in.Visibility.SetNull() },
+			want:  map[string]string{"visibility": "must not be null"},
+		},
+		{
+			name:  "text that is not json",
+			input: func() *model.ArticleUpdateInput { return updTitle("ok") },
+			hook:  func(in *model.ArticleUpdateInput) { in.Metadata.Set(jsonDoc(`{"a":`)) },
+			want:  map[string]string{"metadata": "must be valid JSON"},
+		},
+		{
+			name:  "json bytes that are not utf-8",
+			input: func() *model.ArticleUpdateInput { return updTitle("ok") },
+			hook:  func(in *model.ArticleUpdateInput) { in.Metadata.Set(jsonDoc("\"\xff\"")) },
+			want:  map[string]string{"metadata": "must be valid UTF-8"},
+		},
+		{
+			name:  "json with a NUL escape",
+			input: func() *model.ArticleUpdateInput { return updTitle("ok") },
+			hook:  func(in *model.ArticleUpdateInput) { in.Metadata.Set(jsonDoc(`{"a":"\u0000"}`)) },
+			want:  map[string]string{"metadata": "must not contain a NUL character"},
+		},
+		{
+			name:  "json with an unpaired surrogate escape",
+			input: func() *model.ArticleUpdateInput { return updTitle("ok") },
+			hook:  func(in *model.ArticleUpdateInput) { in.Metadata.Set(jsonDoc(`["\ud800"]`)) },
+			want:  map[string]string{"metadata": "must not contain an unpaired UTF-16 surrogate escape"},
+		},
+		{
+			name:  "json with a number outside numeric's range",
+			input: func() *model.ArticleUpdateInput { return updTitle("ok") },
+			hook:  func(in *model.ArticleUpdateInput) { in.Metadata.Set(jsonDoc(`1e1073741824`)) },
+			want:  map[string]string{"metadata": "must not contain a number outside the supported range"},
+		},
+		{
+			name:  "a NUL in a readonly member, which only a hook can set",
+			input: func() *model.ArticleUpdateInput { return updTitle("ok") },
+			hook:  func(in *model.ArticleUpdateInput) { in.Slug.Set("a\x00b") },
+			want:  map[string]string{"slug": "must not contain a NUL character"},
+		},
+		{
+			name:  "a readonly member with a default, set to null",
+			input: func() *model.ArticleUpdateInput { return updTitle("ok") },
+			hook:  func(in *model.ArticleUpdateInput) { in.CreatedAt.SetNull() },
+			want:  map[string]string{"created_at": "must not be null"},
+		},
+		{
+			name:  "an empty patch the hook turns into an invalid one",
+			input: func() *model.ArticleUpdateInput { return &model.ArticleUpdateInput{} },
+			hook:  func(in *model.ArticleUpdateInput) { in.Metadata.Set(jsonDoc(`nope`)) },
+			want:  map[string]string{"metadata": "must be valid JSON"},
+		},
+		{
+			name:  "several members at once, each under its own name",
+			input: func() *model.ArticleUpdateInput { return updTitle("ok") },
+			hook: func(in *model.ArticleUpdateInput) {
+				in.Title.SetNull()
+				in.Body.Set("\x00")
+				in.Metadata.Set(jsonDoc(`nope`))
+				in.Slug.Set("\x00")
+			},
+			want: map[string]string{
+				"title":    "required",
+				"body":     "must not contain a NUL character",
+				"metadata": "must be valid JSON",
+				"slug":     "must not contain a NUL character",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testConn(t)
+			resetTables(t, c)
+			updSeedArticle(t, c, 1)
+			rec := &recordingDB{Inner: c}
+
+			// The hook also writes a row through its transaction: the
+			// validation failure must roll that back with everything else.
+			h := &updateArticleHooks{before: func(ctx context.Context, tx pgx.Tx, in *model.ArticleUpdateInput) error {
+				if _, err := tx.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'hook@example.com', 'hook')`, updUserID); err != nil {
+					return err
+				}
+				tc.hook(in)
+				return nil
+			}}
+			got, err := (&ArticleStore{DB: rec, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), tc.input(), ptr(int32(1)))
+			if got != nil {
+				t.Errorf("Update returned %s alongside an error", asJSON(got))
+			}
+			// The very value Validate returns, not a wrapping of it.
+			if want := (&model.ValidationError{Fields: tc.want}); !reflect.DeepEqual(err, error(want)) {
+				t.Fatalf("Update error = %#v, want %#v", err, want)
+			}
+			if got, want := err.Error(), "validation failed"; got != want {
+				t.Errorf("error text = %q, want %q", got, want)
+			}
+			for _, sentinel := range []error{ErrConflict, ErrInvalidValue, ErrVersionConflict, ErrNotFound} {
+				if errors.Is(err, sentinel) {
+					t.Errorf("errors.Is(err, %v) = true: a validation failure is none of them", sentinel)
+				}
+			}
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) {
+				t.Errorf("the error carries the driver's %v: the statement should never have been sent", pgErr)
+			}
+			if !reflect.DeepEqual(h.events, []string{"BeforeUpdate"}) {
+				t.Errorf("hooks ran %v, want only BeforeUpdate", h.events)
+			}
+			// The one statement is the hook's own: the store sent no UPDATE.
+			if len(rec.Queries) != 1 || !strings.HasPrefix(rec.Queries[0].SQL, "INSERT INTO users") {
+				t.Errorf("statements sent = %+v, want only the hook's INSERT INTO users", rec.Queries)
+			}
+			if row := updReadArticle(t, c); row.Title != updArticleSeedTitle || row.Version != 1 {
+				t.Errorf("the row is (%q, version %d), want it untouched", row.Title, row.Version)
+			}
+			var users int
+			if err := c.QueryRow(context.Background(), `SELECT count(*) FROM users`).Scan(&users); err != nil || users != 0 {
+				t.Errorf("users holds %d rows (%v), want 0: the hook's write was not rolled back", users, err)
+			}
+		})
+	}
+}
+
+// A hook that fails comes first: validation looks at what a hook that
+// succeeded left, and a hook's own refusal is returned as it is.
+func TestArticleUpdate_HookErrorWinsOverValidation(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	updSeedArticle(t, c, 1)
+	hookErr := &hooks.Error{Status: 403, Code: "forbidden", Message: "not yours"}
+	h := &updateArticleHooks{before: func(_ context.Context, _ pgx.Tx, in *model.ArticleUpdateInput) error {
+		in.Title.SetNull()
+		return hookErr
+	}}
+	_, err := (&ArticleStore{DB: c, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("x"), nil)
+	var he *hooks.Error
+	if !errors.As(err, &he) || he != hookErr {
+		t.Errorf("Update error = %v, want the hook's own *hooks.Error", err)
 	}
 }
 

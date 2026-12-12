@@ -608,79 +608,220 @@ func TestArticleCreate_ForeignKeyConflict(t *testing.T) {
 	}
 }
 
-// TestArticleCreate_HookInvalidatesInput is the review focus the plan names:
-// what Validate guarantees before the transaction opens is not guaranteed after
-// BeforeCreate, which can write any member. The database's refusal must come
-// out as an error, never a panic, and leave nothing behind.
+// TestArticleCreate_HookInvalidatesInput is the review focus the plan names,
+// and issue #96: what Validate guarantees before the transaction opens is not
+// guaranteed after BeforeCreate, which can write any member, readonly ones
+// included. The store therefore validates the input again once the hook has
+// run (spec §6.5, §13), and what it returns is the *model.ValidationError
+// itself -- the error a handler turns into a 422 with the same envelope as a
+// client's own mistake -- never the database's refusal, which would be a 500.
+// Nothing is written, the hook's own writes included, and no statement of the
+// store's reaches the database.
 func TestArticleCreate_HookInvalidatesInput(t *testing.T) {
+	jsonDoc := func(s string) json.RawMessage { return json.RawMessage(s) }
 	cases := []struct {
-		name     string
-		hook     func(in *model.ArticleCreateInput)
-		sentinel error  // wanted in the chain, or nil
-		code     string // the driver's SQLSTATE that must be in the chain
+		name string
+		hook func(in *model.ArticleCreateInput)
+		want map[string]string
 	}{
 		{
 			name: "a mandatory member set to null",
 			hook: func(in *model.ArticleCreateInput) { in.Title.SetNull() },
-			code: "23502",
+			want: map[string]string{"title": "required"},
 		},
 		{
-			name:     "a NUL in a text member",
-			hook:     func(in *model.ArticleCreateInput) { in.Body.Set("a\x00b") },
-			sentinel: ErrInvalidValue,
-			code:     "22021",
+			name: "a NUL in a text member",
+			hook: func(in *model.ArticleCreateInput) { in.Body.Set("a\x00b") },
+			want: map[string]string{"body": "must not contain a NUL character"},
 		},
 		{
-			name:     "a title past its max, which Validate would have refused",
-			hook:     func(in *model.ArticleCreateInput) { in.Title.Set(strings.Repeat("x", 201)) },
-			sentinel: ErrInvalidValue,
-			code:     "22001",
+			name: "a title past its max",
+			hook: func(in *model.ArticleCreateInput) { in.Title.Set(strings.Repeat("x", 201)) },
+			want: map[string]string{"title": "must be at most 200 characters"},
+		},
+		{
+			name: "an enum value the schema does not know",
+			hook: func(in *model.ArticleCreateInput) { in.Status.Set(model.ArticleStatus("archived")) },
+			want: map[string]string{"status": "must be one of: draft, in_progress, published"},
+		},
+		{
+			name: "a member with a default, set to null",
+			hook: func(in *model.ArticleCreateInput) { in.Lang.SetNull() },
+			want: map[string]string{"lang": "must not be null"},
+		},
+		{
+			name: "text that is not json",
+			hook: func(in *model.ArticleCreateInput) { in.Metadata.Set(jsonDoc(`{"a":`)) },
+			want: map[string]string{"metadata": "must be valid JSON"},
+		},
+		{
+			name: "json bytes that are not utf-8",
+			hook: func(in *model.ArticleCreateInput) { in.Metadata.Set(jsonDoc("\"\xff\"")) },
+			want: map[string]string{"metadata": "must be valid UTF-8"},
+		},
+		{
+			name: "json with a NUL escape",
+			hook: func(in *model.ArticleCreateInput) { in.Metadata.Set(jsonDoc(`{"a":"\u0000"}`)) },
+			want: map[string]string{"metadata": "must not contain a NUL character"},
+		},
+		{
+			name: "json with an unpaired surrogate escape",
+			hook: func(in *model.ArticleCreateInput) { in.Metadata.Set(jsonDoc(`["\ud800"]`)) },
+			want: map[string]string{"metadata": "must not contain an unpaired UTF-16 surrogate escape"},
+		},
+		{
+			name: "json with a number outside numeric's range",
+			hook: func(in *model.ArticleCreateInput) { in.Metadata.Set(jsonDoc(`1e1073741824`)) },
+			want: map[string]string{"metadata": "must not contain a number outside the supported range"},
+		},
+		{
+			name: "a NUL in a readonly member, which only a hook can set",
+			hook: func(in *model.ArticleCreateInput) { in.Slug.Set("a\x00b") },
+			want: map[string]string{"slug": "must not contain a NUL character"},
+		},
+		{
+			name: "a readonly member with a default, set to null",
+			hook: func(in *model.ArticleCreateInput) { in.CreatedAt.SetNull() },
+			want: map[string]string{"created_at": "must not be null"},
+		},
+		{
+			name: "several members at once, each under its own name",
+			hook: func(in *model.ArticleCreateInput) {
+				in.Title.SetNull()
+				in.Body.Set("\x00")
+				in.Metadata.Set(jsonDoc(`nope`))
+				in.Slug.Set("\x00")
+			},
+			want: map[string]string{
+				"title":    "required",
+				"body":     "must not contain a NUL character",
+				"metadata": "must be valid JSON",
+				"slug":     "must not contain a NUL character",
+			},
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			conn := testConn(t)
 			resetTables(t, conn)
+			rec := &recordingDB{Inner: conn}
 
-			h := &createHooks{before: func(_ context.Context, _ pgx.Tx, in *model.ArticleCreateInput) error {
+			// The hook also writes a row through its transaction: the
+			// validation failure must roll that back with everything else.
+			h := &createHooks{before: func(ctx context.Context, tx pgx.Tx, in *model.ArticleCreateInput) error {
+				if _, err := tx.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'hook@example.com', 'hook')`, createMissing); err != nil {
+					return err
+				}
 				c.hook(in)
 				return nil
 			}}
-			got, err := (&ArticleStore{DB: conn, Hooks: h}).Create(context.Background(), createMinimalArticle())
+			got, err := (&ArticleStore{DB: rec, Hooks: h}).Create(context.Background(), createMinimalArticle())
 			if got != nil {
 				t.Errorf("Create returned %s alongside an error", asJSON(got))
 			}
-			if err == nil {
-				t.Fatal("Create accepted an input the database refuses")
+			// The very value Validate returns, not a wrapping of it.
+			if want := (&model.ValidationError{Fields: c.want}); !reflect.DeepEqual(err, error(want)) {
+				t.Fatalf("Create error = %#v, want %#v", err, want)
 			}
-			var pgErr *pgconn.PgError
-			if !errors.As(err, &pgErr) || pgErr.Code != c.code {
-				t.Errorf("error does not carry SQLSTATE %s: %v", c.code, err)
+			if got, want := err.Error(), "validation failed"; got != want {
+				t.Errorf("error text = %q, want %q", got, want)
 			}
 			for _, sentinel := range []error{ErrConflict, ErrInvalidValue} {
-				if got, want := errors.Is(err, sentinel), sentinel == c.sentinel; got != want {
-					t.Errorf("errors.Is(err, %v) = %v, want %v", sentinel, got, want)
+				if errors.Is(err, sentinel) {
+					t.Errorf("errors.Is(err, %v) = true: a validation failure is neither", sentinel)
 				}
+			}
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) {
+				t.Errorf("the error carries the driver's %v: the statement should never have been sent", pgErr)
+			}
+			// The one statement is the hook's own: the store sent no INSERT.
+			if len(rec.Queries) != 1 || !strings.HasPrefix(rec.Queries[0].SQL, "INSERT INTO users") {
+				t.Errorf("statements sent = %+v, want only the hook's INSERT INTO users", rec.Queries)
 			}
 			if n := createCount(t, conn, "articles"); n != 0 {
 				t.Errorf("articles holds %d rows, want 0", n)
+			}
+			if n := createCount(t, conn, "users"); n != 0 {
+				t.Errorf("users holds %d rows, want 0: the hook's write was not rolled back", n)
 			}
 		})
 	}
 }
 
-// TestArticleCreate_DoesNotValidate: Validate runs in the handler, before the
-// transaction (spec §6.5); the store does not run it again, so an input a
-// handler would have refused is the database's to refuse here.
-func TestArticleCreate_DoesNotValidate(t *testing.T) {
+// TestArticleCreate_ValidatesAfterTheHook: Create validates once, after
+// BeforeCreate (spec §6.5, §13), and that is what lets a caller that has not
+// run Validate itself hand the store an input a hook completes.
+func TestArticleCreate_ValidatesAfterTheHook(t *testing.T) {
+	t.Run("without a hook, a missing mandatory member is a ValidationError, not 23502", func(t *testing.T) {
+		c := testConn(t)
+		resetTables(t, c)
+		rec := &recordingDB{Inner: c}
+
+		var in model.ArticleCreateInput // no mandatory member at all
+		got, err := (&ArticleStore{DB: rec}).Create(context.Background(), &in)
+		want := &model.ValidationError{Fields: map[string]string{
+			"title": "required", "status": "required", "views": "required", "featured": "required",
+		}}
+		if got != nil || !reflect.DeepEqual(err, error(want)) {
+			t.Errorf("Create = %v, %#v, want nil and %#v", got, err, want)
+		}
+		if len(rec.Queries) != 0 {
+			t.Errorf("%d statements were sent, want none: %+v", len(rec.Queries), rec.Queries)
+		}
+	})
+
+	t.Run("a hook that supplies the mandatory members satisfies it", func(t *testing.T) {
+		c := testConn(t)
+		resetTables(t, c)
+		h := &createHooks{before: func(_ context.Context, _ pgx.Tx, in *model.ArticleCreateInput) error {
+			in.Title.Set("From the hook")
+			in.Status.Set(model.ArticleStatusDraft)
+			in.Views.Set(0)
+			in.Featured.Set(false)
+			return nil
+		}}
+		var in model.ArticleCreateInput
+		got, err := (&ArticleStore{DB: c, Hooks: h}).Create(context.Background(), &in)
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if got.Title != "From the hook" {
+			t.Errorf("Title = %q, want %q", got.Title, "From the hook")
+		}
+		if n := createCount(t, c, "articles"); n != 1 {
+			t.Errorf("articles holds %d rows, want 1", n)
+		}
+	})
+
+	t.Run("an input that validates is written as before", func(t *testing.T) {
+		c := testConn(t)
+		resetTables(t, c)
+		var calls int
+		h := &createHooks{before: func(context.Context, pgx.Tx, *model.ArticleCreateInput) error { calls++; return nil }}
+		if _, err := (&ArticleStore{DB: c, Hooks: h}).Create(context.Background(), createMinimalArticle()); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if calls != 1 {
+			t.Errorf("BeforeCreate ran %d times, want 1", calls)
+		}
+	})
+}
+
+// A hook that fails still comes first: validation looks at what the hook left,
+// and a hook's own refusal is returned as it is, before anything is validated.
+func TestArticleCreate_HookErrorWinsOverValidation(t *testing.T) {
 	c := testConn(t)
 	resetTables(t, c)
-
-	var in model.ArticleCreateInput // no mandatory member at all
-	_, err := (&ArticleStore{DB: c}).Create(context.Background(), &in)
-	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "23502" {
-		t.Errorf("Create error = %v, want the driver's not-null violation (23502)", err)
+	hookErr := &hooks.Error{Status: 403, Code: "forbidden", Message: "not yours"}
+	h := &createHooks{before: func(_ context.Context, _ pgx.Tx, in *model.ArticleCreateInput) error {
+		in.Title.SetNull()
+		return hookErr
+	}}
+	_, err := (&ArticleStore{DB: c, Hooks: h}).Create(context.Background(), createMinimalArticle())
+	var he *hooks.Error
+	if !errors.As(err, &he) || he != hookErr {
+		t.Errorf("Create error = %v, want the hook's own *hooks.Error", err)
 	}
 }
 

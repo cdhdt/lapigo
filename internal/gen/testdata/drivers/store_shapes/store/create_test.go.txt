@@ -13,12 +13,10 @@ package store
 
 import (
 	"context"
-	"errors"
 	"reflect"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"__MODULE__/internal/gen/model"
@@ -144,15 +142,15 @@ func TestTaskCreate_MintsDefaultUUID(t *testing.T) {
 	})
 
 	t.Run("set to null", func(t *testing.T) {
-		// Present, so not minted: an explicit null reaches the column and the
-		// database refuses it. A store that minted over a null would hide the
-		// hook's mistake.
+		// Present, so not minted: an explicit null is the input's, and Validate
+		// refuses it (the column is NOT NULL) before the database does. A store
+		// that minted over a null would hide the hook's mistake.
 		in := createMinimalTask()
 		in.Ref.SetNull()
 		_, err := (&TaskStore{DB: c}).Create(ctx, in)
-		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || pgErr.Code != "23502" {
-			t.Errorf("Create error = %v, want the driver's not-null violation (23502)", err)
+		want := &model.ValidationError{Fields: map[string]string{"ref": "must not be null"}}
+		if !reflect.DeepEqual(err, error(want)) {
+			t.Errorf("Create error = %#v, want %#v", err, want)
 		}
 	})
 }
