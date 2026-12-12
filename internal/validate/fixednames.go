@@ -27,6 +27,21 @@ type fixedPackage struct {
 	name   string
 	idents []string
 	files  []string
+
+	// conditional is the identifiers the package declares only for some
+	// schemas: each is as fixed as an idents entry whenever its condition
+	// holds, and not declared at all otherwise, so a schema-derived name is a
+	// collision with it only then. They are not in idents because
+	// TestFixedNames_MatchWhatAnEmptySchemaRenders renders the empty schema
+	// and holds idents to what comes out of it.
+	conditional []conditionalIdent
+}
+
+// conditionalIdent is one fixed identifier of a package that the templates
+// declare only when when(schema) holds.
+type conditionalIdent struct {
+	name string
+	when func(*ir.Schema) bool
 }
 
 // fixedPackages is the table. It is written out here, not derived, because
@@ -40,7 +55,13 @@ type fixedPackage struct {
 // fixed declaration or file added to a template without a row here, or a row
 // here that nothing renders.
 //
-// model and hooks have a row. store and httpapi add theirs with the commit
+// model and hooks have a row. The model row also holds, as conditional
+// identifiers, the three helpers model/validate.go declares only when some
+// entity has a json member that Validate checks (issue #83): internal/gen's
+// TestDerivedNames_EqualWhatTheTemplatesRender takes them out of the rendered
+// set with ConditionalFixedIdents, so a helper the templates declare under a
+// condition this table does not state, or a row nothing declares, fails
+// there. store and httpapi add theirs with the commit
 // that gives them fixed declarations (spec §5.6, §10). A new row needs no
 // further wiring in the test: it iterates FixedPackageNames.
 var fixedPackages = []fixedPackage{
@@ -48,6 +69,22 @@ var fixedPackages = []fixedPackage{
 		name:   "model",
 		idents: []string{"Optional", "ValidationError"},
 		files:  []string{"optional.go", "validate.go"},
+		// jsonbRefusal and its two helpers. They are unexported, and every
+		// package-level name the model package derives from a schema is the
+		// entity's Go name or built on it, which begins with an upper-case
+		// ASCII letter or a digit (internal/parse's goName upper-cases the
+		// first letter of an identifier the grammar limits to ASCII; a digit
+		// is rejected), so today no schema can take one of them. The row is
+		// here anyway: the equality test needs the validator to state the full
+		// declared set, and the rejection is what stands in the way the day a
+		// derived name stops being capitalised.
+		// TestGoNameShape_HoldsForEveryIdentifier (internal/gen) pins the
+		// premise, against the real parser.
+		conditional: []conditionalIdent{
+			{"jsonbNumberFits", declaresJSONBHelpers},
+			{"jsonbRefusal", declaresJSONBHelpers},
+			{"jsonbUnit", declaresJSONBHelpers},
+		},
 	},
 	{
 		// No schema-derived identifier can equal one of these (hooks'
@@ -87,6 +124,56 @@ func FixedDeclarations(pkg string) (idents, files []string) {
 		}
 	}
 	return nil, nil
+}
+
+// ConditionalFixedIdents returns pkg's conditional fixed identifiers that the
+// templates declare for schema, sorted, or nil when there are none (or pkg has
+// no row). Exported, like FixedDeclarations, for internal/gen's equality
+// tests, which hold the table to what the templates render.
+func ConditionalFixedIdents(pkg string, schema *ir.Schema) []string {
+	for _, p := range fixedPackages {
+		if p.name == pkg {
+			return p.activeConditional(schema)
+		}
+	}
+	return nil
+}
+
+// activeConditional returns the names of p's conditional identifiers whose
+// condition holds for schema, sorted; nil when none does.
+func (p fixedPackage) activeConditional(schema *ir.Schema) []string {
+	var names []string
+	for _, c := range p.conditional {
+		if c.when(schema) {
+			names = append(names, c.name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// declaresJSONBHelpers reports whether model/validate.go declares
+// jsonbRefusal, jsonbNumberFits and jsonbUnit for schema: some entity has a
+// json member in an input type it has, that Validate checks. That is
+// internal/gen's jsonbHelperFor, restated from the same ir predicates (a
+// create or update endpoint, and a field visible on that input type);
+// internal/gen's TestJSONBHelperFor holds the two
+// to each other.
+func declaresJSONBHelpers(schema *ir.Schema) bool {
+	for _, e := range schema.Entities {
+		for _, f := range e.Fields {
+			if f.Type != ir.FieldTypeJSON {
+				continue
+			}
+			if e.HasCreate() && f.CreateInputPresence() == ir.PresenceVisible {
+				return true
+			}
+			if e.HasUpdate() && f.UpdateInputPresence() == ir.PresenceVisible {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // packageFile is one file the generator writes into a package's directory
@@ -209,7 +296,7 @@ func validateFixedNames(schema *ir.Schema, file string, diags *diag.Diagnostics)
 		if !ok {
 			continue
 		}
-		checkFixedNames(p, decls, files, file, diags)
+		checkFixedNames(p, schema, decls, files, file, diags)
 	}
 }
 
@@ -254,10 +341,12 @@ func DerivedNames(pkg string, schema *ir.Schema) (idents, files []string, ok boo
 }
 
 // checkFixedNames compares one package's derived declarations and files to
-// its fixed set.
-func checkFixedNames(p fixedPackage, decls []packageDecl, files []packageFile, file string, diags *diag.Diagnostics) {
+// its fixed set: the identifiers it always declares and those of its
+// conditional ones that schema makes it declare.
+func checkFixedNames(p fixedPackage, schema *ir.Schema, decls []packageDecl, files []packageFile, file string, diags *diag.Diagnostics) {
+	idents := append(append([]string(nil), p.idents...), p.activeConditional(schema)...)
 	for _, d := range decls {
-		for _, fixed := range p.idents {
+		for _, fixed := range idents {
 			if d.goName != fixed {
 				continue
 			}
@@ -269,7 +358,7 @@ func checkFixedNames(p fixedPackage, decls []packageDecl, files []packageFile, f
 				Message: fmt.Sprintf("%s %q produces Go identifier %q, which collides with the fixed declaration %q of the generated %s package",
 					d.kind, d.label, d.goName, fixed, p.name),
 				Hint: fmt.Sprintf("rename it so its Go identifier is not one of the %s package's fixed names: %s (spec §5.6)",
-					p.name, strings.Join(p.idents, ", ")),
+					p.name, strings.Join(idents, ", ")),
 			})
 		}
 	}

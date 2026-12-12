@@ -295,6 +295,13 @@ var goldenCases = []string{
 	// restraint for collisions: `_1x` and `__1x` both give `1x`, each is
 	// already rejected, and a third diagnostic blaming one for the other
 	// would be §13 2026-09-09's F2 again.
+	// leading_digit_enum_not_a_collision gives each of those two entities
+	// an enum field: the enum types are both `1xStatus` and the constants
+	// both `1xStatusDraft` and `1xStatusPublished`, and a type or constant
+	// built on a rejected entity is left out of the comparison along with
+	// the entity itself, so the two entity diagnostics are all there is.
+	// A comparison that skipped only the entity's own declaration would add
+	// an enum type and two constant collisions here.
 	//
 	// An enum *value* has no fixture here, on purpose: its identifier is
 	// EnumGoType + GoName, so a value `1x` is `ArticleStatus1x`, valid Go,
@@ -305,6 +312,7 @@ var goldenCases = []string{
 	"leading_digit_relation",
 	"leading_digit_entity_with_enum",
 	"leading_digit_not_a_collision",
+	"leading_digit_enum_not_a_collision",
 
 	// leading_digit_hooks_not_a_collision is the same restraint in the hooks
 	// package, where the entity's Go name sits in the middle of the

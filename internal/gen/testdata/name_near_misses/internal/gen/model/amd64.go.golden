@@ -33,8 +33,9 @@ type Amd64CreateInput struct {
 // Validate reports whether in satisfies spec §6.5's "Question 2"
 // (mandatory members), §3.1's `max:` and enum-membership checks, §6.6's rule
 // that an explicit null is rejected against a member whose column does not
-// accept one, and the refusal of a NUL character in a string, text or json
-// member, which Postgres cannot store (SQLSTATE 22021, 22P05). It runs before a transaction is opened (spec §6.5's fixed
+// accept one, and the refusal of what Postgres cannot store: a NUL character
+// in a string or text member (SQLSTATE 22021) and a json document that jsonb
+// refuses (22021, 22P05, 22P02, 22003). It runs before a transaction is opened (spec §6.5's fixed
 // handler order: decode, Validate, open the transaction, BeforeX), so by the
 // time BeforeCreate runs, every mandatory member is Present() and not
 // IsNull().

@@ -627,6 +627,258 @@ func decodeGadgetUpdateInputCursor(encoded string) (decodedGadgetUpdateInputCurs
 	return out, nil
 }
 
+// fingerprintJsonbNumberFitsCursor pins the query shape a cursor for "jsonbNumberFits" is valid
+// under (spec §7.4): the truncated SHA-256 of
+//
+//	lapigo-cursor-fingerprint-v1
+//	entity=jsonbNumberFits
+//	sort=-id
+//	filters=
+//
+// computed when this file was generated, because every input to it is fixed
+// then. The entity name is in that text on purpose: revision 1 left it out,
+// and two entities sharing a sort and a filter shape then minted
+// interchangeable cursors, so one entity's cursor replayed against the other
+// (spec §7.4, §12). Change the sort or the filters and the constant changes
+// with them, which is what retires the cursors already in flight.
+const fingerprintJsonbNumberFitsCursor = "a46ce4c4492d2fad7b9b15dee105676f"
+
+// keysJsonbNumberFitsCursor is the `k` member of a cursor for "jsonbNumberFits": one member per
+// sort key, in sort order, each named after its column (spec §6.9.2).
+//
+// Every member is a pointer, and that is the presence check. encoding/json
+// leaves it nil both for a member that never appeared and for one carrying
+// the literal null, and both are invalid here -- a sort key is never
+// nullable (spec §3.3 rule 3), so a null has nothing it could mean.
+type keysJsonbNumberFitsCursor struct {
+	ID *cursorUUID `json:"id"`
+}
+
+// decodedJsonbNumberFitsCursor is a decoded cursor for "jsonbNumberFits": the sort-key values of the last
+// row a page returned, type-checked, in the order the keyset predicate binds
+// them (spec §7.1).
+type decodedJsonbNumberFitsCursor struct {
+	ID pgtype.UUID
+}
+
+// encodeJsonbNumberFitsCursor builds the cursor for a page of "jsonbNumberFits" rows ending at
+// row.
+//
+// row is the last row the page RETURNS -- never the extra row the limit+1
+// peek fetched (spec §7.6). A cursor built from the peeked row skips exactly
+// one row per page boundary: invisible on a demo, and a hole in every full
+// listing in production.
+func encodeJsonbNumberFitsCursor(row *model.JsonbNumberFits) (string, error) {
+	if row == nil {
+		return "", fmt.Errorf("encode jsonbNumberFits cursor: nil row")
+	}
+	keyID := cursorUUID(row.ID)
+	return encodeCursor(fingerprintJsonbNumberFitsCursor, keysJsonbNumberFitsCursor{
+		ID: &keyID,
+	})
+}
+
+// decodeJsonbNumberFitsCursor decodes a cursor for "jsonbNumberFits", as the `after` query
+// parameter carries it (spec §6.9.4).
+//
+// Strict, member by member, before anything is bound: the envelope's own
+// checks run in decodeCursorKeys, and then every key must be present and must
+// have decoded into its sort key's Go type -- encoding/json is what enforces
+// that, and it fails rather than coercing -- and into a VALUE of that type
+// the column can compare against: an enum member that was declared, a date
+// with no time of day, a string without a NUL byte, a uuid in its one
+// canonical spelling. Every failure wraps ErrInvalidCursor, which httpapi
+// answers with 400 "invalid_cursor" (spec §7.4: a well-formed cursor carrying
+// a string where a timestamp belongs is a 400, not a pgx error surfacing as a
+// 500).
+//
+// A rejected cursor returns the ZERO value, never the members that had
+// already checked out. A caller that mishandled the error would otherwise be
+// handed a position that is half a page's and half nothing.
+func decodeJsonbNumberFitsCursor(encoded string) (decodedJsonbNumberFitsCursor, error) {
+	var out decodedJsonbNumberFitsCursor
+
+	keys, err := decodeCursorKeys[keysJsonbNumberFitsCursor](encoded, fingerprintJsonbNumberFitsCursor)
+	if err != nil {
+		return decodedJsonbNumberFitsCursor{}, fmt.Errorf("jsonbNumberFits cursor: %w", err)
+	}
+
+	if keys.ID == nil {
+		return decodedJsonbNumberFitsCursor{}, fmt.Errorf("jsonbNumberFits cursor: %w: member %q is missing or null", ErrInvalidCursor, "id")
+	}
+	out.ID = pgtype.UUID(*keys.ID)
+
+	return out, nil
+}
+
+// fingerprintJsonbRefusalCursor pins the query shape a cursor for "jsonbRefusal" is valid
+// under (spec §7.4): the truncated SHA-256 of
+//
+//	lapigo-cursor-fingerprint-v1
+//	entity=jsonbRefusal
+//	sort=-id
+//	filters=
+//
+// computed when this file was generated, because every input to it is fixed
+// then. The entity name is in that text on purpose: revision 1 left it out,
+// and two entities sharing a sort and a filter shape then minted
+// interchangeable cursors, so one entity's cursor replayed against the other
+// (spec §7.4, §12). Change the sort or the filters and the constant changes
+// with them, which is what retires the cursors already in flight.
+const fingerprintJsonbRefusalCursor = "dba81374aac1cb45225ea2e059a17ab1"
+
+// keysJsonbRefusalCursor is the `k` member of a cursor for "jsonbRefusal": one member per
+// sort key, in sort order, each named after its column (spec §6.9.2).
+//
+// Every member is a pointer, and that is the presence check. encoding/json
+// leaves it nil both for a member that never appeared and for one carrying
+// the literal null, and both are invalid here -- a sort key is never
+// nullable (spec §3.3 rule 3), so a null has nothing it could mean.
+type keysJsonbRefusalCursor struct {
+	ID *cursorUUID `json:"id"`
+}
+
+// decodedJsonbRefusalCursor is a decoded cursor for "jsonbRefusal": the sort-key values of the last
+// row a page returned, type-checked, in the order the keyset predicate binds
+// them (spec §7.1).
+type decodedJsonbRefusalCursor struct {
+	ID pgtype.UUID
+}
+
+// encodeJsonbRefusalCursor builds the cursor for a page of "jsonbRefusal" rows ending at
+// row.
+//
+// row is the last row the page RETURNS -- never the extra row the limit+1
+// peek fetched (spec §7.6). A cursor built from the peeked row skips exactly
+// one row per page boundary: invisible on a demo, and a hole in every full
+// listing in production.
+func encodeJsonbRefusalCursor(row *model.JsonbRefusal) (string, error) {
+	if row == nil {
+		return "", fmt.Errorf("encode jsonbRefusal cursor: nil row")
+	}
+	keyID := cursorUUID(row.ID)
+	return encodeCursor(fingerprintJsonbRefusalCursor, keysJsonbRefusalCursor{
+		ID: &keyID,
+	})
+}
+
+// decodeJsonbRefusalCursor decodes a cursor for "jsonbRefusal", as the `after` query
+// parameter carries it (spec §6.9.4).
+//
+// Strict, member by member, before anything is bound: the envelope's own
+// checks run in decodeCursorKeys, and then every key must be present and must
+// have decoded into its sort key's Go type -- encoding/json is what enforces
+// that, and it fails rather than coercing -- and into a VALUE of that type
+// the column can compare against: an enum member that was declared, a date
+// with no time of day, a string without a NUL byte, a uuid in its one
+// canonical spelling. Every failure wraps ErrInvalidCursor, which httpapi
+// answers with 400 "invalid_cursor" (spec §7.4: a well-formed cursor carrying
+// a string where a timestamp belongs is a 400, not a pgx error surfacing as a
+// 500).
+//
+// A rejected cursor returns the ZERO value, never the members that had
+// already checked out. A caller that mishandled the error would otherwise be
+// handed a position that is half a page's and half nothing.
+func decodeJsonbRefusalCursor(encoded string) (decodedJsonbRefusalCursor, error) {
+	var out decodedJsonbRefusalCursor
+
+	keys, err := decodeCursorKeys[keysJsonbRefusalCursor](encoded, fingerprintJsonbRefusalCursor)
+	if err != nil {
+		return decodedJsonbRefusalCursor{}, fmt.Errorf("jsonbRefusal cursor: %w", err)
+	}
+
+	if keys.ID == nil {
+		return decodedJsonbRefusalCursor{}, fmt.Errorf("jsonbRefusal cursor: %w: member %q is missing or null", ErrInvalidCursor, "id")
+	}
+	out.ID = pgtype.UUID(*keys.ID)
+
+	return out, nil
+}
+
+// fingerprintJsonbUnitCursor pins the query shape a cursor for "jsonbUnit" is valid
+// under (spec §7.4): the truncated SHA-256 of
+//
+//	lapigo-cursor-fingerprint-v1
+//	entity=jsonbUnit
+//	sort=-id
+//	filters=
+//
+// computed when this file was generated, because every input to it is fixed
+// then. The entity name is in that text on purpose: revision 1 left it out,
+// and two entities sharing a sort and a filter shape then minted
+// interchangeable cursors, so one entity's cursor replayed against the other
+// (spec §7.4, §12). Change the sort or the filters and the constant changes
+// with them, which is what retires the cursors already in flight.
+const fingerprintJsonbUnitCursor = "5c2c03d1b20b5d8f0c73bdb38b89a5fb"
+
+// keysJsonbUnitCursor is the `k` member of a cursor for "jsonbUnit": one member per
+// sort key, in sort order, each named after its column (spec §6.9.2).
+//
+// Every member is a pointer, and that is the presence check. encoding/json
+// leaves it nil both for a member that never appeared and for one carrying
+// the literal null, and both are invalid here -- a sort key is never
+// nullable (spec §3.3 rule 3), so a null has nothing it could mean.
+type keysJsonbUnitCursor struct {
+	ID *cursorUUID `json:"id"`
+}
+
+// decodedJsonbUnitCursor is a decoded cursor for "jsonbUnit": the sort-key values of the last
+// row a page returned, type-checked, in the order the keyset predicate binds
+// them (spec §7.1).
+type decodedJsonbUnitCursor struct {
+	ID pgtype.UUID
+}
+
+// encodeJsonbUnitCursor builds the cursor for a page of "jsonbUnit" rows ending at
+// row.
+//
+// row is the last row the page RETURNS -- never the extra row the limit+1
+// peek fetched (spec §7.6). A cursor built from the peeked row skips exactly
+// one row per page boundary: invisible on a demo, and a hole in every full
+// listing in production.
+func encodeJsonbUnitCursor(row *model.JsonbUnit) (string, error) {
+	if row == nil {
+		return "", fmt.Errorf("encode jsonbUnit cursor: nil row")
+	}
+	keyID := cursorUUID(row.ID)
+	return encodeCursor(fingerprintJsonbUnitCursor, keysJsonbUnitCursor{
+		ID: &keyID,
+	})
+}
+
+// decodeJsonbUnitCursor decodes a cursor for "jsonbUnit", as the `after` query
+// parameter carries it (spec §6.9.4).
+//
+// Strict, member by member, before anything is bound: the envelope's own
+// checks run in decodeCursorKeys, and then every key must be present and must
+// have decoded into its sort key's Go type -- encoding/json is what enforces
+// that, and it fails rather than coercing -- and into a VALUE of that type
+// the column can compare against: an enum member that was declared, a date
+// with no time of day, a string without a NUL byte, a uuid in its one
+// canonical spelling. Every failure wraps ErrInvalidCursor, which httpapi
+// answers with 400 "invalid_cursor" (spec §7.4: a well-formed cursor carrying
+// a string where a timestamp belongs is a 400, not a pgx error surfacing as a
+// 500).
+//
+// A rejected cursor returns the ZERO value, never the members that had
+// already checked out. A caller that mishandled the error would otherwise be
+// handed a position that is half a page's and half nothing.
+func decodeJsonbUnitCursor(encoded string) (decodedJsonbUnitCursor, error) {
+	var out decodedJsonbUnitCursor
+
+	keys, err := decodeCursorKeys[keysJsonbUnitCursor](encoded, fingerprintJsonbUnitCursor)
+	if err != nil {
+		return decodedJsonbUnitCursor{}, fmt.Errorf("jsonbUnit cursor: %w", err)
+	}
+
+	if keys.ID == nil {
+		return decodedJsonbUnitCursor{}, fmt.Errorf("jsonbUnit cursor: %w: member %q is missing or null", ErrInvalidCursor, "id")
+	}
+	out.ID = pgtype.UUID(*keys.ID)
+
+	return out, nil
+}
+
 // fingerprintNoopArticleCursor pins the query shape a cursor for "noop_article" is valid
 // under (spec §7.4): the truncated SHA-256 of
 //

@@ -50,6 +50,13 @@ func TestDerivedNames_EqualWhatTheTemplatesRender(t *testing.T) {
 					t.Fatalf("validate.DerivedNames has no accessor for %s", pkg)
 				}
 				fixedIdents, fixedFiles := validate.FixedDeclarations(pkg)
+				// The fixed set for this schema: the identifiers every
+				// schema gets and the ones this schema's own members make
+				// the templates declare (model/validate.go's jsonb helpers).
+				// Taken from the validator's table, not from the rendered
+				// output, so one a template declares and the table does not
+				// predict stays in gotIdents and fails the comparison below.
+				fixedIdents = append(fixedIdents, validate.ConditionalFixedIdents(pkg, schema)...)
 
 				gotIdents := withoutNames(fixedIdentsIn(rendered[pkg]), fixedIdents)
 				gotFiles := withoutNames(fixedFilesIn(files, pkg), fixedFiles)
