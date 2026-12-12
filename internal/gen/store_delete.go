@@ -59,6 +59,12 @@ type storeDeleteEntityData struct {
 	ErrFormat     string
 	LogMessage    string
 	EntityLiteral string
+
+	// Copies are the members of the model that the copy handed to
+	// AfterDeleteCommitted must rebuild, in declaration order: each shares
+	// memory with the row Delete returns unless it is copied. It is the list
+	// Create and Update use (committedCopies).
+	Copies []storeCreateCopy
 }
 
 // planStoreDeleteEntity plans <entity>_delete.go for an entity that declares
@@ -71,9 +77,20 @@ func planStoreDeleteEntity(e *ir.Entity, modulePath string) ([]OutputFile, error
 	// The key's own import: pgtype for a uuid, time for a date. The hooks
 	// package is not named here -- the hooks are reached through
 	// s.hooksOrNoop() -- and nothing but the key's type brings a field-type
-	// import (the statement text is a string, and the version is an int).
-	imports, err := storeImportsFor([]*ir.Field{e.PK},
-		"context", "errors", "fmt", "log/slog", pgxImport, modelImportPath(modulePath))
+	// import (the statement text is a string, and the version is an int). The
+	// copy the committed hook is given is Create's (committedCopies): a
+	// decimal member names math/big, a json one slices.
+	copies := committedCopies(e)
+	base := []string{"context", "errors", "fmt", "log/slog", pgxImport, modelImportPath(modulePath)}
+	for _, c := range copies {
+		if c.Numeric {
+			base = append(base, "math/big")
+		}
+		if c.JSON {
+			base = append(base, "slices")
+		}
+	}
+	imports, err := storeImportsFor([]*ir.Field{e.PK}, base...)
 	if err != nil {
 		return nil, fmt.Errorf("gen: entity %q delete: %w", e.Name, err)
 	}
@@ -88,6 +105,7 @@ func planStoreDeleteEntity(e *ir.Entity, modulePath string) ([]OutputFile, error
 		ErrFormat:     goString(strings.ReplaceAll(e.Name, "%", "%%") + " delete: %w"),
 		LogMessage:    goString("after delete committed hook panicked"),
 		EntityLiteral: goString(e.Name),
+		Copies:        copies,
 	}
 	data.StoreType, data.ScanFunc, _ = storeTypeIdents(e.GoName)
 	// Every time.Time the store binds is bound in UTC (plan B.11, spec §7.5 as

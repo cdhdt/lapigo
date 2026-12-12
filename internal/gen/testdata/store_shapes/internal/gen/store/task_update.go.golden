@@ -61,7 +61,7 @@ func (s *TaskStore) Update(ctx context.Context, id pgtype.UUID, in *model.TaskUp
 
 	tx, err := db.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("task update: %w", err)
+		return nil, fmt.Errorf("task update: %w", mapWriteError(err))
 	}
 	// Rolling back a transaction that committed is a no-op, and its error is
 	// of no use to anyone. With a context that has expired, pgx closes the

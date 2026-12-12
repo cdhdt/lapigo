@@ -95,9 +95,10 @@ func TestPlan_Full(t *testing.T) {
 			Template: "store/cursor.go",
 		},
 	}
-	// The rest of the store package: stubs for now, at their final paths. A
-	// file's import set is its concern's to state (wantStoreImports), so
-	// filling a template in edits that concern's test file and not this one.
+	// The rest of the store package, at its final paths: no template is a stub
+	// any more. A file's import set is its concern's to state
+	// (wantStoreImports), so a template that changes edits that concern's test
+	// file and not this one.
 	for _, sf := range []struct{ file, template string }{
 		{"store.go", "store/store.go"},
 		{"sql.go", "store/sql.go"},

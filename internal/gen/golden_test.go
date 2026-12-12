@@ -96,6 +96,11 @@ var goldenCases = []string{
 	// entity called store, hooks, http, json, new_router, request_id, serve,
 	// a, list_a. See the fixture's own header.
 	"http_names",
+
+	// store_readonly_enum is the readonly enum corpus (issue #140): an enum
+	// with a default that no client can send and a hook can set, whose
+	// membership the store must still check. See the fixture's own header.
+	"store_readonly_enum",
 }
 
 // TestGolden_NoOrphanFixtures fails on a testdata/*.yaml that no case runs.

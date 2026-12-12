@@ -54,7 +54,7 @@ func (s *LedgerStore) Update(ctx context.Context, id pgtype.UUID, in *model.Ledg
 
 	tx, err := db.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("ledger update: %w", err)
+		return nil, fmt.Errorf("ledger update: %w", mapWriteError(err))
 	}
 	// Rolling back a transaction that committed is a no-op, and its error is
 	// of no use to anyone. With a context that has expired, pgx closes the

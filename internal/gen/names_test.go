@@ -269,11 +269,28 @@ func TestDeclarationMatrix_CoversEveryOptionInBothStates(t *testing.T) {
 // after, so their own methods (Present, Error, ...) are outside
 // reservedMethodNames' stated scope on purpose, not an oversight this test
 // should widen.
+//
+// The loop below only ever fails on a method it examines, so a declarationSet
+// that stopped predicting any method on a covered receiver would pass it
+// vacuously (issue #140, #138). The methods examined are counted, and the
+// count is held to the one fact the schema decides: every entity that creates
+// has a CreateInput.Validate, and every entity that updates an UpdateInput.Validate.
 func TestDeclarationSet_MethodsOnCoveredReceiversAreReserved(t *testing.T) {
 	for _, name := range goldenCases {
 		t.Run(name, func(t *testing.T) {
 			schema := loadFixture(t, name)
 			model := declarationSet(schema)[packageModel]
+
+			wantExamined := 0
+			for _, e := range schema.Entities {
+				if e.HasCreate() {
+					wantExamined++
+				}
+				if e.HasUpdate() {
+					wantExamined++
+				}
+			}
+			examined := 0
 
 			for _, e := range schema.Entities {
 				for _, receiver := range []string{e.GoName, e.GoName + "CreateInput", e.GoName + "UpdateInput"} {
@@ -283,12 +300,17 @@ func TestDeclarationSet_MethodsOnCoveredReceiversAreReserved(t *testing.T) {
 						if !ok {
 							continue
 						}
+						examined++
 						if !validate.IsReservedMethodName(method) {
 							t.Errorf("declarationSet predicts %s (a method on the covered receiver %q), "+
 								"but internal/validate does not reserve %q", decl, receiver, method)
 						}
 					}
 				}
+			}
+			if examined != wantExamined {
+				t.Errorf("examined %d methods on covered receivers, want %d (one Validate per CreateInput and per UpdateInput the schema has)",
+					examined, wantExamined)
 			}
 		})
 	}

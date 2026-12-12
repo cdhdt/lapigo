@@ -249,6 +249,19 @@ func TestCheckSource_BuilderLitNonLiteral(t *testing.T) {
 			want: "x.go:5:2: builder-lit-non-literal: b.lit(\"a\" + 1)",
 		},
 		{
+			// Parentheses do not make an expression literal: only what is
+			// inside them counts (issue #140, mutant M1 of the review of #134,
+			// a ParenExpr branch that answered true without looking).
+			name: "a parenthesised identifier",
+			body: "b.lit((x))",
+			want: "x.go:5:2: builder-lit-non-literal: b.lit((x))",
+		},
+		{
+			name: "a parenthesised literal concatenated with an identifier",
+			body: "b.lit((\"a\" + x))",
+			want: "x.go:5:2: builder-lit-non-literal: b.lit((\"a\" + x))",
+		},
+		{
 			name: "a chained receiver",
 			body: "s.builder().lit(x)",
 			want: "x.go:5:2: builder-lit-non-literal: s.builder().lit(x)",

@@ -7,6 +7,7 @@ import (
 
 	"example.com/lapigotest/internal/gen/model"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // LedgerHooks is the generated hook interface for entity "ledger"
@@ -25,6 +26,10 @@ type LedgerHooks interface {
 	BeforeUpdate(ctx context.Context, tx pgx.Tx, in *model.LedgerUpdateInput) error
 	AfterUpdate(ctx context.Context, tx pgx.Tx, a *model.Ledger) error
 	AfterUpdateCommitted(ctx context.Context, a *model.Ledger)
+
+	BeforeDelete(ctx context.Context, tx pgx.Tx, id pgtype.UUID) error
+	AfterDelete(ctx context.Context, tx pgx.Tx, a *model.Ledger) error
+	AfterDeleteCommitted(ctx context.Context, a *model.Ledger)
 }
 
 // NoopLedgerHooks implements LedgerHooks with every method a no-op.
@@ -52,3 +57,13 @@ func (NoopLedgerHooks) AfterUpdate(context.Context, pgx.Tx, *model.Ledger) error
 }
 
 func (NoopLedgerHooks) AfterUpdateCommitted(context.Context, *model.Ledger) {}
+
+func (NoopLedgerHooks) BeforeDelete(context.Context, pgx.Tx, pgtype.UUID) error {
+	return nil
+}
+
+func (NoopLedgerHooks) AfterDelete(context.Context, pgx.Tx, *model.Ledger) error {
+	return nil
+}
+
+func (NoopLedgerHooks) AfterDeleteCommitted(context.Context, *model.Ledger) {}

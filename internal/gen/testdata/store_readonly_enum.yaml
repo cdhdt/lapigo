@@ -1,0 +1,19 @@
+# store_readonly_enum is the store package's corpus fixture for a readonly enum
+# with a default (issue #140, from the review of issue #136).
+#
+# `tier` is the one shape the other fixtures lack: an enum no client can send
+# (readonly, so DisallowUnknownFields refuses its key) that a hook can still
+# set, and whose column is NOT NULL with a CHECK constraint. A BeforeCreate or
+# BeforeUpdate that writes an undeclared value into it must be refused by the
+# store's own Validate as a *model.ValidationError (a 422); if the enum check
+# were applied to wire members only, the value would reach the CHECK
+# constraint (SQLSTATE 23514, unmapped by spec §6.7, a 500).
+#
+# `badge` creates and updates, so both hooks exist and both validate.
+entities:
+  badge:
+    fields:
+      id:   { type: uuid, pk: true }
+      name: { type: string, required: true }
+      tier: { type: enum, values: [basic, pro], required: true, default: basic, readonly: true }
+    endpoints: [create, update]

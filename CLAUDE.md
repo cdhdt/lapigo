@@ -31,7 +31,7 @@ from their toolchain without rewriting their application.
 
 ## Project status
 
-**Phase 1, in build. Steps 1-6 of the build order are merged; step 7 is done on `integration/step7` and awaits its merge into `develop`.**
+**Phase 1, in build. Steps 1-7 of the build order are merged (step 7 landed on `develop` as `681e2c9`).**
 
 The architecture is settled (see below) and the phase 1 specification is
 **accepted**: `docs/superpowers/specs/2026-08-15-phase1-core-design.md`,
@@ -47,7 +47,7 @@ from revision 1 — so a change that reopens one of those needs an issue.
 | 4. DDL emitter: `CREATE TABLE`, constraints, indexes from §7.2 | done — `4f1c8d4` |
 | 5. Template engine, formatting, determinism, staging, lock | done — `e09bba8` (write pipeline, lock), `de09998` (plan, render, format, declaration-set check) |
 | 6. Hooks interfaces and no-op implementations, plus `model`'s `Optional[T]` and the `CreateInput`/`UpdateInput` struct types (§6.5) their signatures require | done — `3f5e738` |
-| 7. Input validation (`Validate() error`, §6.5), store, cursor encoding, keyset predicate | done — `integration/step7` (issue #28) |
+| 7. Input validation (`Validate() error`, §6.5), store, cursor encoding, keyset predicate | done — `681e2c9` (issue #28) |
 | 8. Handlers, error envelope, router, resource bounds | not started |
 | 9. `lapigo new`, `lapigo gen` | not started |
 
