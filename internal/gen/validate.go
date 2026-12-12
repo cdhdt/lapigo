@@ -22,9 +22,15 @@ import (
 // re-derives "is this member mandatory" or "does this column accept null"
 // on its own. Every message a check can emit is a complete literal string,
 // computed here at generation time from the schema's own Max and
-// EnumValues -- never built with fmt.Sprintf in the generated code -- so
-// the generated file needs no import beyond what CreateInput/UpdateInput
-// already need.
+// EnumValues -- never built with fmt.Sprintf in the generated code.
+//
+// The one thing a check needs beyond what CreateInput/UpdateInput already
+// import is unicode/utf8, for the length test: `max:` is a character limit
+// (varchar(n), internal/ddl; Postgres counts characters, not bytes), so the
+// generated code must count runes, and len(v) would refuse a string the
+// database accepts. That import is conditional, and usesRuneCount below is
+// where the condition lives, so plan.go's authoritative import set (spec
+// §5.2, §13) and the template cannot disagree about it.
 type validateMember struct {
 	GoName string // input struct member name, e.g. "Title"
 	Column string // wire name; the map key a failure is filed under (spec §6.9.2)
@@ -59,7 +65,8 @@ type validateMember struct {
 	// HasMax, Max and MaxMessage carry spec §3.1's Go half of `max:`: the
 	// database gets varchar(n) (internal/ddl), and this is the check that
 	// keeps a client from ever discovering the mismatch as an unmapped
-	// 500 from Postgres (spec §6.7).
+	// 500 from Postgres (spec §6.7). Max is a number of characters, the
+	// unit varchar(n) uses, so the template counts runes.
 	HasMax     bool
 	Max        int
 	MaxMessage string
@@ -149,4 +156,26 @@ func enumValueList(values []ir.EnumValue) string {
 		names[i] = v.Name.Value
 	}
 	return strings.Join(names, ", ")
+}
+
+// usesRuneCount reports whether e's generated model file contains a length
+// check, and therefore references utf8.RuneCountInString: some member of an
+// input type e actually has (HasCreate/HasUpdate) is a string with a `max:`
+// that Validate checks. It asks the same two functions the template does, so
+// the import set that plan.go computes from it cannot say something the
+// rendered file does not.
+func usesRuneCount(e *ir.Entity) bool {
+	var members []validateMember
+	if e.HasCreate() {
+		members = append(members, createValidateMembers(e)...)
+	}
+	if e.HasUpdate() {
+		members = append(members, updateValidateMembers(e)...)
+	}
+	for _, m := range members {
+		if m.HasMax {
+			return true
+		}
+	}
+	return false
 }

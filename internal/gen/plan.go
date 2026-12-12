@@ -139,10 +139,9 @@ func planModelOptionalFile() OutputFile {
 
 // planModelValidateFile builds the OutputFile for model's other fixed
 // declaration, ValidationError (spec §6.5, §5.6's model fixed row; issue
-// #28). It needs no Entity and no imports: Error() returns a bare literal,
-// and every per-entity Validate method carries its own messages as literal
-// strings computed at generation time (validate.go), never with
-// fmt.Sprintf in the generated file.
+// #28). It needs no Entity and no imports: Error() returns a bare literal.
+// The per-entity Validate methods, which do import unicode/utf8 for their
+// length check, live in the entity files and get it from modelImports.
 //
 // Always emitted, the same reasoning as planModelOptionalFile's: gating it
 // on HasCreate()/HasUpdate() across every entity would be a second,
@@ -199,6 +198,9 @@ func planModelFile(e *ir.Entity) (OutputFile, error) {
 // needs is a function of FieldType alone -- importsForFieldType already
 // answers for both call sites without change.
 //
+// The import set also covers Validate: unicode/utf8 is in it exactly when the
+// file contains a length check (usesRuneCount).
+//
 // It walks Fields, not Relations. A belongsTo produces both an ir.Field --
 // the foreign key scalar, whose Type is rewritten to the target primary
 // key's during resolution -- and an ir.Relation carrying the association
@@ -216,6 +218,15 @@ func modelImports(e *ir.Entity) ([]string, error) {
 		for _, p := range paths {
 			seen[p] = true
 		}
+	}
+
+	// unicode/utf8 is not a field type's import: it belongs to Validate's
+	// length check (validate.go), so it is added by asking whether this file
+	// has one, never by looking at a field's type -- a string field with no
+	// `max:`, or one on an entity with no create or update, needs none, and a
+	// surplus import is a file that does not compile.
+	if usesRuneCount(e) {
+		seen["unicode/utf8"] = true
 	}
 
 	out := make([]string, 0, len(seen))

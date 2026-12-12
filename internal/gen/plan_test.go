@@ -44,7 +44,7 @@ func TestPlan_Full(t *testing.T) {
 		{
 			Path:     "internal/gen/model/article.go",
 			Package:  "model",
-			Imports:  []string{"encoding/json", "github.com/jackc/pgx/v5/pgtype", "time"},
+			Imports:  []string{"encoding/json", "github.com/jackc/pgx/v5/pgtype", "time", "unicode/utf8"},
 			Template: "model/entity.go",
 		},
 		{
@@ -272,5 +272,77 @@ func TestModelImports_UnknownFieldTypeNamesTheField(t *testing.T) {
 	const want = `gen: entity "thing", field "weird": no import rule for FieldType(99)`
 	if err.Error() != want {
 		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+}
+
+// TestModelImports_UTF8OnlyWhenAMaxIsChecked pins the one conditional import
+// of the model package: unicode/utf8 is in a file's import set exactly when
+// one of that file's Validate methods emits utf8.RuneCountInString, and not
+// otherwise. The set is authoritative (spec §5.2, §13: goimports runs in
+// FormatOnly), so a surplus entry is "imported and not used" and a missing one
+// is "undefined: utf8" -- both a generated file that does not compile.
+//
+// The cases are the four ways the answer differs: a max on a member that
+// create/update validates; a max that no validated member carries (the field
+// is readonly, so its member is hidden and never checked); a max on an entity
+// that has neither create nor update, so there is no Validate at all; and no
+// max anywhere.
+func TestModelImports_UTF8OnlyWhenAMaxIsChecked(t *testing.T) {
+	max := 5
+	str := func(name, goName string, mod func(*ir.Field)) *ir.Field {
+		f := &ir.Field{Name: at(name), GoName: goName, Column: name, Type: ir.FieldTypeString, Max: &max}
+		if mod != nil {
+			mod(f)
+		}
+		return f
+	}
+	id := &ir.Field{Name: at("id"), GoName: "ID", Column: "id", Type: ir.FieldTypeUUID, PK: true}
+
+	cases := []struct {
+		name string
+		e    *ir.Entity
+		want []string
+	}{
+		{
+			name: "a max on a validated member of create",
+			e: &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, str("title", "Title", nil)},
+				Endpoints: []ir.Endpoint{{Kind: ir.EndpointCreate}}},
+			want: []string{"github.com/jackc/pgx/v5/pgtype", "unicode/utf8"},
+		},
+		{
+			name: "a max on a validated member of update only",
+			e: &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, str("title", "Title", nil)},
+				Endpoints: []ir.Endpoint{{Kind: ir.EndpointUpdate}}},
+			want: []string{"github.com/jackc/pgx/v5/pgtype", "unicode/utf8"},
+		},
+		{
+			name: "a max on a readonly member, whose input member is hidden and never validated",
+			e: &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, str("title", "Title", func(f *ir.Field) { f.ReadOnly = true })},
+				Endpoints: []ir.Endpoint{{Kind: ir.EndpointCreate}, {Kind: ir.EndpointUpdate}}},
+			want: []string{"github.com/jackc/pgx/v5/pgtype"},
+		},
+		{
+			name: "a max on an entity with neither create nor update, so no Validate",
+			e: &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, str("title", "Title", nil)},
+				Endpoints: []ir.Endpoint{{Kind: ir.EndpointList}}},
+			want: []string{"github.com/jackc/pgx/v5/pgtype"},
+		},
+		{
+			name: "no max anywhere",
+			e: &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, str("title", "Title", func(f *ir.Field) { f.Max = nil })},
+				Endpoints: []ir.Endpoint{{Kind: ir.EndpointCreate}, {Kind: ir.EndpointUpdate}}},
+			want: []string{"github.com/jackc/pgx/v5/pgtype"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := modelImports(c.e)
+			if err != nil {
+				t.Fatalf("modelImports: %v", err)
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("modelImports = %q, want %q", got, c.want)
+			}
+		})
 	}
 }

@@ -5,6 +5,7 @@ package model
 import (
 	"encoding/json"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -85,7 +86,7 @@ func (in *ArticleCreateInput) Validate() error {
 		fields["title"] = "required"
 	} else if v, ok := in.Title.Get(); ok {
 
-		if len(v) > 200 {
+		if utf8.RuneCountInString(v) > 200 {
 			fields["title"] = "must be at most 200 characters"
 		}
 	}
@@ -147,7 +148,7 @@ func (in *ArticleUpdateInput) Validate() error {
 		fields["title"] = "required"
 	} else if v, ok := in.Title.Get(); ok {
 
-		if len(v) > 200 {
+		if utf8.RuneCountInString(v) > 200 {
 			fields["title"] = "must be at most 200 characters"
 		}
 	}

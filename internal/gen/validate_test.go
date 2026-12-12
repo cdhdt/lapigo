@@ -301,6 +301,17 @@ func main() {
 		decodeCreate(` + "`" + `{"name":"ok","status":"draft","category":null}` + "`" + `),
 		"map[category:must not be null]")
 
+	// A max counts characters, not bytes: varchar(n) limits characters
+	// (internal/ddl), and "é" is one character in two bytes. Five é is at the
+	// limit of 5 and must pass; six is over it and must not.
+	check("multi-byte string at the limit",
+		decodeCreate(` + "`" + `{"name":"ééééé","status":"draft"}` + "`" + `),
+		"")
+
+	check("multi-byte string over the limit",
+		decodeCreate(` + "`" + `{"name":"éééééé","status":"draft"}` + "`" + `),
+		"map[name:must be at most 5 characters]")
+
 	check("fully valid input",
 		decodeCreate(` + "`" + `{"name":"ok","status":"draft"}` + "`" + `),
 		"")
@@ -341,11 +352,42 @@ func TestGeneratedValidate_Runs(t *testing.T) {
 		t.Skipf("no go toolchain on PATH: %v", err)
 	}
 
+	out := runGeneratedHarness(t, validateRunSchema(t), harnessSrc)
+
+	want := strings.Join([]string{
+		"missing mandatory member: ok, Fields = map[name:required]",
+		"over-length string: ok, Fields = map[name:must be at most 5 characters]",
+		"enum value outside the set: ok, Fields = map[status:must be one of: draft, published]",
+		"explicit null on a non-nullable member: ok, Fields = map[category:must not be null]",
+		"multi-byte string at the limit: ok, Validate() = nil",
+		"multi-byte string over the limit: ok, Fields = map[name:must be at most 5 characters]",
+		"fully valid input: ok, Validate() = nil",
+		"update: absence of a mandatory member is unchanged, not an error: ok, Validate() = nil",
+		"update: explicit null on a mandatory member is rejected: ok, Fields = map[name:required]",
+		"",
+	}, "\n")
+	if string(out) != want {
+		t.Errorf("harness transcript =\n%s\nwant:\n%s", out, want)
+	}
+}
+
+// runGeneratedHarness generates schema's code into a temp module and runs
+// harness (a main package whose one %[1]s verb is the generated model
+// package's import path) against it with `go run`, returning what it
+// printed. A non-zero exit fails the test with that output.
+//
+// It reuses compile_test.go's writeTempModule and compileModule so that the
+// generated package resolves against the same pgx and the same go.sum this
+// repository already builds with, and stays offline the same way that test
+// does. args are passed to the harness verbatim.
+func runGeneratedHarness(t *testing.T, schema *ir.Schema, harness string, args ...string) []byte {
+	t.Helper()
+
 	dir := t.TempDir()
 	writeTempModule(t, dir)
 
 	const sub = "validaterun"
-	files, err := Generate(validateRunSchema(t), compileModule+"/"+sub)
+	files, err := Generate(schema, compileModule+"/"+sub)
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
@@ -364,12 +406,11 @@ func TestGeneratedValidate_Runs(t *testing.T) {
 	if err := os.MkdirAll(harnessDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	harness := fmt.Sprintf(harnessSrc, modelImport)
-	if err := os.WriteFile(filepath.Join(harnessDir, "main.go"), []byte(harness), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(harnessDir, "main.go"), []byte(fmt.Sprintf(harness, modelImport)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	cmd := exec.Command("go", "run", "./"+sub+"/cmd/harness")
+	cmd := exec.Command("go", append([]string{"run", "./" + sub + "/cmd/harness"}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "GOPROXY=off")
 	out, err := cmd.CombinedOutput()
@@ -377,18 +418,5 @@ func TestGeneratedValidate_Runs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the generated validator failed one or more checks: %v\n%s", err, out)
 	}
-
-	want := strings.Join([]string{
-		"missing mandatory member: ok, Fields = map[name:required]",
-		"over-length string: ok, Fields = map[name:must be at most 5 characters]",
-		"enum value outside the set: ok, Fields = map[status:must be one of: draft, published]",
-		"explicit null on a non-nullable member: ok, Fields = map[category:must not be null]",
-		"fully valid input: ok, Validate() = nil",
-		"update: absence of a mandatory member is unchanged, not an error: ok, Validate() = nil",
-		"update: explicit null on a mandatory member is rejected: ok, Fields = map[name:required]",
-		"",
-	}, "\n")
-	if string(out) != want {
-		t.Errorf("harness transcript =\n%s\nwant:\n%s", out, want)
-	}
+	return out
 }

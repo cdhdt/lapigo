@@ -75,7 +75,7 @@ func (e *ValidationError) Error() string {
 
 {{- define "model/validate_value_check" -}}
 {{- if .HasMax}}
-		if len(v) > {{.Max}} {
+		if utf8.RuneCountInString(v) > {{.Max}} {
 			fields["{{.Column}}"] = {{goString .MaxMessage}}
 		}
 {{- end}}
