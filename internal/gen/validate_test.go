@@ -148,7 +148,7 @@ func TestCreateValidateMembers(t *testing.T) {
 		},
 		{
 			GoName: "Meta", Column: "meta", IsCreate: true,
-			CheckJSONNUL: true, NULMessage: "must not contain a NUL character",
+			CheckJSON: true,
 		},
 	}
 
@@ -209,7 +209,7 @@ func TestUpdateValidateMembers(t *testing.T) {
 		},
 		{
 			GoName: "Meta", Column: "meta", IsCreate: false,
-			CheckJSONNUL: true, NULMessage: "must not contain a NUL character",
+			CheckJSON: true,
 		},
 	}
 
@@ -901,4 +901,70 @@ func runGeneratedHarness(t *testing.T, schema *ir.Schema, harness string, args .
 		t.Fatalf("the generated validator failed one or more checks: %v\n%s", err, out)
 	}
 	return out
+}
+
+// TestJSONBHelperFor pins when model/validate.go declares jsonbRefusal and
+// what it imports (issue #83): exactly when some entity has a json member that
+// Validate checks, because an unexported function nothing calls is a
+// staticcheck finding in the project that receives it, and because its imports
+// are the file's whole import set. The helper's literals are the contract, so
+// the whole struct is compared.
+func TestJSONBHelperFor(t *testing.T) {
+	id := &ir.Field{Name: at("id"), GoName: "ID", Column: "id", Type: ir.FieldTypeUUID, PK: true}
+	doc := func(mod func(*ir.Field)) *ir.Field {
+		f := &ir.Field{Name: at("doc"), GoName: "Doc", Column: "doc", Type: ir.FieldTypeJSON, Nullable: true}
+		if mod != nil {
+			mod(f)
+		}
+		return f
+	}
+	text := &ir.Field{Name: at("body"), GoName: "Body", Column: "body", Type: ir.FieldTypeText, Nullable: true}
+	entity := func(name string, f *ir.Field, kinds ...ir.EndpointKind) *ir.Entity {
+		e := &ir.Entity{Name: name, GoName: strings.ToUpper(name[:1]) + name[1:], Fields: []*ir.Field{id, f}}
+		for _, k := range kinds {
+			e.Endpoints = append(e.Endpoints, ir.Endpoint{Kind: k})
+		}
+		return e
+	}
+
+	want := &jsonbHelper{
+		NUL:              "must not contain a NUL character",
+		InvalidJSON:      "must be valid JSON",
+		InvalidUTF8:      "must be valid UTF-8",
+		Surrogate:        "must not contain an unpaired UTF-16 surrogate escape",
+		Number:           "must not contain a number outside the supported range",
+		MaxIntegerDigits: 131072,
+		MaxScale:         16383,
+		MaxExponent:      1073741823,
+	}
+	cases := []struct {
+		name string
+		s    *ir.Schema
+		want *jsonbHelper
+	}{
+		{"no entity", &ir.Schema{}, nil},
+		{"a text member only", &ir.Schema{Entities: []*ir.Entity{entity("a", text, ir.EndpointCreate)}}, nil},
+		{"a json on an entity with neither create nor update", &ir.Schema{Entities: []*ir.Entity{entity("a", doc(nil), ir.EndpointList)}}, nil},
+		{"a readonly json, never decoded from a request", &ir.Schema{Entities: []*ir.Entity{
+			entity("a", doc(func(f *ir.Field) { f.ReadOnly = true }), ir.EndpointCreate, ir.EndpointUpdate)}}, nil},
+		{"a json on create", &ir.Schema{Entities: []*ir.Entity{entity("a", doc(nil), ir.EndpointCreate)}}, want},
+		{"a json on update only", &ir.Schema{Entities: []*ir.Entity{entity("a", doc(nil), ir.EndpointUpdate)}}, want},
+		{"a json on the second entity only", &ir.Schema{Entities: []*ir.Entity{
+			entity("a", text, ir.EndpointCreate), entity("b", doc(nil), ir.EndpointCreate)}}, want},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := jsonbHelperFor(c.s)
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("jsonbHelperFor = %#v, want %#v", got, c.want)
+			}
+			wantImports := []string(nil)
+			if c.want != nil {
+				wantImports = []string{"encoding/json", "strconv", "strings", "unicode/utf8"}
+			}
+			if gotImports := got.imports(); !reflect.DeepEqual(gotImports, wantImports) {
+				t.Errorf("imports = %q, want %q", gotImports, wantImports)
+			}
+		})
+	}
 }

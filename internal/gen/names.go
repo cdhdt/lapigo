@@ -101,6 +101,15 @@ func declarationSet(s *ir.Schema) map[string][]string {
 		"ValidationError",
 		"ValidationError.Error",
 	}
+	// jsonbRefusal and its two helpers (issue #83), declared in
+	// model/validate.go only when some entity has a json member Validate
+	// checks. They are unexported, so no schema-derived name -- every one of
+	// them starts with an upper-case letter -- can take one, and
+	// internal/validate's fixed table, which is what an empty schema renders,
+	// does not list them.
+	if jsonbHelperFor(s) != nil {
+		model = append(model, "jsonbNumberFits", "jsonbRefusal", "jsonbUnit")
+	}
 	for _, e := range s.Entities {
 		g := e.GoName
 		model = append(model, g)
