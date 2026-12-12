@@ -17,9 +17,16 @@ import (
 func storePathsOf(t *testing.T, fixture string) []string {
 	t.Helper()
 
-	files, err := plan(loadFixture(t, fixture), testModulePath)
+	return storePathsOfSchema(t, loadFixture(t, fixture))
+}
+
+// storePathsOfSchema is storePathsOf for a schema already in hand.
+func storePathsOfSchema(t *testing.T, schema *ir.Schema) []string {
+	t.Helper()
+
+	files, err := plan(schema, testModulePath)
 	if err != nil {
-		t.Fatalf("plan(%s): %v", fixture, err)
+		t.Fatalf("plan: %v", err)
 	}
 	var out []string
 	for _, f := range files {
@@ -29,6 +36,22 @@ func storePathsOf(t *testing.T, fixture string) []string {
 		out = append(out, strings.TrimPrefix(f.Path, genRoot+"/"+packageStore+"/"))
 	}
 	return out
+}
+
+// storeEndpointsSchema is an inline schema with one entity, "thing", that
+// declares exactly the endpoints listed (the body of a YAML flow sequence,
+// such as "get, update", or ""). Every fixture declares all of create, update
+// and delete or none of them, which is what lets a wrong emission condition
+// (a file planned for `update || create` instead of `create`) pass them all;
+// these one-endpoint schemas are the inputs that tell the conditions apart.
+func storeEndpointsSchema(endpoints string) string {
+	return "entities:\n" +
+		"  thing:\n" +
+		"    fields:\n" +
+		"      id: { type: uuid, pk: true }\n" +
+		"      title: { type: string, required: true }\n" +
+		"    sort: [id]\n" +
+		"    endpoints: [" + endpoints + "]\n"
 }
 
 // TestPlanStoreFiles_Paths pins the store package's whole file set, in plan
@@ -41,7 +64,10 @@ func storePathsOf(t *testing.T, fixture string) []string {
 func TestPlanStoreFiles_Paths(t *testing.T) {
 	cases := []struct {
 		fixture string
-		want    []string
+		// endpoints, when fixture is empty, is the endpoint list of the one
+		// entity of an inline schema (storeEndpointsSchema).
+		endpoints string
+		want      []string
 	}{
 		{
 			fixture: "full",
@@ -83,10 +109,50 @@ func TestPlanStoreFiles_Paths(t *testing.T) {
 				"task_store.go", "task_list.go", "task_create.go", "task_update.go", "task_delete.go",
 			},
 		},
+		{
+			// get alone scans a row and writes nothing: store.go and the
+			// entity's own file, no sql.go, no write.go.
+			endpoints: "get",
+			want:      []string{"store.go", "thing_store.go"},
+		},
+		{
+			// update builds its statement at run time (sql.go) and writes
+			// (write.go), but mints no uuid: no uuid.go, no create or
+			// delete file, no list.go, no cursor.go.
+			endpoints: "get, update",
+			want:      []string{"store.go", "sql.go", "write.go", "thing_store.go", "thing_update.go"},
+		},
+		{
+			// delete writes but builds nothing at run time: write.go, no
+			// sql.go.
+			endpoints: "delete",
+			want:      []string{"store.go", "write.go", "thing_store.go", "thing_delete.go"},
+		},
+		{
+			// create builds its INSERT (sql.go), writes (write.go) and
+			// mints uuids (uuid.go).
+			endpoints: "create",
+			want:      []string{"store.go", "sql.go", "write.go", "uuid.go", "thing_store.go", "thing_create.go"},
+		},
+		{
+			// An entity with no endpoint still gets store.go and its own
+			// <name>_store.go: B.3 says "always" for both.
+			endpoints: "",
+			want:      []string{"store.go", "thing_store.go"},
+		},
 	}
 	for _, c := range cases {
-		t.Run(c.fixture, func(t *testing.T) {
-			got := storePathsOf(t, c.fixture)
+		name := c.fixture
+		if name == "" {
+			name = "endpoints_" + strings.ReplaceAll(c.endpoints, ", ", "_")
+		}
+		t.Run(name, func(t *testing.T) {
+			var got []string
+			if c.fixture != "" {
+				got = storePathsOf(t, c.fixture)
+			} else {
+				got = storePathsOfSchema(t, loadSchemaFromYAML(t, storeEndpointsSchema(c.endpoints)))
+			}
 			if !reflect.DeepEqual(got, c.want) {
 				t.Errorf("store files for %s =\n  %v\nwant\n  %v", c.fixture, got, c.want)
 			}
@@ -286,10 +352,15 @@ func wantStoreImports(t *testing.T, p, modulePath string) []string {
 func TestStorePendingDeclarations_ExactSets(t *testing.T) {
 	sqlBuilder := []string{"sqlBuilder", "sqlBuilder.bind", "sqlBuilder.lit", "sqlBuilder.query"}
 	const inert = "entities:\n  inert:\n    fields:\n      id: { type: uuid, pk: true }\n    endpoints: []\n"
+	writeErrors := []string{"ErrConflict", "ErrVersionConflict", "ErrInvalidValue", "mapWriteError"}
 	cases := []struct {
 		name    string
-		fixture string // "" means the inline schema above
-		want    []string
+		fixture string // "" means an inline schema: inline, else endpoints
+		// inline is a whole schema; endpoints is the endpoint list of the one
+		// entity "thing" of storeEndpointsSchema.
+		inline    string
+		endpoints string
+		want      []string
 	}{
 		{
 			name:    "list only",
@@ -312,17 +383,72 @@ func TestStorePendingDeclarations_ExactSets(t *testing.T) {
 			}, sqlBuilder...),
 		},
 		{
-			name: "an entity with no endpoint",
-			want: []string{"DB", "ErrNotFound", "queryTimeout", "InertStore", "InertStore.conn"},
+			name:   "an entity with no endpoint",
+			inline: inert,
+			want:   []string{"DB", "ErrNotFound", "queryTimeout", "InertStore", "InertStore.conn"},
+		},
+		{
+			// get alone: a row to scan, nothing written, no statement built.
+			name:      "get only",
+			endpoints: "get",
+			want: []string{
+				"DB", "ErrNotFound", "queryTimeout",
+				"ThingStore", "ThingStore.conn", "scanThing", "ThingStore.Get",
+			},
+		},
+		{
+			// update alone: sqlBuilder, the write errors and the hooks
+			// accessor, but no newUUID.
+			name:      "update only",
+			endpoints: "update",
+			want: append(append([]string{
+				"DB", "ErrNotFound", "queryTimeout",
+				"ThingStore", "ThingStore.conn", "scanThing", "ThingStore.hooksOrNoop", "ThingStore.Update",
+			}, sqlBuilder...), writeErrors...),
+		},
+		{
+			// delete alone: the write errors and the hooks accessor, but
+			// neither sqlBuilder nor newUUID.
+			name:      "delete only",
+			endpoints: "delete",
+			want: append([]string{
+				"DB", "ErrNotFound", "queryTimeout",
+				"ThingStore", "ThingStore.conn", "scanThing", "ThingStore.hooksOrNoop", "ThingStore.Delete",
+			}, writeErrors...),
+		},
+		{
+			// create alone: newUUID appears here and in no other
+			// single-write case.
+			name:      "create only",
+			endpoints: "create",
+			want: append(append([]string{
+				"DB", "ErrNotFound", "queryTimeout", "newUUID",
+				"ThingStore", "ThingStore.conn", "scanThing", "ThingStore.hooksOrNoop", "ThingStore.Create",
+			}, sqlBuilder...), writeErrors...),
 		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			var schema = loadSchemaFromYAML(t, inert)
-			if c.fixture != "" {
+			var schema *ir.Schema
+			switch {
+			case c.fixture != "":
 				schema = loadFixture(t, c.fixture)
+			case c.inline != "":
+				schema = loadSchemaFromYAML(t, c.inline)
+			default:
+				schema = loadSchemaFromYAML(t, storeEndpointsSchema(c.endpoints))
 			}
 			assertStringSetsEqual(t, "pending store declarations", pendingDeclarations(schema)[packageStore], c.want)
 		})
+	}
+}
+
+// TestStorePendingDeclarations_EmptySchema pins that a schema with no entity
+// has nothing pending in the store package: DB, ErrNotFound and queryTimeout
+// are "always" only once there is an entity for store.go to serve, the same
+// guard planStoreFiles has (TestPlanStoreFiles_EmptySchemaPlansNothing).
+func TestStorePendingDeclarations_EmptySchema(t *testing.T) {
+	if got := storePendingDeclarations(&ir.Schema{}); got != nil {
+		t.Errorf("storePendingDeclarations on an empty schema = %v, want nil", got)
 	}
 }
