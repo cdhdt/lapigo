@@ -1,0 +1,5 @@
+entities:
+  article:
+    fields:
+      id:    { type: int, pk: true }
+      title: { type: string, required: true }
