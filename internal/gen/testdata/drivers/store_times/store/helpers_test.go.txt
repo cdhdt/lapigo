@@ -204,3 +204,32 @@ func (f failingDB) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
 	f.t.Fatalf("QueryRow was called with %q: a statement reached the database", sql)
 	return nil
 }
+
+// txOnlyDB is a DB that lets a store begin a transaction and nothing else: a
+// statement sent to it directly, outside the transaction, fails the test.
+//
+// The drivers otherwise hand the store a *pgx.Conn, and on a connection the
+// transaction and the connection are the same session: a statement that went
+// to the connection instead of the transaction would run, and see the
+// transaction's writes, all the same. On a pool the same mistake sends the
+// statement to another connection, autocommitted, outside what BeforeX and
+// AfterX share. A store run through txOnlyDB cannot make that mistake without
+// being caught.
+type txOnlyDB struct {
+	t     *testing.T
+	Inner DB
+}
+
+func (d txOnlyDB) Begin(ctx context.Context) (pgx.Tx, error) { return d.Inner.Begin(ctx) }
+
+func (d txOnlyDB) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
+	d.t.Helper()
+	d.t.Fatalf("Query outside the transaction: %q", sql)
+	return nil, nil
+}
+
+func (d txOnlyDB) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	d.t.Helper()
+	d.t.Fatalf("QueryRow outside the transaction: %q", sql)
+	return nil
+}

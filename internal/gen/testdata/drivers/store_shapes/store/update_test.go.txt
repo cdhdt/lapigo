@@ -173,3 +173,34 @@ func TestTaskUpdate_EmptyPatch(t *testing.T) {
 		t.Errorf("a stale empty patch gave %v, want one wrapping ErrVersionConflict", err)
 	}
 }
+
+// Every statement Update sends goes through the transaction it began: txOnlyDB
+// fails the test on any statement sent to the DB itself (see helpers_test.go).
+// The bigint-versioned entity has its own generated file, so it is checked on
+// its own.
+func TestTaskUpdate_StatementsRunInTheTransaction(t *testing.T) {
+	ctx := context.Background()
+	id := mustUUID(t, updTaskID)
+
+	t.Run("UPDATE", func(t *testing.T) {
+		updSeedTask(t, 9000000000)
+		in := &model.TaskUpdateInput{}
+		in.Priority.Set(7)
+		if _, err := (&TaskStore{DB: txOnlyDB{t: t, Inner: testConn(t)}}).Update(ctx, id, in, ptr(int64(9000000000))); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+	})
+	t.Run("empty patch", func(t *testing.T) {
+		updSeedTask(t, 9000000000)
+		if _, err := (&TaskStore{DB: txOnlyDB{t: t, Inner: testConn(t)}}).Update(ctx, id, &model.TaskUpdateInput{}, ptr(int64(9000000000))); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+	})
+	t.Run("matching no row", func(t *testing.T) {
+		updSeedTask(t, 9000000000)
+		_, err := (&TaskStore{DB: txOnlyDB{t: t, Inner: testConn(t)}}).Update(ctx, id, &model.TaskUpdateInput{}, ptr(int64(1)))
+		if !errors.Is(err, ErrVersionConflict) || err.Error() != "task update: version conflict" {
+			t.Errorf("Update error = %v, want %q wrapping ErrVersionConflict", err, "task update: version conflict")
+		}
+	})
+}

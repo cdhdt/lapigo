@@ -1172,3 +1172,109 @@ func TestUserUpdate_UniqueConflict(t *testing.T) {
 		t.Errorf("the second user's email is %q (%v), want it untouched", email, err)
 	}
 }
+
+// --- the transaction -------------------------------------------------------
+
+// Every statement Update sends goes through the transaction it began, the one
+// BeforeUpdate and AfterUpdate share. txOnlyDB fails the test on any statement
+// sent to the DB itself, which on a *pgx.Conn would run all the same, in the
+// very session the transaction holds, and on a pool would autocommit on another
+// connection: the hooks would no longer be in the transaction of the write, and
+// an AfterUpdate error would no longer roll it back.
+func TestArticleUpdate_StatementsRunInTheTransaction(t *testing.T) {
+	ctx := context.Background()
+	id := mustUUID(t, updArticleID)
+	all := []string{"BeforeUpdate", "AfterUpdate", "AfterUpdateCommitted"}
+	empty := func() *model.ArticleUpdateInput { return &model.ArticleUpdateInput{} }
+	title := func() *model.ArticleUpdateInput { return updTitle("New title") }
+
+	cases := []struct {
+		name    string
+		patch   func() *model.ArticleUpdateInput
+		ifMatch *int32
+		wantErr string // "" when Update succeeds
+		want    []string
+	}{
+		{"UPDATE with an If-Match", title, ptr(int32(1)), "", all},
+		{"UPDATE without an If-Match", title, nil, "", all},
+		{"empty patch with an If-Match", empty, ptr(int32(1)), "", all},
+		{"empty patch without an If-Match", empty, nil, "", all},
+		{"UPDATE matching no row", title, ptr(int32(2)), "article update: version conflict", []string{"BeforeUpdate"}},
+		{"empty patch matching no row", empty, ptr(int32(2)), "article update: version conflict", []string{"BeforeUpdate"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testConn(t)
+			resetTables(t, c)
+			updSeedArticle(t, c, 1)
+			h := &updateArticleHooks{}
+
+			_, err := (&ArticleStore{DB: txOnlyDB{t: t, Inner: c}, Hooks: h}).Update(ctx, id, tc.patch(), tc.ifMatch)
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Fatalf("Update: %v", err)
+			case tc.wantErr != "" && (err == nil || err.Error() != tc.wantErr):
+				t.Fatalf("Update error = %v, want %q", err, tc.wantErr)
+			}
+			if !reflect.DeepEqual(h.events, tc.want) {
+				t.Errorf("hooks ran %v, want %v", h.events, tc.want)
+			}
+		})
+	}
+
+	t.Run("a missing row without an If-Match", func(t *testing.T) {
+		c := testConn(t)
+		resetTables(t, c)
+		_, err := (&ArticleStore{DB: txOnlyDB{t: t, Inner: c}}).Update(ctx, mustUUID(t, updMissingID), updTitle("T"), nil)
+		if !errors.Is(err, ErrNotFound) || err.Error() != "article update: not found" {
+			t.Errorf("Update error = %v, want %q wrapping ErrNotFound", err, "article update: not found")
+		}
+	})
+
+	// The rollback an AfterUpdate error asks for reaches the UPDATE only if the
+	// UPDATE is in the transaction.
+	t.Run("an AfterUpdate error rolls the UPDATE back", func(t *testing.T) {
+		c := testConn(t)
+		resetTables(t, c)
+		updSeedArticle(t, c, 1)
+		h := &updateArticleHooks{after: func(context.Context, pgx.Tx, *model.Article) error { return errors.New("refused") }}
+
+		_, err := (&ArticleStore{DB: txOnlyDB{t: t, Inner: c}, Hooks: h}).Update(ctx, id, updTitle("New title"), ptr(int32(1)))
+		if err == nil || err.Error() != "article update: refused" {
+			t.Fatalf("Update error = %v, want %q", err, "article update: refused")
+		}
+		if read := updReadArticle(t, c); read.Title != updArticleSeedTitle || read.Version != 1 {
+			t.Errorf("the row is (%q, version %d) after the rollback, want (%q, version 1)", read.Title, read.Version, updArticleSeedTitle)
+		}
+	})
+}
+
+// The same for an entity with no version: its statements have another text and
+// its own generated file, so a mutation that reached only that one is caught.
+func TestUserUpdate_StatementsRunInTheTransaction(t *testing.T) {
+	ctx := context.Background()
+	id := mustUUID(t, updUserID)
+
+	for _, tc := range []struct {
+		name  string
+		patch func() *model.UserUpdateInput
+	}{
+		{"UPDATE", func() *model.UserUpdateInput {
+			in := &model.UserUpdateInput{}
+			in.Email.Set("grace@example.com")
+			return in
+		}},
+		{"empty patch", func() *model.UserUpdateInput { return &model.UserUpdateInput{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testConn(t)
+			resetTables(t, c)
+			if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, updUserID); err != nil {
+				t.Fatalf("seeding the user: %v", err)
+			}
+			if _, err := (&UserStore{DB: txOnlyDB{t: t, Inner: c}}).Update(ctx, id, tc.patch()); err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+		})
+	}
+}
