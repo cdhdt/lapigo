@@ -1,0 +1,22 @@
+# Names that resemble the toolchain's special file names and are not: the
+# platform or "test" word is the whole name (no underscore, so no suffix), or
+# only part of the last segment, or not a known platform word at all.
+entities:
+  test:
+    fields:
+      id: { type: uuid, pk: true }
+  linux:
+    fields:
+      id: { type: uuid, pk: true }
+  amd64:
+    fields:
+      id: { type: uuid, pk: true }
+  load_tests:
+    fields:
+      id: { type: uuid, pk: true }
+  linux_box:
+    fields:
+      id: { type: uuid, pk: true }
+  unix_box_unix:
+    fields:
+      id: { type: uuid, pk: true }

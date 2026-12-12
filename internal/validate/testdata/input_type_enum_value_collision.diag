@@ -1,0 +1,4 @@
+lapigo.yaml:5:38: create input type "article.create" and enum value "article.create.input" both produce Go identifier "ArticleCreateInput"
+   5 |       create: { type: enum, values: [input] }
+     |                                      ^^^^^
+   rename one of them so their generated Go identifiers don't collide (spec §5.6)

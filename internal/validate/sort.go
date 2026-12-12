@@ -97,6 +97,13 @@ func unsortableTypeReason(t ir.FieldType) string {
 // the primary key's own declaration, the only thing the author wrote that
 // causes it, and its hint names the three real fixes: a sortable key type, an
 // explicit `sort:` ending in another unique field, or no `list` endpoint.
+// The key is quoted with its `-` unconditionally: a synthesized sort is
+// always descending (internal/parse sets SortSpec.Desc with it), so there is
+// no ascending form to name.
+//
+// When the primary key is a belongsTo it has no type to give: its Type is the
+// target's, so the diagnostic names the primary key that type comes from
+// (entity and field, through a chain of belongsTo keys) instead (issue #103).
 //
 // An entity without `list` is not checked at all: nothing is paginated, so no
 // cursor is ever built from the key, and rejecting the schema would refuse a
@@ -113,25 +120,56 @@ func validateSynthesizedSortKey(e *ir.Entity, k ir.SortKey, file string, diags *
 		return
 	}
 	f := k.Field
-	sign := ""
-	if e.Sort.Desc {
-		sign = "-"
-	}
 	citation := "(spec §3.3 rule 4)"
 	if f.Type == ir.FieldTypeJSON {
 		citation = "(spec §3.4)"
+	}
+	message := fmt.Sprintf("primary key %q has type %q, which may not be a sort key", f.Name.Value, f.Type.String())
+	fix := fmt.Sprintf("give `%s` a sortable type", f.Name.Value)
+	if rel := relationOf(e, f); rel != nil {
+		// A belongsTo primary key has no type of its own: internal/parse
+		// resolved f.Type from the target's key (issue #103). Telling the
+		// author to retype `f` would send them to a field with no `type:` to
+		// change, so blame the key the type comes from.
+		if src, srcEntity := rootPrimaryKey(rel); src != nil {
+			message = fmt.Sprintf("primary key %q is a belongsTo; its type %q comes from primary key %q of entity %q and may not be a sort key",
+				f.Name.Value, f.Type.String(), src.Name.Value, srcEntity.Name)
+			fix = fmt.Sprintf("a belongsTo has no type to give: give the primary key `%s` of entity `%s` a sortable type",
+				src.Name.Value, srcEntity.Name)
+		}
 	}
 	diags.Add(diag.Diagnostic{
 		Severity:  diag.Error,
 		File:      file,
 		Pos:       f.Name.Pos,
 		EndColumn: f.Name.End.Column,
-		Message:   fmt.Sprintf("primary key %q has type %q, which may not be a sort key", f.Name.Value, f.Type.String()),
+		Message:   message,
 		Hint: fmt.Sprintf(
-			"%s %s; with no `sort:` written, `list` pages by the primary key, `%s%s` (spec §3.3)\n"+
-				"give `%s` a sortable type, declare an explicit `sort:` that ends in another unique field, or list `endpoints:` without `list`",
-			unsortableTypeReason(f.Type), citation, sign, f.Name.Value, f.Name.Value),
+			"%s %s; with no `sort:` written, `list` pages by the primary key, `-%s` (spec §3.3)\n"+
+				"%s, declare an explicit `sort:` that ends in another unique field, or list `endpoints:` without `list`",
+			unsortableTypeReason(f.Type), citation, f.Name.Value, fix),
 	})
+}
+
+// rootPrimaryKey follows a belongsTo primary key to the plain field whose
+// type it carries and returns that field with the entity declaring it. A
+// primary key may itself be a belongsTo onto another entity's belongsTo key
+// (internal/parse resolves the chain, and rejects a cycle of them), so one hop
+// is not always the end: the field an author can actually retype is the last.
+// It returns nil when a target has no primary key, which a schema that got
+// this far does not have (the belongsTo's type could not have been resolved).
+func rootPrimaryKey(rel *ir.Relation) (*ir.Field, *ir.Entity) {
+	for {
+		target := rel.Target
+		if target == nil || target.PK == nil {
+			return nil, nil
+		}
+		next := relationOf(target, target.PK)
+		if next == nil {
+			return target.PK, target
+		}
+		rel = next
+	}
 }
 
 // validateSortKeyUniqueness reports spec §3.3 rule 2: the last sort key must

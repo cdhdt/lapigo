@@ -1,0 +1,4 @@
+entities:
+  job_amd64:
+    fields:
+      id: { type: uuid, pk: true }

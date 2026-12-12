@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"strings"
@@ -80,12 +79,14 @@ func requireValidateDB(t *testing.T) string {
 	return url
 }
 
-// freshValidateSchema connects to url, creates the empty Postgres schema
-// pgSchema (dropping any leftover), applies the DDL internal/ddl emits for
-// schema into it, and returns the connection with its search_path pointing
-// there. The schema is dropped when the test ends.
-func freshValidateSchema(t *testing.T, url, pgSchema string, schema *ir.Schema) (context.Context, *pgx.Conn) {
+// freshValidateSchema connects to url, creates an empty Postgres schema named
+// after prefix plus a random suffix (so two runs against one database never
+// share one, issue #93), applies the DDL internal/ddl emits for schema into
+// it, and returns the connection with its search_path pointing there. The
+// schema is dropped when the test ends.
+func freshValidateSchema(t *testing.T, url, prefix string, schema *ir.Schema) (context.Context, *pgx.Conn) {
 	t.Helper()
+	pgSchema := uniqueSchemaName(t, prefix)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
 	conn, err := pgx.Connect(ctx, url)
@@ -94,14 +95,14 @@ func freshValidateSchema(t *testing.T, url, pgSchema string, schema *ir.Schema) 
 	}
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
-	if _, err := conn.Exec(ctx, fmt.Sprintf(
-		`DROP SCHEMA IF EXISTS %[1]s CASCADE; CREATE SCHEMA %[1]s; SET search_path TO %[1]s;`, pgSchema)); err != nil {
+	if _, err := conn.Exec(ctx, schemaResetSQL(t, pgSchema)); err != nil {
 		t.Fatalf("preparing fresh schema: %v", err)
 	}
+	dropSQL := schemaDropSQL(t, pgSchema)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if _, err := conn.Exec(ctx, "DROP SCHEMA IF EXISTS "+pgSchema+" CASCADE"); err != nil {
+		if _, err := conn.Exec(ctx, dropSQL); err != nil {
 			t.Errorf("dropping schema after test: %v", err)
 		}
 	})

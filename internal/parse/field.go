@@ -317,6 +317,11 @@ func (r *resolver) buildEnumValues(n ast.Node, fieldName string) []ir.EnumValue 
 // which Postgres accepts for a varchar(3). A null has no text to read at all;
 // a field with no default is written by leaving `default:` out, and the text
 // `null` by quoting it.
+//
+// A tag with no value (`default: !!str }`) and a verbatim tag in a flow
+// mapping never get here: goccy fails on them before there is a node, and
+// Parse words the same refusal from the syntax error (tagDiagnostic, issue
+// #95), without the field's name, which only a node could supply.
 func (r *resolver) buildDefault(n ast.Node, fieldName string) *ir.DefaultValue {
 	start, end := spanOf(n.GetToken())
 	span := source.NewSpan(start, end)
@@ -334,15 +339,15 @@ func (r *resolver) buildDefault(n ast.Node, fieldName string) *ir.DefaultValue {
 	case *ast.IntegerNode, *ast.FloatNode, *ast.BoolNode, *ast.InfinityNode, *ast.NanNode:
 		return &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: n.GetToken().Value, Span: span}
 	case *ast.NullNode:
-		r.addNode(n, "remove `default:` if the field has no default; to default to the text, quote it, e.g. `default: \"null\"`",
+		r.addNode(n, "remove `default:` if the field has no default; to default to the text `null`, quote it, e.g. `default: \"null\"` (on a `json` field that is the JSON null)",
 			"%s `default` must not be null", fieldContext(fieldName))
 		return nil
 	case *ast.LiteralNode:
-		r.addNode(n, "write the text as a quoted scalar, using \\n for a line break, e.g. `default: \"first line\\nsecond line\"`",
+		r.addNode(n, "write the value on the same line as `default:`; for text with a line break, quote it and use \\n, e.g. `default: \"first line\\nsecond line\"`",
 			"%s `default` must not be a block scalar", fieldContext(fieldName))
 		return nil
 	case *ast.TagNode:
-		r.addNode(n, "remove the tag; the field's `type:` decides how the value is read",
+		r.addNode(n, tagDefaultHint,
 			"%s `default` must not carry a tag (`%s`)", fieldContext(fieldName), v.Start.Value)
 		return nil
 	default:

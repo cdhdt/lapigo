@@ -1,0 +1,5 @@
+entities:
+  article:
+    fields:
+      kind:  { type: enum, values: [a, b], pk: true }
+      title: { type: string, required: true }

@@ -1,0 +1,4 @@
+lapigo.yaml:5:3: no-op hooks type "article" and hooks interface "noop_article" both produce Go identifier "NoopArticleHooks"
+   5 |   noop_article:
+     |   ^^^^^^^^^^^^
+   rename one of them so their generated Go identifiers don't collide: the hooks package declares <Entity>Hooks and Noop<Entity>Hooks for every entity with a write operation (spec §5.6)

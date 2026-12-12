@@ -1,0 +1,4 @@
+lapigo.yaml:2:3: entity "job_amd64" is written to file "job_amd64.go", which the Go toolchain builds only for GOARCH "amd64"
+   2 |   job_amd64:
+     |   ^^^^^^^^^
+   rename it so its name does not end in a GOOS or GOARCH name: the Go toolchain reads such a suffix as a build constraint and leaves the file out of every other build (spec §5.6)

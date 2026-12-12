@@ -1,0 +1,4 @@
+lapigo.yaml:5:41: `target` must not carry a tag (`!<tag:yaml.org,2002:str>`)
+   5 |       owner: { type: belongsTo, target: !<tag:yaml.org,2002:str> user }
+     |                                         ^^^^^^^^^^^^^^^^^^^^^^^^
+   remove the tag; lapigo reads every value as written

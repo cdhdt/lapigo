@@ -1,0 +1,4 @@
+lapigo.yaml:2:3: entity "event_linux" is written to file "event_linux.go", which the Go toolchain builds only for GOOS "linux"
+   2 |   event_linux:
+     |   ^^^^^^^^^^^
+   rename it so its name does not end in a GOOS or GOARCH name: the Go toolchain reads such a suffix as a build constraint and leaves the file out of every other build (spec §5.6)

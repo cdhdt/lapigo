@@ -1,0 +1,4 @@
+entities:
+  report_windows_arm64:
+    fields:
+      id: { type: uuid, pk: true }

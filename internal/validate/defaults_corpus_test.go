@@ -34,6 +34,11 @@ const (
 	whyNoZone      = "an offset-less timestamp is read in the session's time zone: the same migration would store two instants"
 	whyJSONRange   = "the value would not marshal as JSON once read back"
 	whyKeywordType = "the keyword would fill the column with text that is not what the field means"
+	// whyZeroExponent is spec §13 (2026-12-12, issue #86): a zero is a zero
+	// whatever its exponent, and numeric_in reads one up to INT_MAX/2, but an
+	// exponent of more than seven digits is refused before the mantissa is
+	// looked at, so that the bound on what is parsed stays one number.
+	whyZeroExponent = "Postgres reads a zero of any exponent as zero; the validator refuses an exponent of more than seven digits whatever the mantissa"
 )
 
 var (
@@ -109,6 +114,14 @@ var defaultCorpus = []defaultCase{
 	{"type: float", "1e400", false, ""},
 	{"type: float", "-1e400", false, ""},
 	{"type: float", "1e-400", false, ""},
+	// An underflow is judged on every digit of the mantissa, fraction
+	// included: only a mantissa that is all zeros may underflow to zero.
+	{"type: float", "0.1e-400", false, ""},
+	{"type: float", "0.0000001e-400", false, ""},
+	{"type: float", "10.0e-400", false, ""},
+	{"type: float", "0.0e-400", true, ""},
+	{"type: float", "0.000e-400", true, ""},
+	{"type: float", "0e99999999", true, ""},
 	{"type: float", "1.7976931348623159e308", false, ""},
 	{"type: float", ".inf", false, ""},
 	{"type: float", "1_0", false, ""},
@@ -129,6 +142,28 @@ var defaultCorpus = []defaultCase{
 	{decimalDecl, "1e5", true, ""},
 	{decimalDecl, "1e131071", true, ""},
 	{decimalDecl, "1e-16383", true, ""},
+	// Leading zeros of the whole digit string do not count towards the 131072
+	// digits before the point: 0.000001e131077 is 1e131071, and one more in
+	// the exponent is 1e131072.
+	{decimalDecl, "0.000001e131077", true, ""},
+	{decimalDecl, "0.000001e131078", false, ""},
+	{decimalDecl, "00.000001e131077", true, ""},
+	{decimalDecl, "00.000001e131078", false, ""},
+	// Zeros in front of an exponent are not digits of it: 5 whatever the
+	// width it is written in, and 131072 stays out of range however it is
+	// padded.
+	{decimalDecl, "1e0000000000000005", true, ""},
+	{decimalDecl, "1e+0000000000000005", true, ""},
+	{decimalDecl, "1e-0000000000000005", true, ""},
+	{decimalDecl, "1e0000000000131071", true, ""},
+	{decimalDecl, "1e0000000000131072", false, ""},
+	{decimalDecl, "1e-0000000000016383", true, ""},
+	{decimalDecl, "1e-0000000000016384", false, ""},
+	// A zero is judged on the width of its exponent alone (whyZeroExponent).
+	{decimalDecl, "0e9999999", true, ""},
+	{decimalDecl, "0e99999999", false, whyZeroExponent},
+	{decimalDecl, "0e-16383", true, ""},
+	{decimalDecl, "0e-16384", false, ""},
 	{decimalDecl, longDigits(131072), true, ""},
 	{decimalDecl, "0." + strings.Repeat("0", 16382) + "1", true, ""},
 	{decimalDecl, "1e131072", false, ""},
@@ -190,6 +225,12 @@ var defaultCorpus = []defaultCase{
 	{"type: timestamp", "2026-12-12T10:00:00+15:59", true, ""},
 	{"type: timestamp", "0001-01-01T00:00:00Z", true, ""},
 	{"type: timestamp", "9999-12-31T23:59:59Z", true, ""},
+	// The last instant is the last microsecond of year 9999, not its last
+	// whole second.
+	{"type: timestamp", "9999-12-31T23:59:59.5Z", true, ""},
+	{"type: timestamp", "9999-12-31T23:59:59.999999Z", true, ""},
+	{"type: timestamp", "9999-12-31T23:59:59.999999+00:01", true, ""},
+	{"type: timestamp", "9999-12-31T23:59:59.999999-00:01", false, whyJSONRange},
 	{"type: timestamp", "2026-12-12T10:00:00+16:00", false, ""},
 	{"type: timestamp", "2026-12-12T10:00:00+99:00", false, ""},
 	{"type: timestamp", "2026-12-12T10:00:00+00:60", false, ""},
@@ -217,6 +258,10 @@ var defaultCorpus = []defaultCase{
 	{"type: uuid", "00000000-0000-0000-0000-000000000000", true, ""},
 	{"type: uuid", "123e4567-e89b-12d3-a456-42661417400", false, ""},
 	{"type: uuid", "123e4567-e89b-12d3-a456-42661417400g", false, ""},
+	// Neither end of the pattern may be open: a 37th digit, or one in front.
+	{"type: uuid", "123e4567-e89b-12d3-a456-4266141740000", false, ""},
+	{"type: uuid", "0123e4567-e89b-12d3-a456-426614174000", false, ""},
+	{"type: uuid", "123e4567-e89b-12d3-a456-426614174000-", false, ""},
 	{"type: uuid", "", false, ""},
 	{"type: uuid", "{123e4567-e89b-12d3-a456-426614174000}", false, whySpelling},
 	{"type: uuid", "123e4567e89b12d3a456426614174000", false, whySpelling},
@@ -237,6 +282,23 @@ var defaultCorpus = []defaultCase{
 	{"type: json", `"\u0000"`, false, ""},
 	{"type: json", `{"\u0000":1}`, false, ""},
 	{"type: json", `[1e999999]`, false, ""},
+	// A json number is held to the decimal rules, with the same traps: the
+	// leading zeros of the mantissa and of the exponent, and a zero with a
+	// huge one.
+	{"type: json", `[0.000001e131077]`, true, ""},
+	{"type: json", `[0.000001e131078]`, false, ""},
+	{"type: json", `[1e0000000000000005]`, true, ""},
+	{"type: json", `[0e9999999]`, true, ""},
+	{"type: json", `[0e99999999]`, false, whyZeroExponent},
+
+	// A raw NUL character, as opposed to the \u0000 escape above: the NUL
+	// rule applies to a literal of any type, before the type is looked at.
+	{"type: json", "{\"a\":\"\x00\"}", false, ""},
+	{"type: json", "\x00", false, ""},
+	{"type: int", "5\x00", false, ""},
+	{"type: bool", "true\x00", false, ""},
+	{"type: uuid", "123e4567-e89b-12d3-a456-426614174000\x00", false, ""},
+	{enumDecl, "a\x00", false, ""},
 
 	// A lone UTF-16 surrogate escape: encoding/json turns it into U+FFFD and
 	// accepts it, jsonb refuses it. Only a high surrogate immediately followed

@@ -114,6 +114,57 @@ var goldenCases = []string{
 	"default_block_folded_strip",
 	"default_tag_str",
 	"default_anchor",
+	// Issue #94: `default: null` on a json field was the JSON null before
+	// #84; it is refused now, and the hint names the quoted form.
+	"default_null_json",
+
+	// Issue #95. Everything below was either goccy's raw "unexpected scalar
+	// value type" with the caret one past the value, or a caret one column
+	// wide under an anchor or alias.
+	//
+	// A tag with no value, or a verbatim tag in a flow mapping, makes goccy
+	// fail before lapigo sees a node, so those are translated from the
+	// syntax error (tagDiagnostic); a verbatim tag in a block mapping parses,
+	// and reaches buildDefault like `!!str abcd` does. All three word the
+	// refusal the same way. default_tag_non_ascii pins the column in runes,
+	// and default_tag_empty_comment that a comment between the tag and what
+	// follows does not hide the tag.
+	"default_tag_empty",
+	"default_tag_null",
+	"default_tag_verbatim_flow",
+	"default_tag_verbatim_block",
+	"default_tag_empty_block",
+	"default_tag_empty_comment",
+	"default_tag_non_ascii",
+	// The key a refused tag sits on is named whichever way it is quoted.
+	"default_tag_double_quoted_key",
+	"default_tag_single_quoted_key",
+	// default_alias is default_anchor's sibling: the caret now spans `*c`,
+	// not only the `*`.
+	"default_alias",
+	// The same raw error was reachable from every value position, not only
+	// `default:`: a number, a sequence entry, a relation's target.
+	"tag_empty_max",
+	"tag_empty_sequence_entry",
+	"tag_verbatim_target",
+	// A tag with no value written right against a closing bracket. goccy
+	// reports these as an invalid tag character, as a flow sequence it
+	// cannot close, or glues the bracket to the tag token; none of them
+	// leaves a tag token in front of the error token.
+	"default_tag_empty_flow_close",
+	"default_tag_null_flow_close",
+	"default_tag_custom_flow_close",
+	"tag_empty_max_flow_close",
+	"tag_empty_flow_seq_in_flow_map",
+	"tag_empty_sort_flow_seq",
+	"tag_empty_values_flow_seq",
+	// The `]` is glued to the tag and a `}` follows it: goccy's error is the
+	// Invalid token of a tag ended by a brace, and its text still holds the `]`.
+	"tag_empty_flow_seq_then_close",
+	// The other side of the contract in spec §3.1.1: a tag goccy does parse,
+	// off a `default:`, is not worded as a tag. It is here so that the day
+	// that changes, the spec sentence that says so changes with it.
+	"tag_max_with_value",
 }
 
 // successFixtures are the .yaml files under testdata/ that parse cleanly and

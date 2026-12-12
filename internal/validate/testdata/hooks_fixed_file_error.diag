@@ -1,0 +1,4 @@
+lapigo.yaml:2:3: entity "error" is written to file "error.go", which collides with the fixed file "error.go" of the generated hooks package
+   2 |   error:
+     |   ^^^^^
+   rename it so its file name is not one of the hooks package's fixed files: error.go (spec §5.6)

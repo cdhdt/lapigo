@@ -1,0 +1,7 @@
+entities:
+  _1x:
+    fields:
+      id: { type: uuid, pk: true }
+  noop_1x:
+    fields:
+      id: { type: uuid, pk: true }

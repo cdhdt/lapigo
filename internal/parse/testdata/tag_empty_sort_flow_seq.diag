@@ -1,0 +1,4 @@
+lapigo.yaml:6:17: a value must not carry a tag (`!!str`)
+   6 |     sort: [-id, !!str]
+     |                 ^^^^^
+   remove the tag; lapigo reads every value as written
