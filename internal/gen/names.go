@@ -104,9 +104,12 @@ func declarationSet(s *ir.Schema) map[string][]string {
 	// jsonbRefusal and its two helpers (issue #83), declared in
 	// model/validate.go only when some entity has a json member Validate
 	// checks. They are unexported, so no schema-derived name -- every one of
-	// them starts with an upper-case letter -- can take one, and
-	// internal/validate's fixed table, which is what an empty schema renders,
-	// does not list them.
+	// them starts with an upper-case letter or a digit
+	// (TestGoNameShape_HoldsForEveryIdentifier) -- can take one. They are not
+	// in internal/validate's unconditional fixed identifiers, which are what
+	// an empty schema renders, but in its conditional ones
+	// (validate.ConditionalFixedIdents), and the same condition,
+	// jsonbHelperFor, is held to validate's by TestJSONBHelperFor.
 	if jsonbHelperFor(s) != nil {
 		model = append(model, "jsonbNumberFits", "jsonbRefusal", "jsonbUnit")
 	}
@@ -138,7 +141,7 @@ func declarationSet(s *ir.Schema) map[string][]string {
 	hooks := []string{"Error", "Error.Error", "NewValidationError"}
 	for _, e := range s.Entities {
 		g := e.GoName
-		if !e.HasCreate() && !e.HasUpdate() && !e.HasDelete() {
+		if !e.HasWrite() {
 			continue
 		}
 		noop := "Noop" + g + "Hooks"

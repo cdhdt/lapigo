@@ -44,7 +44,7 @@ func (r *resolver) addAt(at source.At[string], hint, format string, args ...any)
 // or sequence was expected) rather than a leaf value already reduced to a
 // source.At[string].
 func (r *resolver) addNode(n ast.Node, hint, format string, args ...any) {
-	start, end := spanOf(n.GetToken())
+	start, end := nodeSpan(n)
 	r.add(start, end, hint, format, args...)
 }
 

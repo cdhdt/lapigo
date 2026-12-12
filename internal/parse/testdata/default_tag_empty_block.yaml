@@ -1,0 +1,8 @@
+entities:
+  article:
+    fields:
+      id: { type: uuid, pk: true }
+      code:
+        type: string
+        default: !!null
+        max: 3

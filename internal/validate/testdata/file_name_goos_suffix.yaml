@@ -1,0 +1,4 @@
+entities:
+  event_linux:
+    fields:
+      id: { type: uuid, pk: true }

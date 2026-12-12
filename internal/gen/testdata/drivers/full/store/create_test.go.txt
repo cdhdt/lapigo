@@ -1,0 +1,784 @@
+package store
+
+// This file is not Go source in this repository: it is the create driver
+// TestGeneratedStore_Postgres copies, as create_test.go, into the store
+// package of the `full` fixture's generated module, with __MODULE__ replaced
+// by that module's path. It exercises Create and newUUID: the uuid the store
+// mints, the columns it writes, the hooks and the transaction they run in, and
+// what the store returns and reports.
+//
+// Every identifier here starts with "create" or "Create": the drivers of a
+// fixture are one package, and each concern adds its own file.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"math/big"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODULE__/internal/gen/hooks"
+	"__MODULE__/internal/gen/model"
+)
+
+const (
+	createAuthorID = "77777777-7777-4777-8777-777777777777"
+	createMissing  = "88888888-8888-4888-8888-888888888888"
+
+	// createArticleReturning is the tail of every statement Create sends: the
+	// columns are the migration's, quoted, in declaration order -- the order
+	// the row scanner reads them in.
+	createArticleReturning = `) RETURNING "id", "title", "body", "summary", "status", "slug", "views", "rank", "score", "price", "featured", "lang", "visibility", "created_at", "due_on", "metadata", "author_id", "version"`
+)
+
+// createIsV4 reports whether u is a valid version 4, variant 1 uuid.
+func createIsV4(u pgtype.UUID) bool {
+	return u.Valid && u.Bytes[6]>>4 == 4 && u.Bytes[8]>>6 == 2
+}
+
+// createMinimalArticle is an input with exactly the members `article` makes
+// mandatory: title, status, views and featured.
+func createMinimalArticle() *model.ArticleCreateInput {
+	var in model.ArticleCreateInput
+	in.Title.Set("Hello")
+	in.Status.Set(model.ArticleStatusDraft)
+	in.Views.Set(1)
+	in.Featured.Set(true)
+	return &in
+}
+
+// createCount counts the rows of table.
+func createCount(t *testing.T, c *pgx.Conn, table string) int {
+	t.Helper()
+
+	var n int
+	if err := c.QueryRow(context.Background(), `SELECT count(*) FROM `+table).Scan(&n); err != nil {
+		t.Fatalf("counting %s: %v", table, err)
+	}
+	return n
+}
+
+// createHooks is an ArticleHooks whose three create hooks are functions the
+// test supplies; every other hook is the embedded no-op.
+type createHooks struct {
+	hooks.NoopArticleHooks
+	before    func(ctx context.Context, tx pgx.Tx, in *model.ArticleCreateInput) error
+	after     func(ctx context.Context, tx pgx.Tx, a *model.Article) error
+	committed func(ctx context.Context, a *model.Article)
+}
+
+func (h *createHooks) BeforeCreate(ctx context.Context, tx pgx.Tx, in *model.ArticleCreateInput) error {
+	if h.before == nil {
+		return nil
+	}
+	return h.before(ctx, tx, in)
+}
+
+func (h *createHooks) AfterCreate(ctx context.Context, tx pgx.Tx, a *model.Article) error {
+	if h.after == nil {
+		return nil
+	}
+	return h.after(ctx, tx, a)
+}
+
+func (h *createHooks) AfterCreateCommitted(ctx context.Context, a *model.Article) {
+	if h.committed != nil {
+		h.committed(ctx, a)
+	}
+}
+
+func TestNewUUID_Version4(t *testing.T) {
+	seen := make(map[pgtype.UUID]bool, 1000)
+	for i := 0; i < 1000; i++ {
+		u, err := newUUID()
+		if err != nil {
+			t.Fatalf("newUUID: %v", err)
+		}
+		if !u.Valid {
+			t.Fatalf("draw %d: the uuid is not Valid", i)
+		}
+		if got := u.Bytes[6] >> 4; got != 4 {
+			t.Fatalf("draw %d: version nibble = %d, want 4 (%x)", i, got, u.Bytes)
+		}
+		if got := u.Bytes[8] >> 6; got != 2 {
+			t.Fatalf("draw %d: variant bits = %02b, want 10 (%x)", i, got, u.Bytes)
+		}
+		if seen[u] {
+			t.Fatalf("draw %d repeated an earlier uuid: %x", i, u.Bytes)
+		}
+		seen[u] = true
+	}
+}
+
+// TestArticleCreate_SQLText pins the statement for the members present: the
+// key first, then the present members in declaration order, the version as the
+// literal 1, and every value an argument. A member a hook sets is as present as
+// one the caller sent, and a time is bound in UTC whatever zone it was given.
+func TestArticleCreate_SQLText(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	t.Run("minimal members", func(t *testing.T) {
+		rec := &recordingDB{Inner: c}
+		if _, err := (&ArticleStore{DB: rec}).Create(ctx, createMinimalArticle()); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if len(rec.Queries) != 1 {
+			t.Fatalf("Create sent %d statements, want 1: %+v", len(rec.Queries), rec.Queries)
+		}
+		const wantSQL = `INSERT INTO "articles" ("id", "title", "status", "views", "featured", "version") VALUES ($1, $2, $3, $4, $5, 1` + createArticleReturning
+		if got := rec.Queries[0].SQL; got != wantSQL {
+			t.Errorf("Create sent\n%s\nwant\n%s", got, wantSQL)
+		}
+		args := rec.Queries[0].Args
+		id, ok := args[0].(pgtype.UUID)
+		if !ok || !createIsV4(id) {
+			t.Errorf("the key argument is %#v, want a version 4 uuid", args[0])
+		}
+		wantArgs := []any{"Hello", model.ArticleStatusDraft, int32(1), true}
+		if !reflect.DeepEqual(args[1:], wantArgs) {
+			t.Errorf("the other arguments are %#v, want %#v", args[1:], wantArgs)
+		}
+	})
+
+	t.Run("a member set by a hook, in UTC", func(t *testing.T) {
+		rec := &recordingDB{Inner: c}
+		zone := time.FixedZone("UTC+5", 5*3600)
+		setAt := time.Date(2026, 9, 11, 12, 34, 56, 0, zone)
+		h := &createHooks{before: func(_ context.Context, _ pgx.Tx, in *model.ArticleCreateInput) error {
+			in.CreatedAt.Set(setAt)
+			return nil
+		}}
+		if _, err := (&ArticleStore{DB: rec, Hooks: h}).Create(ctx, createMinimalArticle()); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		const wantSQL = `INSERT INTO "articles" ("id", "title", "status", "views", "featured", "created_at", "version") VALUES ($1, $2, $3, $4, $5, $6, 1` + createArticleReturning
+		if got := rec.Queries[0].SQL; got != wantSQL {
+			t.Errorf("Create sent\n%s\nwant\n%s", got, wantSQL)
+		}
+		got, ok := rec.Queries[0].Args[5].(time.Time)
+		if !ok || got.Location() != time.UTC || !got.Equal(setAt) {
+			t.Errorf("created_at argument = %#v, want %v in UTC", rec.Queries[0].Args[5], setAt.UTC())
+		}
+	})
+
+	t.Run("an explicit null is a present member", func(t *testing.T) {
+		rec := &recordingDB{Inner: c}
+		in := createMinimalArticle()
+		in.Summary.SetNull()
+		in.Metadata.SetNull()
+		if _, err := (&ArticleStore{DB: rec}).Create(ctx, in); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		const wantSQL = `INSERT INTO "articles" ("id", "title", "summary", "status", "views", "featured", "metadata", "version") VALUES ($1, $2, $3, $4, $5, $6, $7, 1` + createArticleReturning
+		if got := rec.Queries[0].SQL; got != wantSQL {
+			t.Errorf("Create sent\n%s\nwant\n%s", got, wantSQL)
+		}
+		wantArgs := []any{"Hello", nil, model.ArticleStatusDraft, int32(1), true, nil}
+		if !reflect.DeepEqual(rec.Queries[0].Args[1:], wantArgs) {
+			t.Errorf("arguments after the key = %#v, want %#v", rec.Queries[0].Args[1:], wantArgs)
+		}
+	})
+}
+
+// TestArticleCreate_DefaultsAndVersion: a member nobody set is left out of the
+// statement, so the column default applies (the database's `now()`, 'en',
+// 'public'), and the row starts at version 1.
+func TestArticleCreate_DefaultsAndVersion(t *testing.T) {
+	requireNonUTCLocal(t)
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	before := time.Now().Add(-time.Minute)
+	got, err := (&ArticleStore{DB: c}).Create(ctx, createMinimalArticle())
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if !createIsV4(got.ID) {
+		t.Errorf("ID = %x, want a minted version 4 uuid", got.ID.Bytes)
+	}
+	if got.CreatedAt.Location() != time.UTC || got.CreatedAt.Before(before) || got.CreatedAt.After(time.Now().Add(time.Minute)) {
+		t.Errorf("CreatedAt = %v, want the database's now() in UTC", got.CreatedAt)
+	}
+
+	want := &model.Article{
+		ID:         got.ID,
+		Title:      "Hello",
+		Status:     model.ArticleStatusDraft,
+		Views:      1,
+		Featured:   true,
+		Lang:       "en",
+		Visibility: model.ArticleVisibilityPublic,
+		CreatedAt:  got.CreatedAt,
+		Version:    1,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Create returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+	if n := createCount(t, c, "articles"); n != 1 {
+		t.Errorf("articles holds %d rows, want 1", n)
+	}
+
+	// And two creates mint two keys.
+	second, err := (&ArticleStore{DB: c}).Create(ctx, createMinimalArticle())
+	if err != nil {
+		t.Fatalf("second Create: %v", err)
+	}
+	if second.ID == got.ID {
+		t.Errorf("two creates minted the same key %x", got.ID.Bytes)
+	}
+}
+
+// TestArticleCreate_AllMembers writes every member the input has, hidden ones
+// included, and reads back what the database holds: a date is the UTC calendar
+// date of the instant sent, a timestamp the same instant in UTC, and the
+// version is 1 whatever else the input said.
+func TestArticleCreate_AllMembers(t *testing.T) {
+	requireNonUTCLocal(t)
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, createAuthorID); err != nil {
+		t.Fatalf("inserting the author: %v", err)
+	}
+
+	est := time.FixedZone("EST", -5*3600)
+	var in model.ArticleCreateInput
+	in.Title.Set("Full")
+	in.Body.Set("Body text")
+	in.Summary.Set("Short")
+	in.Status.Set(model.ArticleStatusPublished)
+	in.Slug.Set("full-slug")
+	in.Views.Set(7)
+	in.Rank.Set(9000000000)
+	in.Score.Set(2.5)
+	in.Price.Set(pgtype.Numeric{Int: big.NewInt(1999), Exp: -2, Valid: true})
+	in.Featured.Set(true)
+	in.Lang.Set("fr")
+	in.Visibility.Set(model.ArticleVisibilityPrivate)
+	in.CreatedAt.Set(time.Date(2026, 9, 11, 12, 34, 56, 789012000, time.FixedZone("CEST", 2*3600)))
+	// 23:30 on the 2nd in New York is the 3rd in UTC.
+	in.DueOn.Set(time.Date(2026, 1, 2, 23, 30, 0, 0, est))
+	in.Metadata.Set(json.RawMessage(`{"k":[1,2]}`))
+	in.AuthorID.Set(mustUUID(t, createAuthorID))
+
+	got, err := (&ArticleStore{DB: c}).Create(ctx, &in)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	want := &model.Article{
+		ID:         got.ID,
+		Title:      "Full",
+		Body:       ptr("Body text"),
+		Summary:    ptr("Short"),
+		Status:     model.ArticleStatusPublished,
+		Slug:       ptr("full-slug"),
+		Views:      7,
+		Rank:       ptr(int64(9000000000)),
+		Score:      ptr(2.5),
+		Price:      &pgtype.Numeric{Int: big.NewInt(1999), Exp: -2, Valid: true},
+		Featured:   true,
+		Lang:       "fr",
+		Visibility: model.ArticleVisibilityPrivate,
+		CreatedAt:  time.Date(2026, 9, 11, 10, 34, 56, 789012000, time.UTC),
+		DueOn:      ptr(time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)),
+		Metadata:   ptr(json.RawMessage(`{"k": [1, 2]}`)),
+		AuthorID:   ptr(mustUUID(t, createAuthorID)),
+		Version:    1,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Create returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+	if got.CreatedAt.Location() != time.UTC || got.DueOn.Location() != time.UTC {
+		t.Errorf("the returned times are in %v and %v, want UTC", got.CreatedAt.Location(), got.DueOn.Location())
+	}
+
+	// What Create returned is what the database holds.
+	stored, err := (&ArticleStore{DB: c}).Get(ctx, got.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !reflect.DeepEqual(stored, got) {
+		t.Errorf("Get returned\n%s\nCreate returned\n%s", asJSON(stored), asJSON(got))
+	}
+}
+
+// TestArticleCreate_ReturnsDatabaseValues: pgx truncates a time to the
+// microsecond on the way out, so the input's own value is not what is stored.
+// Create returns the row the statement gave back, which is the stored one.
+func TestArticleCreate_ReturnsDatabaseValues(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	h := &createHooks{before: func(_ context.Context, _ pgx.Tx, in *model.ArticleCreateInput) error {
+		in.CreatedAt.Set(time.Date(2026, 9, 11, 12, 34, 56, 789012345, time.UTC))
+		return nil
+	}}
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Create(ctx, createMinimalArticle())
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if want := time.Date(2026, 9, 11, 12, 34, 56, 789012000, time.UTC); !got.CreatedAt.Equal(want) {
+		t.Errorf("CreatedAt = %v, want %v (the microsecond the database stores)", got.CreatedAt, want)
+	}
+	var stored time.Time
+	if err := c.QueryRow(ctx, `SELECT created_at FROM articles WHERE id = $1`, got.ID).Scan(&stored); err != nil {
+		t.Fatalf("reading created_at: %v", err)
+	}
+	if !got.CreatedAt.Equal(stored) {
+		t.Errorf("CreatedAt = %v, the table holds %v", got.CreatedAt, stored)
+	}
+}
+
+// TestArticleCreate_HookOrder: the hooks run in the order of spec §6.4, the
+// first two inside the transaction (a second connection cannot see the row
+// yet) and the committed one after it (it can).
+func TestArticleCreate_HookOrder(t *testing.T) {
+	c := testConn(t)
+	other := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	var log []string
+	visible := func() int { return createCount(t, other, "articles") }
+	var seenInside, seenAfterCommit = -1, -1
+	h := &createHooks{
+		before: func(ctx context.Context, tx pgx.Tx, _ *model.ArticleCreateInput) error {
+			log = append(log, "BeforeCreate")
+			// A write of the hook's own, in the store's transaction.
+			_, err := tx.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'hook@example.com', 'hook')`, createAuthorID)
+			return err
+		},
+		after: func(_ context.Context, _ pgx.Tx, a *model.Article) error {
+			log = append(log, "AfterCreate")
+			seenInside = visible()
+			return nil
+		},
+		committed: func(_ context.Context, _ *model.Article) {
+			log = append(log, "AfterCreateCommitted")
+			seenAfterCommit = visible()
+		},
+	}
+	if _, err := (&ArticleStore{DB: c, Hooks: h}).Create(ctx, createMinimalArticle()); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if want := []string{"BeforeCreate", "AfterCreate", "AfterCreateCommitted"}; !reflect.DeepEqual(log, want) {
+		t.Errorf("hooks ran as %v, want %v", log, want)
+	}
+	if seenInside != 0 {
+		t.Errorf("another connection saw %d articles during AfterCreate, want 0: the row is not committed yet", seenInside)
+	}
+	if seenAfterCommit != 1 {
+		t.Errorf("another connection saw %d articles during AfterCreateCommitted, want 1: the transaction is committed", seenAfterCommit)
+	}
+	if n := createCount(t, c, "users"); n != 1 {
+		t.Errorf("users holds %d rows, want the hook's 1 (committed with the article)", n)
+	}
+}
+
+// TestArticleCreate_AfterHookErrorRollsBack: an error from AfterCreate undoes
+// the article and what BeforeCreate wrote, comes back wrapped so that errors.As
+// still reaches the *hooks.Error the hook chose, and the committed hook never
+// runs.
+func TestArticleCreate_AfterHookErrorRollsBack(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	var log []string
+	h := &createHooks{
+		before: func(ctx context.Context, tx pgx.Tx, _ *model.ArticleCreateInput) error {
+			log = append(log, "BeforeCreate")
+			_, err := tx.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'hook@example.com', 'hook')`, createAuthorID)
+			return err
+		},
+		after: func(context.Context, pgx.Tx, *model.Article) error {
+			log = append(log, "AfterCreate")
+			return hooks.NewValidationError("nope", map[string]string{"title": "bad"})
+		},
+		committed: func(context.Context, *model.Article) { log = append(log, "AfterCreateCommitted") },
+	}
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Create(ctx, createMinimalArticle())
+	if got != nil {
+		t.Errorf("Create returned %s alongside an error", asJSON(got))
+	}
+	var he *hooks.Error
+	if !errors.As(err, &he) || he.Status != 422 || he.Code != "validation_failed" || he.Message != "nope" {
+		t.Fatalf("Create error = %v, want one wrapping the hook's *hooks.Error", err)
+	}
+	if want := "article create: validation_failed (422): nope"; err.Error() != want {
+		t.Errorf("error text = %q, want %q", err.Error(), want)
+	}
+	if want := []string{"BeforeCreate", "AfterCreate"}; !reflect.DeepEqual(log, want) {
+		t.Errorf("hooks ran as %v, want %v", log, want)
+	}
+	if a, u := createCount(t, c, "articles"), createCount(t, c, "users"); a != 0 || u != 0 {
+		t.Errorf("rolled back, yet articles holds %d rows and users %d, want 0 and 0", a, u)
+	}
+}
+
+// TestArticleCreate_BeforeHookErrorSendsNothing: an error from BeforeCreate
+// stops the create before its statement.
+func TestArticleCreate_BeforeHookErrorSendsNothing(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	rec := &recordingDB{Inner: c}
+
+	boom := errors.New("boom")
+	h := &createHooks{before: func(context.Context, pgx.Tx, *model.ArticleCreateInput) error { return boom }}
+	_, err := (&ArticleStore{DB: rec, Hooks: h}).Create(context.Background(), createMinimalArticle())
+	if !errors.Is(err, boom) || err.Error() != "article create: boom" {
+		t.Errorf("Create error = %v, want %q wrapping the hook's error", err, "article create: boom")
+	}
+	if len(rec.Queries) != 0 {
+		t.Errorf("Create sent %d statements after BeforeCreate failed: %+v", len(rec.Queries), rec.Queries)
+	}
+}
+
+// TestArticleCreate_CommittedHookPanicIsRecovered: the row is committed when
+// AfterCreateCommitted runs, so a panic there must not turn a create that
+// happened into an error the client would retry (plan B.9). The panic is
+// logged and the result is the same.
+func TestArticleCreate_CommittedHookPanicIsRecovered(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) == 0 && a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	h := &createHooks{committed: func(context.Context, *model.Article) { panic("boom") }}
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Create(context.Background(), createMinimalArticle())
+	if err != nil {
+		t.Fatalf("Create returned %v after the commit, want the created row", err)
+	}
+	if got == nil || got.Title != "Hello" {
+		t.Errorf("Create returned %s, want the created row", asJSON(got))
+	}
+	if n := createCount(t, c, "articles"); n != 1 {
+		t.Errorf("articles holds %d rows, want 1: the create was committed", n)
+	}
+	const want = `level=ERROR msg="after create committed hook panicked" entity=article panic=boom` + "\n"
+	if buf.String() != want {
+		t.Errorf("log =\n%q\nwant\n%q", buf.String(), want)
+	}
+}
+
+// TestArticleCreate_CommittedHookCannotChangeTheResult: the hook is handed a
+// copy of the row, so nothing it does reaches what the caller receives. The
+// copy has to be deep: every nullable member of the model is a pointer, and a
+// json or decimal member owns memory behind that pointer (a byte slice, a
+// *big.Int). The hook here writes through every one of them, and through the
+// plain values too; what Create returns must still be what the database holds.
+func TestArticleCreate_CommittedHookCannotChangeTheResult(t *testing.T) {
+	requireNonUTCLocal(t)
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, createAuthorID); err != nil {
+		t.Fatalf("inserting the author: %v", err)
+	}
+
+	var in model.ArticleCreateInput
+	in.Title.Set("Full")
+	in.Body.Set("original")
+	in.Summary.Set("Short")
+	in.Status.Set(model.ArticleStatusPublished)
+	in.Slug.Set("full-slug")
+	in.Views.Set(7)
+	in.Rank.Set(9000000000)
+	in.Score.Set(2.5)
+	in.Price.Set(pgtype.Numeric{Int: big.NewInt(1999), Exp: -2, Valid: true})
+	in.Featured.Set(true)
+	in.Lang.Set("fr")
+	in.Visibility.Set(model.ArticleVisibilityPrivate)
+	in.CreatedAt.Set(time.Date(2026, 9, 11, 12, 34, 56, 789012000, time.UTC))
+	in.DueOn.Set(time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC))
+	in.Metadata.Set(json.RawMessage(`{"k":[1,2]}`))
+	in.AuthorID.Set(mustUUID(t, createAuthorID))
+
+	var seen string
+	h := &createHooks{committed: func(_ context.Context, a *model.Article) {
+		// The hook is given the row: what it reads is what was stored.
+		seen = asJSON(a)
+
+		a.Title = "tampered"
+		a.Status = model.ArticleStatusDraft
+		a.Views = 0
+		a.Version = 99
+		*a.Body = "tampered"
+		*a.Summary = "tampered"
+		*a.Slug = "tampered"
+		*a.Rank = 1
+		*a.Score = 1
+		a.Price.Int.SetInt64(1)
+		a.Price.Exp = 7
+		*a.DueOn = time.Time{}
+		(*a.Metadata)[2] = 'X'
+		a.AuthorID.Bytes[0] ^= 0xff
+	}}
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Create(ctx, &in)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	want := &model.Article{
+		ID:         got.ID,
+		Title:      "Full",
+		Body:       ptr("original"),
+		Summary:    ptr("Short"),
+		Status:     model.ArticleStatusPublished,
+		Slug:       ptr("full-slug"),
+		Views:      7,
+		Rank:       ptr(int64(9000000000)),
+		Score:      ptr(2.5),
+		Price:      &pgtype.Numeric{Int: big.NewInt(1999), Exp: -2, Valid: true},
+		Featured:   true,
+		Lang:       "fr",
+		Visibility: model.ArticleVisibilityPrivate,
+		CreatedAt:  time.Date(2026, 9, 11, 12, 34, 56, 789012000, time.UTC),
+		DueOn:      ptr(time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)),
+		Metadata:   ptr(json.RawMessage(`{"k": [1, 2]}`)),
+		AuthorID:   ptr(mustUUID(t, createAuthorID)),
+		Version:    1,
+	}
+	if seen != asJSON(want) {
+		t.Errorf("the hook was given\n%s\nwant\n%s", seen, asJSON(want))
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Create returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+	stored, err := (&ArticleStore{DB: c}).Get(ctx, got.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !reflect.DeepEqual(stored, want) {
+		t.Errorf("the database holds\n%s\nwant\n%s", asJSON(stored), asJSON(want))
+	}
+}
+
+// TestArticleCreate_ForeignKeyConflict: a reference to a row that does not
+// exist is the conflict of spec §6.7, and still carries the driver's error for
+// the log.
+func TestArticleCreate_ForeignKeyConflict(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+
+	in := createMinimalArticle()
+	in.AuthorID.Set(mustUUID(t, createMissing))
+	got, err := (&ArticleStore{DB: c}).Create(context.Background(), in)
+	if got != nil {
+		t.Errorf("Create returned %s alongside an error", asJSON(got))
+	}
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("Create error = %v, want one wrapping ErrConflict", err)
+	}
+	if !strings.HasPrefix(err.Error(), "article create: conflict: ") {
+		t.Errorf("error text = %q, want it to begin %q", err.Error(), "article create: conflict: ")
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+		t.Errorf("error does not carry the driver's 23503: %v", err)
+	}
+	if n := createCount(t, c, "articles"); n != 0 {
+		t.Errorf("articles holds %d rows, want 0", n)
+	}
+}
+
+// TestArticleCreate_HookInvalidatesInput is the review focus the plan names:
+// what Validate guarantees before the transaction opens is not guaranteed after
+// BeforeCreate, which can write any member. The database's refusal must come
+// out as an error, never a panic, and leave nothing behind.
+func TestArticleCreate_HookInvalidatesInput(t *testing.T) {
+	cases := []struct {
+		name     string
+		hook     func(in *model.ArticleCreateInput)
+		sentinel error  // wanted in the chain, or nil
+		code     string // the driver's SQLSTATE that must be in the chain
+	}{
+		{
+			name: "a mandatory member set to null",
+			hook: func(in *model.ArticleCreateInput) { in.Title.SetNull() },
+			code: "23502",
+		},
+		{
+			name:     "a NUL in a text member",
+			hook:     func(in *model.ArticleCreateInput) { in.Body.Set("a\x00b") },
+			sentinel: ErrInvalidValue,
+			code:     "22021",
+		},
+		{
+			name:     "a title past its max, which Validate would have refused",
+			hook:     func(in *model.ArticleCreateInput) { in.Title.Set(strings.Repeat("x", 201)) },
+			sentinel: ErrInvalidValue,
+			code:     "22001",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			conn := testConn(t)
+			resetTables(t, conn)
+
+			h := &createHooks{before: func(_ context.Context, _ pgx.Tx, in *model.ArticleCreateInput) error {
+				c.hook(in)
+				return nil
+			}}
+			got, err := (&ArticleStore{DB: conn, Hooks: h}).Create(context.Background(), createMinimalArticle())
+			if got != nil {
+				t.Errorf("Create returned %s alongside an error", asJSON(got))
+			}
+			if err == nil {
+				t.Fatal("Create accepted an input the database refuses")
+			}
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != c.code {
+				t.Errorf("error does not carry SQLSTATE %s: %v", c.code, err)
+			}
+			for _, sentinel := range []error{ErrConflict, ErrInvalidValue} {
+				if got, want := errors.Is(err, sentinel), sentinel == c.sentinel; got != want {
+					t.Errorf("errors.Is(err, %v) = %v, want %v", sentinel, got, want)
+				}
+			}
+			if n := createCount(t, conn, "articles"); n != 0 {
+				t.Errorf("articles holds %d rows, want 0", n)
+			}
+		})
+	}
+}
+
+// TestArticleCreate_DoesNotValidate: Validate runs in the handler, before the
+// transaction (spec §6.5); the store does not run it again, so an input a
+// handler would have refused is the database's to refuse here.
+func TestArticleCreate_DoesNotValidate(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+
+	var in model.ArticleCreateInput // no mandatory member at all
+	_, err := (&ArticleStore{DB: c}).Create(context.Background(), &in)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23502" {
+		t.Errorf("Create error = %v, want the driver's not-null violation (23502)", err)
+	}
+}
+
+func TestArticleCreate_NilInput(t *testing.T) {
+	c := testConn(t)
+	rec := &recordingDB{Inner: c}
+
+	got, err := (&ArticleStore{DB: rec}).Create(context.Background(), nil)
+	if got != nil || err == nil || err.Error() != "article create: nil input" {
+		t.Errorf("Create(nil) = %v, %v, want nil and %q", got, err, "article create: nil input")
+	}
+	if len(rec.Queries) != 0 {
+		t.Errorf("Create(nil) sent %d statements", len(rec.Queries))
+	}
+}
+
+func TestArticleCreate_NilDB(t *testing.T) {
+	got, err := (&ArticleStore{}).Create(context.Background(), createMinimalArticle())
+	if got != nil || err == nil || err.Error() != "article store: nil DB" {
+		t.Errorf("Create on a store with no DB = %v, %v, want nil and %q", got, err, "article store: nil DB")
+	}
+}
+
+// TestArticleCreate_TimeoutApplied: the whole transaction runs under the 5 s
+// bound (spec §6.8), counted from the call, and a caller's shorter deadline
+// still wins. AfterCreateCommitted is not a request: it gets the caller's own
+// context, which here has no deadline.
+func TestArticleCreate_TimeoutApplied(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+
+	t.Run("the store's bound", func(t *testing.T) {
+		rec := &recordingDB{Inner: c}
+		var committedHasDeadline bool
+		h := &createHooks{committed: func(ctx context.Context, _ *model.Article) { _, committedHasDeadline = ctx.Deadline() }}
+
+		start := time.Now()
+		if _, err := (&ArticleStore{DB: rec, Hooks: h}).Create(context.Background(), createMinimalArticle()); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		end := time.Now()
+
+		d := rec.Queries[0].Deadline
+		if d.Before(start.Add(queryTimeout)) || d.After(end.Add(queryTimeout)) {
+			t.Errorf("the statement ran under deadline %v, want within [%v, %v]", d, start.Add(queryTimeout), end.Add(queryTimeout))
+		}
+		if committedHasDeadline {
+			t.Error("AfterCreateCommitted got a context with the store's deadline, want the caller's")
+		}
+	})
+
+	t.Run("a shorter caller deadline wins", func(t *testing.T) {
+		rec := &recordingDB{Inner: c}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		callerDeadline, _ := ctx.Deadline()
+
+		if _, err := (&ArticleStore{DB: rec}).Create(ctx, createMinimalArticle()); err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		if got := rec.Queries[0].Deadline; !got.Equal(callerDeadline) {
+			t.Errorf("the statement ran under deadline %v, want the caller's %v", got, callerDeadline)
+		}
+	})
+}
+
+// TestUserCreate_NoVersionNoDefault: an entity with neither a version column
+// nor a defaulted member writes exactly the key and the members given, and a
+// unique violation is a conflict.
+func TestUserCreate_NoVersionNoDefault(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+	rec := &recordingDB{Inner: c}
+
+	newUser := func() *model.UserCreateInput {
+		var in model.UserCreateInput
+		in.Email.Set("ada@example.com")
+		in.Handle.Set("ada")
+		return &in
+	}
+	got, err := (&UserStore{DB: rec}).Create(ctx, newUser())
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	const wantSQL = `INSERT INTO "users" ("id", "email", "handle") VALUES ($1, $2, $3) RETURNING "id", "email", "handle"`
+	if rec.Queries[0].SQL != wantSQL {
+		t.Errorf("Create sent\n%s\nwant\n%s", rec.Queries[0].SQL, wantSQL)
+	}
+	if want := (&model.User{ID: got.ID, Email: "ada@example.com", Handle: "ada"}); !reflect.DeepEqual(got, want) || !createIsV4(got.ID) {
+		t.Errorf("Create returned %s, want the row with a minted version 4 key", asJSON(got))
+	}
+
+	_, err = (&UserStore{DB: c}).Create(ctx, newUser())
+	if !errors.Is(err, ErrConflict) {
+		t.Errorf("a second create of the same email returned %v, want one wrapping ErrConflict", err)
+	}
+	if n := createCount(t, c, "users"); n != 1 {
+		t.Errorf("users holds %d rows, want 1", n)
+	}
+}

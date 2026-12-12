@@ -1,0 +1,4 @@
+lapigo.yaml:5:3: update input type "article.update" and entity "article_update_input" both produce Go identifier "ArticleUpdateInput"
+   5 |   article_update_input:
+     |   ^^^^^^^^^^^^^^^^^^^^
+   rename one of them so their generated Go identifiers don't collide (spec §5.6)

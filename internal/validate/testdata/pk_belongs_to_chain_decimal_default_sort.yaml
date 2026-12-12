@@ -1,0 +1,13 @@
+entities:
+  a:
+    fields:
+      code: { type: decimal, pk: true }
+    endpoints: [get]
+  b:
+    fields:
+      a: { type: belongsTo, target: a, pk: true }
+    endpoints: [get]
+  c:
+    fields:
+      b: { type: belongsTo, target: b, pk: true }
+    endpoints: [list, get]

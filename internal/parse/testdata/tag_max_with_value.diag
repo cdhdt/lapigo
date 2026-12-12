@@ -1,0 +1,3 @@
+lapigo.yaml:5:31: field `x` `max` must be an integer, found a value of an unexpected type
+   5 |       x: { type: string, max: !!int 3 }
+     |                               ^^^^^

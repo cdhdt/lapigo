@@ -1,0 +1,4 @@
+entities:
+  _x_test:
+    fields:
+      id: { type: uuid, pk: true }

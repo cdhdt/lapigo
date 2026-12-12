@@ -1,0 +1,90 @@
+package store
+
+// This file is not Go source in this repository: it is the create driver
+// TestGeneratedStore_Postgres copies, as create_test.go, into the store
+// package of the `store_copies` fixture's generated module, with __MODULE__
+// replaced by that module's path.
+//
+// It covers what the `full` fixture's driver cannot: a json and a decimal
+// member that are REQUIRED, so the model holds them by value, and a nullable
+// enum. The committed hook's copy has to be independent of the returned row
+// for those too.
+
+import (
+	"context"
+	"encoding/json"
+	"math/big"
+	"reflect"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODULE__/internal/gen/hooks"
+	"__MODULE__/internal/gen/model"
+)
+
+// createHooks is a LedgerHooks whose AfterCreateCommitted is a function the
+// test supplies; every other hook is the embedded no-op.
+type createHooks struct {
+	hooks.NoopLedgerHooks
+	committed func(ctx context.Context, a *model.Ledger)
+}
+
+func (h *createHooks) AfterCreateCommitted(ctx context.Context, a *model.Ledger) {
+	if h.committed != nil {
+		h.committed(ctx, a)
+	}
+}
+
+// TestLedgerCreate_CommittedHookCannotChangeTheResult: the hook writes into the
+// slice behind the required json member, into the *big.Int and the exponent of
+// the required decimal, and through the pointer of the nullable enum. The
+// caller's row is untouched, and is what the database holds.
+func TestLedgerCreate_CommittedHookCannotChangeTheResult(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	var in model.LedgerCreateInput
+	in.Payload.Set(json.RawMessage(`{"k":[1,2]}`))
+	in.Amount.Set(pgtype.Numeric{Int: big.NewInt(1234), Exp: -2, Valid: true})
+	in.Kind.Set(model.LedgerKindCredit)
+
+	var seen string
+	h := &createHooks{committed: func(_ context.Context, a *model.Ledger) {
+		// The hook is given the row: what it reads is what was stored.
+		seen = asJSON(a)
+
+		a.Payload[2] = 'X'
+		a.Amount.Int.SetInt64(1)
+		a.Amount.Exp = 7
+		*a.Kind = model.LedgerKindDebit
+	}}
+	got, err := (&LedgerStore{DB: c, Hooks: h}).Create(ctx, &in)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	want := &model.Ledger{
+		ID:      got.ID,
+		Payload: json.RawMessage(`{"k": [1, 2]}`),
+		Amount:  pgtype.Numeric{Int: big.NewInt(1234), Exp: -2, Valid: true},
+		Kind:    ptr(model.LedgerKindCredit),
+	}
+	if seen != asJSON(want) {
+		t.Errorf("the hook was given\n%s\nwant\n%s", seen, asJSON(want))
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Create returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+
+	var payload string
+	var amount string
+	var kind string
+	if err := c.QueryRow(ctx, `SELECT payload::text, amount::text, kind FROM ledgers WHERE id = $1`, got.ID).Scan(&payload, &amount, &kind); err != nil {
+		t.Fatalf("reading the row back: %v", err)
+	}
+	if payload != `{"k": [1, 2]}` || amount != "12.34" || kind != "credit" {
+		t.Errorf("the database holds payload=%s amount=%s kind=%s, want {\"k\": [1, 2]}, 12.34 and credit", payload, amount, kind)
+	}
+}

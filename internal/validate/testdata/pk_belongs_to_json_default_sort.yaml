@@ -1,0 +1,9 @@
+entities:
+  a:
+    fields:
+      id: { type: json, pk: true }
+    endpoints: [get]
+  b:
+    fields:
+      a: { type: belongsTo, target: a, pk: true }
+    endpoints: [list, get]

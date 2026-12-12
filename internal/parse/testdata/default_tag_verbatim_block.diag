@@ -1,0 +1,4 @@
+lapigo.yaml:8:18: field `code` `default` must not carry a tag (`!<tag:yaml.org,2002:str>`)
+   8 |         default: !<tag:yaml.org,2002:str> abc
+     |                  ^^^^^^^^^^^^^^^^^^^^^^^^
+   remove the tag; the field's `type:` decides how the value is read
