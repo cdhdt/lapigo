@@ -1,0 +1,6 @@
+entities:
+  article:
+    fields:
+      id:    { type: decimal, pk: true }
+      title: { type: string, required: true }
+    endpoints: [get, update, delete]

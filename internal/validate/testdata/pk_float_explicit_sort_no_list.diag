@@ -1,0 +1,4 @@
+lapigo.yaml:7:12: sort key "id" has type "float", which may not be a sort key
+   7 |     sort: [-id]
+     |            ^^^
+   float values include NaN and Infinity, which a JSON-encoded cursor cannot carry; remove `id` from `sort` (spec §3.3 rule 4)

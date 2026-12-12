@@ -33,9 +33,19 @@ func validateSort(e *ir.Entity, file string, diags *diag.Diagnostics) {
 // same order IsSortEligible itself checks them (nullability before type), so
 // the branch taken here always matches the reason IsSortEligible actually
 // returned.
+//
+// A key lapigo synthesized -- the `[-<pk>]` an entity gets when it omits
+// `sort:` (spec §3.3) -- has no span: nothing was written for a diagnostic to
+// blame, and one with no line and no caret, whose hint says to "remove the key
+// from `sort`", tells the author to delete something they never wrote (issue
+// #85). That case is validateSynthesizedSortKey's.
 func validateSortKeyEligibility(e *ir.Entity, k ir.SortKey, file string, diags *diag.Diagnostics) {
 	f := k.Field
 	if f.IsSortEligible() == "" {
+		return
+	}
+	if !k.Span.Start.IsValid() {
+		validateSynthesizedSortKey(e, k, file, diags)
 		return
 	}
 	d := diag.Diagnostic{Severity: diag.Error, File: file, Pos: k.Span.Start, EndColumn: k.Span.End.Column}
@@ -43,15 +53,12 @@ func validateSortKeyEligibility(e *ir.Entity, k ir.SortKey, file string, diags *
 	case f.Nullable:
 		d.Message = fmt.Sprintf("sort key %q must not be nullable", f.Name.Value)
 		d.Hint = fmt.Sprintf("mark `%s` `required: true`, or remove it from `sort` (spec §3.3 rule 3)", f.Name.Value)
-	case f.Type == ir.FieldTypeDecimal:
+	case f.Type == ir.FieldTypeDecimal, f.Type == ir.FieldTypeFloat:
 		d.Message = fmt.Sprintf("sort key %q has type %q, which may not be a sort key", f.Name.Value, f.Type.String())
-		d.Hint = fmt.Sprintf("decimal values are not safely comparable through a JSON-encoded cursor; remove `%s` from `sort` (spec §3.3 rule 4)", f.Name.Value)
-	case f.Type == ir.FieldTypeFloat:
-		d.Message = fmt.Sprintf("sort key %q has type %q, which may not be a sort key", f.Name.Value, f.Type.String())
-		d.Hint = fmt.Sprintf("float values include NaN and Infinity, which a JSON-encoded cursor cannot carry; remove `%s` from `sort` (spec §3.3 rule 4)", f.Name.Value)
+		d.Hint = fmt.Sprintf("%s; remove `%s` from `sort` (spec §3.3 rule 4)", unsortableTypeReason(f.Type), f.Name.Value)
 	case f.Type == ir.FieldTypeJSON:
 		d.Message = fmt.Sprintf("sort key %q has type %q, which may not be a sort key", f.Name.Value, f.Type.String())
-		d.Hint = fmt.Sprintf("json fields are neither sortable nor filterable (spec §3.4); remove `%s` from `sort`", f.Name.Value)
+		d.Hint = fmt.Sprintf("%s (spec §3.4); remove `%s` from `sort`", unsortableTypeReason(f.Type), f.Name.Value)
 	default:
 		// IsSortEligible found some other reason. Every FieldType this
 		// package's callers can actually produce is covered by one of the
@@ -66,6 +73,65 @@ func validateSortKeyEligibility(e *ir.Entity, k ir.SortKey, file string, diags *
 		d.Hint = fmt.Sprintf("remove `%s` from `sort`", f.Name.Value)
 	}
 	diags.Add(d)
+}
+
+// unsortableTypeReason says why a field of type t may not be a sort key (spec
+// §3.3 rule 4, §3.4), in the words the written-key and the synthesized-key
+// diagnostics share. It carries no citation and no advice: each caller adds
+// the ones that fit what the author actually wrote.
+func unsortableTypeReason(t ir.FieldType) string {
+	switch t {
+	case ir.FieldTypeDecimal:
+		return "decimal values are not safely comparable through a JSON-encoded cursor"
+	case ir.FieldTypeFloat:
+		return "float values include NaN and Infinity, which a JSON-encoded cursor cannot carry"
+	case ir.FieldTypeJSON:
+		return "json fields are neither sortable nor filterable"
+	default:
+		return t.String() + " values may not be sort keys"
+	}
+}
+
+// validateSynthesizedSortKey reports a synthesized `[-<pk>]` whose primary key
+// is not a legal sort key (spec §3.3 rule 4; issue #85). The diagnostic blames
+// the primary key's own declaration, the only thing the author wrote that
+// causes it, and its hint names the three real fixes: a sortable key type, an
+// explicit `sort:` ending in another unique field, or no `list` endpoint.
+//
+// An entity without `list` is not checked at all: nothing is paginated, so no
+// cursor is ever built from the key, and rejecting the schema would refuse a
+// valid read-by-id API for a rule that does not apply to it. The sort stays in
+// the IR (the DDL's index derives from it, spec §7.2); only its eligibility is
+// not enforced.
+//
+// Only the type cases of IsSortEligible can reach here: a primary key is never
+// nullable (internal/parse sets `Nullable = !required && !pk`), and the
+// default of unsortableTypeReason is the same unreachable guard
+// validateSortKeyEligibility has.
+func validateSynthesizedSortKey(e *ir.Entity, k ir.SortKey, file string, diags *diag.Diagnostics) {
+	if !e.HasList() {
+		return
+	}
+	f := k.Field
+	sign := ""
+	if e.Sort.Desc {
+		sign = "-"
+	}
+	citation := "(spec §3.3 rule 4)"
+	if f.Type == ir.FieldTypeJSON {
+		citation = "(spec §3.4)"
+	}
+	diags.Add(diag.Diagnostic{
+		Severity:  diag.Error,
+		File:      file,
+		Pos:       f.Name.Pos,
+		EndColumn: f.Name.End.Column,
+		Message:   fmt.Sprintf("primary key %q has type %q, which may not be a sort key", f.Name.Value, f.Type.String()),
+		Hint: fmt.Sprintf(
+			"%s %s; with no `sort:` written, `list` pages by the primary key, `%s%s` (spec §3.3)\n"+
+				"give `%s` a sortable type, declare an explicit `sort:` that ends in another unique field, or list `endpoints:` without `list`",
+			unsortableTypeReason(f.Type), citation, sign, f.Name.Value, f.Name.Value),
+	})
 }
 
 // validateSortKeyUniqueness reports spec §3.3 rule 2: the last sort key must
