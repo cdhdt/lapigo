@@ -238,6 +238,65 @@ func TestArticleList_SQLTextDoesNotDependOnValues(t *testing.T) {
 	}
 }
 
+// Every statement List sends runs under a deadline (spec §6.8): five seconds
+// from the call when the caller set none, the caller's own when it is nearer,
+// and never later than five seconds when the caller's is further. A List with
+// no time bound is a List that can hold a connection for as long as the
+// database cares to take.
+func TestArticleList_TimeoutApplied(t *testing.T) {
+	if queryTimeout != 5*time.Second {
+		t.Fatalf("queryTimeout = %v, want 5s (spec §6.8)", queryTimeout)
+	}
+	c := testConn(t)
+	resetTables(t, c)
+
+	// No deadline of the caller's own: the store's is 5 s from the call.
+	rec := &recordingDB{Inner: c}
+	before := time.Now()
+	if _, _, err := (&ArticleStore{DB: rec}).List(context.Background(), ArticleListQuery{}); err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	after := time.Now()
+	if len(rec.Queries) != 1 {
+		t.Fatalf("List sent %d statements, want exactly 1: %+v", len(rec.Queries), rec.Queries)
+	}
+	d := rec.Queries[0].Deadline
+	if d.IsZero() {
+		t.Fatal("the statement ran without a deadline")
+	}
+	if d.Before(before.Add(5*time.Second)) || d.After(after.Add(5*time.Second)) {
+		t.Errorf("deadline %v is not 5s after the call, which began in [%v, %v]", d, before, after)
+	}
+
+	// A caller's shorter deadline is kept as it is: the store never lengthens it.
+	rec = &recordingDB{Inner: c}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	callerDeadline, _ := ctx.Deadline()
+	if _, _, err := (&ArticleStore{DB: rec}).List(ctx, ArticleListQuery{}); err != nil {
+		t.Fatalf("List with a 1s caller deadline: %v", err)
+	}
+	if len(rec.Queries) != 1 || !rec.Queries[0].Deadline.Equal(callerDeadline) {
+		t.Errorf("deadline = %+v, want exactly the caller's %v", rec.Queries, callerDeadline)
+	}
+
+	// A caller's longer deadline is cut to the store's.
+	rec = &recordingDB{Inner: c}
+	ctx, cancel = context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	before = time.Now()
+	if _, _, err := (&ArticleStore{DB: rec}).List(ctx, ArticleListQuery{}); err != nil {
+		t.Fatalf("List with a 1h caller deadline: %v", err)
+	}
+	after = time.Now()
+	if len(rec.Queries) != 1 {
+		t.Fatalf("List sent %d statements, want exactly 1: %+v", len(rec.Queries), rec.Queries)
+	}
+	if d := rec.Queries[0].Deadline; d.Before(before.Add(5*time.Second)) || d.After(after.Add(5*time.Second)) {
+		t.Errorf("deadline %v under a 1h caller deadline is not 5s after the call, which began in [%v, %v]", d, before, after)
+	}
+}
+
 // The reason the keyset predicate and the unique last key exist: a listing of
 // rows that share their sort value, read page by page, returns every row once
 // and in the database's own order, whatever the page size.
