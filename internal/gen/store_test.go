@@ -149,7 +149,7 @@ func TestPlanStoreFiles_Paths(t *testing.T) {
 			fixture: "store_shapes",
 			want: []string{
 				"cursor.go", "store.go", "sql.go", "write.go", "list.go", "uuid.go",
-				"task_store.go", "task_list.go", "task_create.go", "task_update.go", "task_delete.go",
+				"kinded_store.go", "task_store.go", "task_list.go", "task_create.go", "task_update.go", "task_delete.go",
 			},
 		},
 		{
@@ -457,15 +457,38 @@ func wantStoreImports(t *testing.T, p, modulePath string) []string {
 	return nil
 }
 
-// TestStorePendingDeclarations_ExactSets pins, whole, what spec §5.6 (as
-// completed by the step 7 plan, B.3) predicts for the store package while its
-// templates are stubs: per concern, under that concern's own emission
-// condition. The sets are literals, not recomputed from the conditions they
-// test.
+// storeConcernDeclarations is every declaration the concerns own for s, those
+// their templates emit (Declared) and those still pending: the whole of what
+// spec §5.6, as completed by the step 7 plan (B.3), predicts for the store
+// package apart from the cursor codec.
 //
-// The last case is the one B.3 corrects §5.6 on: an entity with no endpoint
-// has no row to scan, so scan<E> would be a dead declaration there.
-func TestStorePendingDeclarations_ExactSets(t *testing.T) {
+// A declaration moves from Pending to Declared in the commit that writes its
+// template, and the equality and absence tests of names_test.go are what force
+// that move. Pinning the union keeps TestStoreConcernDeclarations_ExactSets
+// true across the move, so the five concerns, written in parallel, never edit
+// this shared test to say so.
+func storeConcernDeclarations(s *ir.Schema) []string {
+	var out []string
+	for _, c := range storeConcerns {
+		if c.Declared != nil {
+			out = append(out, c.Declared(s)...)
+		}
+		if c.Pending != nil {
+			out = append(out, c.Pending(s)...)
+		}
+	}
+	return out
+}
+
+// TestStoreConcernDeclarations_ExactSets pins, whole, what spec §5.6 (as
+// completed by the step 7 plan, B.3) predicts for the store package: per
+// concern, under that concern's own emission condition. The sets are
+// literals, not recomputed from the conditions they test.
+//
+// The "an entity with no endpoint" case is the one B.3 corrects §5.6 on: an
+// entity with no endpoint has no row to scan, so scan<E> would be a dead
+// declaration there.
+func TestStoreConcernDeclarations_ExactSets(t *testing.T) {
 	sqlBuilder := []string{"sqlBuilder", "sqlBuilder.bind", "sqlBuilder.lit", "sqlBuilder.query"}
 	const inert = "entities:\n  inert:\n    fields:\n      id: { type: uuid, pk: true }\n    endpoints: []\n"
 	writeErrors := []string{"ErrConflict", "ErrVersionConflict", "ErrInvalidValue", "mapWriteError"}
@@ -622,7 +645,7 @@ func TestStorePendingDeclarations_ExactSets(t *testing.T) {
 			default:
 				schema = loadSchemaFromYAML(t, storeEndpointsSchema(c.endpoints))
 			}
-			assertStringSetsEqual(t, "pending store declarations", pendingDeclarations(schema)[packageStore], c.want)
+			assertStringSetsEqual(t, "the store concerns' declarations", storeConcernDeclarations(schema), c.want)
 		})
 	}
 }

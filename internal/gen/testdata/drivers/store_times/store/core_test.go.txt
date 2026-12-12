@@ -1,0 +1,199 @@
+package store
+
+// This file is not Go source in this repository: it is the core driver
+// TestGeneratedStore_Postgres copies, as core_test.go, into the store package
+// of the `store_times` fixture's generated module, with __MODULE__ replaced by
+// that module's path. It is about one thing: the four shapes of a time column
+// -- timestamp and date, nullable and not -- come back from Get in UTC, in a
+// process whose own zone is not.
+
+import (
+	"context"
+	"reflect"
+	"testing"
+	"time"
+
+	"__MODULE__/internal/gen/model"
+)
+
+const timesReadingID = "77777777-7777-4777-8777-777777777777"
+
+func TestReadingGet_EveryTimeShapeIsUTC(t *testing.T) {
+	requireNonUTCLocal(t)
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO readings (id, taken_at, synced_at, day, closed_on)
+		VALUES ($1, '2026-09-11 12:34:56.789012+02', '2026-01-02 23:30:00-05', '2026-10-01', '2026-10-02')`, timesReadingID); err != nil {
+		t.Fatalf("inserting the reading: %v", err)
+	}
+
+	// The precondition that gives the assertions below their teeth: read
+	// straight through pgx, a timestamptz arrives in the process's own zone.
+	var rawTaken time.Time
+	var rawSynced *time.Time
+	if err := c.QueryRow(ctx, `SELECT taken_at, synced_at FROM readings WHERE id = $1`, timesReadingID).Scan(&rawTaken, &rawSynced); err != nil {
+		t.Fatalf("reading the timestamps directly: %v", err)
+	}
+	if _, offset := rawTaken.Zone(); offset == 0 {
+		t.Fatalf("pgx scanned taken_at as %v, which is already UTC: the test could not tell a store that converts from one that does not", rawTaken)
+	}
+	if rawSynced == nil {
+		t.Fatal("pgx scanned synced_at as NULL")
+	}
+	if _, offset := rawSynced.Zone(); offset == 0 {
+		t.Fatalf("pgx scanned synced_at as %v, which is already UTC: the test could not tell a store that converts from one that does not", *rawSynced)
+	}
+
+	got, err := (&ReadingStore{DB: c}).Get(ctx, mustUUID(t, timesReadingID))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want := &model.Reading{
+		ID:       mustUUID(t, timesReadingID),
+		TakenAt:  time.Date(2026, 9, 11, 10, 34, 56, 789012000, time.UTC),
+		SyncedAt: ptr(time.Date(2026, 1, 3, 4, 30, 0, 0, time.UTC)),
+		Day:      time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC),
+		ClosedOn: ptr(time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC)),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Get returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+	if got.TakenAt.Location() != time.UTC {
+		t.Errorf("TakenAt is in %v, want UTC", got.TakenAt.Location())
+	}
+	if got.SyncedAt == nil || got.SyncedAt.Location() != time.UTC {
+		t.Errorf("SyncedAt is not in UTC: %v", got.SyncedAt)
+	}
+}
+
+// NULL stays NULL: converting a nullable time must not invent a value.
+func TestReadingGet_NullTimesStayNil(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO readings (id, taken_at, day) VALUES ($1, '2026-01-02 03:04:05+00', '2026-01-02')`, timesReadingID); err != nil {
+		t.Fatalf("inserting the reading: %v", err)
+	}
+	got, err := (&ReadingStore{DB: c}).Get(ctx, mustUUID(t, timesReadingID))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want := &model.Reading{
+		ID:      mustUUID(t, timesReadingID),
+		TakenAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		Day:     time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Get returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+}
+
+// A date key is bound as the UTC calendar day of the instant it is given. pgx
+// encodes a date from the zone of the value, so a key that reached the driver
+// in the host's zone would name the previous day: 01:00 UTC on the 3rd is the
+// evening of the 2nd in New York.
+func TestCalendarGet_DateKeyInLocalZoneFindsTheUTCDay(t *testing.T) {
+	requireNonUTCLocal(t)
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO calendars (day, label) VALUES ('2026-01-03', 'third')`); err != nil {
+		t.Fatalf("inserting the row: %v", err)
+	}
+
+	instant := time.Date(2026, 1, 3, 1, 0, 0, 0, time.UTC)
+	key := instant.In(time.Local)
+	if key.Day() != 2 {
+		t.Fatalf("the key is %v in the local zone: the test could not tell a store that binds UTC from one that does not", key)
+	}
+
+	rec := &recordingDB{Inner: c}
+	got, err := (&CalendarStore{DB: rec}).Get(ctx, key)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want := &model.Calendar{
+		Day:   time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC),
+		Label: ptr("third"),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Get returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+
+	if len(rec.Queries) != 1 {
+		t.Fatalf("Get ran %d statements, want 1", len(rec.Queries))
+	}
+	args := rec.Queries[0].Args
+	if len(args) != 1 {
+		t.Fatalf("Get bound %d arguments, want 1", len(args))
+	}
+	bound, ok := args[0].(time.Time)
+	if !ok {
+		t.Fatalf("Get bound a %T, want a time.Time", args[0])
+	}
+	if bound.Location() != time.UTC || !bound.Equal(instant) {
+		t.Errorf("Get bound %v, want %v in UTC", bound, instant)
+	}
+}
+
+// The same instant given in UTC finds the same row: the conversion changes
+// the zone of the key and nothing else.
+func TestCalendarGet_DateKeyInUTCFindsTheUTCDay(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO calendars (day, label) VALUES ('2026-01-03', 'third')`); err != nil {
+		t.Fatalf("inserting the row: %v", err)
+	}
+	got, err := (&CalendarStore{DB: c}).Get(ctx, time.Date(2026, 1, 3, 1, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want := &model.Calendar{
+		Day:   time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC),
+		Label: ptr("third"),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Get returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+}
+
+// A timestamp key compares instants, so the zone it arrives in never changed
+// which row it finds; what it changes is the argument the store sends, and
+// every time.Time the store binds is bound in UTC.
+func TestTickGet_TimestampKeyIsBoundInUTC(t *testing.T) {
+	requireNonUTCLocal(t)
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO ticks (at, label) VALUES ('2026-01-03 01:00:00+00', 'tick')`); err != nil {
+		t.Fatalf("inserting the row: %v", err)
+	}
+
+	instant := time.Date(2026, 1, 3, 1, 0, 0, 0, time.UTC)
+	rec := &recordingDB{Inner: c}
+	got, err := (&TickStore{DB: rec}).Get(ctx, instant.In(time.Local))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want := &model.Tick{At: instant, Label: ptr("tick")}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Get returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+	if len(rec.Queries) != 1 || len(rec.Queries[0].Args) != 1 {
+		t.Fatalf("Get recorded %+v, want one statement with one argument", rec.Queries)
+	}
+	bound, ok := rec.Queries[0].Args[0].(time.Time)
+	if !ok {
+		t.Fatalf("Get bound a %T, want a time.Time", rec.Queries[0].Args[0])
+	}
+	if bound.Location() != time.UTC || !bound.Equal(instant) {
+		t.Errorf("Get bound %v, want %v in UTC", bound, instant)
+	}
+}

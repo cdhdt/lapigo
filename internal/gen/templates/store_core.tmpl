@@ -1,20 +1,230 @@
 {{- /*
-The core concern's stubs (step 7 plan, task 0): store.go, sql.go, write.go and
-the per-entity <entity>_store.go render the header and the package clause and
-nothing else. Task 1 gives them their bodies.
+The core concern's templates (step 7 plan, task 1): store.go, sql.go,
+write.go and the per-entity <entity>_store.go.
+
+Nearly logic-free, per spec §5.1: every identifier, every statement and every
+quoted literal arrives already decided in a Data struct built by
+store_core.go (storeCoreEntityData for the per-entity file; the three fixed
+files carry nothing but their imports). The only control flow is iteration
+over lists the IR already orders -- never a map (spec §5.3) -- and the
+{{if}}s that select which declarations an entity has, which are the same
+conditions store_core.go's storeCoreDeclared predicts them under.
+
+The SQL is a raw string literal, rendered by goRawString, and a constant: Get's
+statement has no part that depends on a request. A statement that does (list,
+create, update) is assembled by the sqlBuilder this file declares.
 */ -}}
 {{- define "store/store.go" -}}
 {{template "header" .}}
+
+// DB is what a store runs its statements against. A connection pool, a single
+// *pgx.Conn and a pgx.Tx all satisfy it, so the generated code names none of
+// them and imports no pool: the application chooses.
+//
+// Three things to know when choosing:
+//
+//   - A *pgx.Conn is not safe for concurrent use. Give a store shared between
+//     goroutines a pool.
+//   - A pgx.Tx works, and Begin on it opens a savepoint, not a transaction. A
+//     store's write then commits (releases its savepoint) before the outer
+//     transaction does, so an AfterCommitted hook runs before the data it
+//     announces is durable.
+//   - pgx prepares and caches each distinct statement text per connection;
+//     behind a transaction-mode PgBouncer, which does not keep that state,
+//     that is the application's to configure.
+type DB interface {
+	Begin(ctx context.Context) (pgx.Tx, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// ErrNotFound is returned, wrapped, when a statement that should have matched
+// a row matched none. Test for it with errors.Is; the wrapping message names
+// the entity and the operation and nothing from the database.
+var ErrNotFound = errors.New("not found")
+
+// queryTimeout bounds every public store method, the whole transaction of a
+// write included, hooks and all (spec §6.8). The caller's own context may be
+// shorter; it is never longer.
+const queryTimeout = 5 * time.Second
 {{- end -}}
 
 {{- define "store/sql.go" -}}
 {{template "header" .}}
+
+// sqlBuilder assembles the text of a statement whose shape depends on the
+// request -- which filters are present, which columns a write sets -- and the
+// arguments that go with it.
+//
+// It takes text in exactly one way: lit, and only a literal fragment the
+// generator wrote into this package. Nothing a request carries ever reaches a
+// statement as text; a value reaches it as an argument, through bind, and
+// travels to the server separately from the statement. The text is a
+// deterministic function of which fragments were added, in the order they were
+// added, so the driver's statement cache prepares one statement per
+// combination actually used (spec §7.3).
+type sqlBuilder struct {
+	text strings.Builder
+	args []any
+}
+
+// lit appends a literal fragment of statement text. Call it only with a
+// string constant.
+func (b *sqlBuilder) lit(fragment string) {
+	b.text.WriteString(fragment)
+}
+
+// bind records v as the next argument and appends its placeholder.
+func (b *sqlBuilder) bind(v any) {
+	b.args = append(b.args, v)
+	b.text.WriteString("$")
+	b.text.WriteString(strconv.Itoa(len(b.args)))
+}
+
+// query returns the statement text assembled so far.
+func (b *sqlBuilder) query() string {
+	return b.text.String()
+}
 {{- end -}}
 
 {{- define "store/write.go" -}}
 {{template "header" .}}
+
+// The errors a write returns, wrapped: test for them with errors.Is. Each
+// wraps the driver's own error as well, so the detail is there for a log and
+// errors.As still reaches it, but none of the three messages is meant for a
+// response body -- the driver's text carries values and constraint names.
+var (
+	// ErrConflict is a unique or foreign key violation (SQLSTATE 23505,
+	// 23503).
+	ErrConflict = errors.New("conflict")
+
+	// ErrVersionConflict is a write whose If-Match version no longer matches
+	// the row's.
+	ErrVersionConflict = errors.New("version conflict")
+
+	// ErrInvalidValue is a value the database refused as data: SQLSTATE class
+	// 22 (data exception), such as a NUL byte in text or a number out of range
+	// for its column. It is a fault in what the caller sent, not in the
+	// server, and Validate catching it first is what names the field.
+	ErrInvalidValue = errors.New("invalid value")
+)
+
+// mapWriteError classifies the error of a statement run by a write.
+//
+// A *hooks.Error is returned untouched: a hook chose its own status and code
+// and nothing here may recolour it. An error from the driver carrying a
+// SQLSTATE of 23505 or 23503 is wrapped with ErrConflict, and one of class 22
+// with ErrInvalidValue. Anything else is returned as it came, which is how a
+// caller comes to answer 500.
+func mapWriteError(err error) error {
+	var he *hooks.Error
+	if errors.As(err, &he) {
+		return err
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return err
+	}
+	switch {
+	case pgErr.Code == "23505" || pgErr.Code == "23503":
+		return fmt.Errorf("%w: %w", ErrConflict, err)
+	case strings.HasPrefix(pgErr.Code, "22"):
+		return fmt.Errorf("%w: %w", ErrInvalidValue, err)
+	}
+	return err
+}
 {{- end -}}
 
 {{- define "store/entity_store.go" -}}
 {{template "header" .}}
+
+// {{.StoreType}} is the store of entity "{{comment .EntityName}}": the typed way to read
+// {{if .HasHooks}}and write {{end}}its rows.
+//
+// It has no constructor; fill the exported fields. A store holds no state of
+// its own, so it is safe for concurrent use exactly when its DB is.
+type {{.StoreType}} struct {
+	// DB runs the store's statements. It must not be nil.
+	DB DB
+{{- if .HasHooks}}
+
+	// Hooks is run inside each write's transaction (and after its commit); nil
+	// means hooks.Noop{{.GoName}}Hooks{}.
+	Hooks hooks.{{.GoName}}Hooks
+{{- end}}
+}
+
+// conn returns the DB, or an error when the store was built without one, so
+// that a missing DB is a returned error and not a nil-pointer panic.
+func (s *{{.StoreType}}) conn() (DB, error) {
+	if s == nil || s.DB == nil {
+		return nil, errors.New({{.NilDBMessage}})
+	}
+	return s.DB, nil
+}
+{{- if .HasHooks}}
+
+// hooksOrNoop returns the store's hooks, or the no-op implementation when it
+// has none.
+func (s *{{.StoreType}}) hooksOrNoop() hooks.{{.GoName}}Hooks {
+	if s.Hooks == nil {
+		return hooks.Noop{{.GoName}}Hooks{}
+	}
+	return s.Hooks
+}
+{{- end}}
+{{- if .HasScan}}
+
+// {{.ScanFunc}} reads one row, in the column order of the statements that
+// select it, into the model. It takes a pgx.Row, which a pgx.Rows also is.
+//
+// Every timestamp and date is converted to UTC. A connection scans timestamptz
+// into the host's local zone unless its type map says otherwise, and the same
+// instant would then serialise, into a cursor or a response, to different
+// bytes on different hosts (spec §7.5, rule 2).
+func {{.ScanFunc}}(row pgx.Row) (model.{{.GoName}}, error) {
+	var a model.{{.GoName}}
+	err := row.Scan(
+{{- range .ScanTargets}}
+		&a.{{.}},
+{{- end}}
+	)
+	if err != nil {
+		return model.{{.GoName}}{}, err
+	}
+{{- range .TimeFixes}}
+{{- if .Nullable}}
+	if a.{{.GoName}} != nil {
+		t := a.{{.GoName}}.UTC()
+		a.{{.GoName}} = &t
+	}
+{{- else}}
+	a.{{.GoName}} = a.{{.GoName}}.UTC()
+{{- end}}
+{{- end}}
+	return a, nil
+}
+{{- end}}
+{{- if .HasGet}}
+
+// Get returns the row whose key is id, or an error wrapping ErrNotFound.
+func (s *{{.StoreType}}) Get(ctx context.Context, id {{.PKType}}) (*model.{{.GoName}}, error) {
+	db, err := s.conn()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+
+	a, err := {{.ScanFunc}}(db.QueryRow(ctx, {{.GetSQL}}, {{.GetArg}}))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, fmt.Errorf({{.GetErrFormat}}, ErrNotFound)
+		}
+		return nil, fmt.Errorf({{.GetErrFormat}}, err)
+	}
+	return &a, nil
+}
+{{- end}}
 {{- end -}}

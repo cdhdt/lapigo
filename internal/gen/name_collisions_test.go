@@ -202,7 +202,9 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			diagnostics: []string{
 				`entity "load_test" is written to file "load_test.go", which the Go toolchain compiles only as a test file`,
 			},
-			build: []string{"undefined: model.LoadTest"},
+			// The entity has create, so its hooks file is skipped too, and the
+			// store package, which names both types, fails on each.
+			build: []string{"undefined: hooks.LoadTestHooks", "undefined: hooks.NoopLoadTestHooks", "undefined: model.LoadTest"},
 		},
 		{
 			name: "entity file named _<GOOS> (#73)",
@@ -210,7 +212,11 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			diagnostics: []string{
 				fmt.Sprintf(`entity "event_%s" is written to file "event_%s.go", which the Go toolchain builds only for GOOS %q`, otherOS, otherOS, otherOS),
 			},
-			build: []string{"undefined: model.Event" + otherOSWord},
+			build: []string{
+				"undefined: hooks.Event" + otherOSWord + "Hooks",
+				"undefined: hooks.NoopEvent" + otherOSWord + "Hooks",
+				"undefined: model.Event" + otherOSWord,
+			},
 		},
 		{
 			name: "entity file named _<GOARCH> (#73)",
@@ -218,7 +224,11 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			diagnostics: []string{
 				fmt.Sprintf(`entity "job_%s" is written to file "job_%s.go", which the Go toolchain builds only for GOARCH %q`, otherArch, otherArch, otherArch),
 			},
-			build: []string{"undefined: model.Job" + otherArchWord},
+			build: []string{
+				"undefined: hooks.Job" + otherArchWord + "Hooks",
+				"undefined: hooks.NoopJob" + otherArchWord + "Hooks",
+				"undefined: model.Job" + otherArchWord,
+			},
 		},
 		{
 			name: "entity file beginning with an underscore (#73)",

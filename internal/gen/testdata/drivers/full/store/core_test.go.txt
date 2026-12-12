@@ -1,0 +1,440 @@
+package store
+
+// This file is not Go source in this repository: it is the core driver
+// TestGeneratedStore_Postgres copies, as core_test.go, into the store package
+// of the `full` fixture's generated module, with __MODULE__ replaced by that
+// module's path. It exercises what every store carries: Get, the row scanner,
+// the connection and hooks accessors, the statement builder and the write
+// error classification.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODULE__/internal/gen/hooks"
+	"__MODULE__/internal/gen/model"
+)
+
+const (
+	coreArticleID = "11111111-1111-4111-8111-111111111111"
+	coreAuthorID  = "22222222-2222-4222-8222-222222222222"
+	coreMissingID = "33333333-3333-4333-8333-333333333333"
+
+	// getArticleSQL is the statement Get sends, written out in full: the
+	// columns are the migration's, quoted, in declaration order, and the key
+	// is the only parameter.
+	getArticleSQL = `SELECT "id", "title", "body", "summary", "status", "slug", "views", "rank", "score", "price", "featured", "lang", "visibility", "created_at", "due_on", "metadata", "author_id", "version" FROM "articles" WHERE "id" = $1`
+)
+
+func TestArticleGet_ReturnsScannedRow(t *testing.T) {
+	requireNonUTCLocal(t)
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, coreAuthorID); err != nil {
+		t.Fatalf("inserting the author: %v", err)
+	}
+	if _, err := c.Exec(ctx, `INSERT INTO articles
+		(id, title, body, summary, status, slug, views, rank, score, price, featured, lang, visibility,
+		 created_at, due_on, metadata, author_id, version)
+		VALUES ($1, 'Hello', 'Body text', 'Short', 'in_progress', 'hello', 7, 9000000000, 2.5, 19.99, true, 'fr', 'private',
+		 '2026-09-11 12:34:56.789012+02', '2026-10-01', '{"k": [1, 2]}', $2, 3)`, coreArticleID, coreAuthorID); err != nil {
+		t.Fatalf("inserting the article: %v", err)
+	}
+
+	// The precondition that gives the UTC assertion below its teeth: the same
+	// column read straight through pgx comes back in the process's local zone.
+	var raw time.Time
+	if err := c.QueryRow(ctx, `SELECT created_at FROM articles WHERE id = $1`, coreArticleID).Scan(&raw); err != nil {
+		t.Fatalf("reading created_at directly: %v", err)
+	}
+	if _, offset := raw.Zone(); offset == 0 {
+		t.Fatalf("pgx scanned created_at as %v, which is already UTC: the test could not tell a store that converts from one that does not", raw)
+	}
+
+	got, err := (&ArticleStore{DB: c}).Get(ctx, mustUUID(t, coreArticleID))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+
+	want := &model.Article{
+		ID:         mustUUID(t, coreArticleID),
+		Title:      "Hello",
+		Body:       ptr("Body text"),
+		Summary:    ptr("Short"),
+		Status:     model.ArticleStatusInProgress,
+		Slug:       ptr("hello"),
+		Views:      7,
+		Rank:       ptr(int64(9000000000)),
+		Score:      ptr(2.5),
+		Price:      &pgtype.Numeric{Int: big.NewInt(1999), Exp: -2, Valid: true},
+		Featured:   true,
+		Lang:       "fr",
+		Visibility: model.ArticleVisibilityPrivate,
+		CreatedAt:  time.Date(2026, 9, 11, 10, 34, 56, 789012000, time.UTC),
+		DueOn:      ptr(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)),
+		Metadata:   ptr(json.RawMessage(`{"k": [1, 2]}`)),
+		AuthorID:   ptr(mustUUID(t, coreAuthorID)),
+		Version:    3,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Get returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+	if got.CreatedAt.Location() != time.UTC {
+		t.Errorf("CreatedAt is in %v, want UTC", got.CreatedAt.Location())
+	}
+	if got.DueOn == nil || got.DueOn.Location() != time.UTC {
+		t.Errorf("DueOn is not in UTC: %v", got.DueOn)
+	}
+}
+
+// A row whose nullable columns are all NULL scans to nil pointers, and the
+// timestamp conversion leaves the absent date absent.
+func TestArticleGet_NullColumnsScanAsNil(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO articles (id, title, status, views, featured, created_at, version)
+		VALUES ($1, 'Bare', 'draft', 0, false, '2026-01-02 03:04:05+00', 1)`, coreArticleID); err != nil {
+		t.Fatalf("inserting the article: %v", err)
+	}
+
+	got, err := (&ArticleStore{DB: c}).Get(ctx, mustUUID(t, coreArticleID))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want := &model.Article{
+		ID:         mustUUID(t, coreArticleID),
+		Title:      "Bare",
+		Status:     model.ArticleStatusDraft,
+		Lang:       "en",
+		Visibility: model.ArticleVisibilityPublic,
+		CreatedAt:  time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		Version:    1,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Get returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+}
+
+// The second entity of the fixture has no timestamp at all and a default
+// table name: its store reads the same way.
+func TestUserGet_ReturnsScannedRow(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, coreAuthorID); err != nil {
+		t.Fatalf("inserting the user: %v", err)
+	}
+	got, err := (&UserStore{DB: c}).Get(ctx, mustUUID(t, coreAuthorID))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want := &model.User{ID: mustUUID(t, coreAuthorID), Email: "ada@example.com", Handle: "ada"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Get returned %+v, want %+v", got, want)
+	}
+}
+
+func TestArticleGet_NotFound(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+
+	got, err := (&ArticleStore{DB: c}).Get(context.Background(), mustUUID(t, coreMissingID))
+	if got != nil {
+		t.Errorf("Get returned %+v alongside its error, want nil", got)
+	}
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get error = %v, want one wrapping ErrNotFound", err)
+	}
+	if err.Error() != "article get: not found" {
+		t.Errorf("Get error = %q, want %q", err.Error(), "article get: not found")
+	}
+}
+
+// A statement that fails for any other reason is not a 404: here the context
+// is already cancelled.
+func TestArticleGet_DriverErrorIsNotNotFound(t *testing.T) {
+	c := testConn(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := (&ArticleStore{DB: c}).Get(ctx, mustUUID(t, coreArticleID))
+	if err == nil {
+		t.Fatal("Get with a cancelled context returned no error")
+	}
+	if errors.Is(err, ErrNotFound) {
+		t.Errorf("Get error = %v, which wraps ErrNotFound: a failure was reported as a missing row", err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Get error = %v, want one wrapping context.Canceled", err)
+	}
+}
+
+func TestArticleGet_SQLText(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	rec := &recordingDB{Inner: c}
+	id := mustUUID(t, coreMissingID)
+
+	_, _ = (&ArticleStore{DB: rec}).Get(context.Background(), id)
+
+	if len(rec.Queries) != 1 {
+		t.Fatalf("Get sent %d statements, want 1: %+v", len(rec.Queries), rec.Queries)
+	}
+	if rec.Queries[0].SQL != getArticleSQL {
+		t.Errorf("Get sent\n%s\nwant\n%s", rec.Queries[0].SQL, getArticleSQL)
+	}
+	if !reflect.DeepEqual(rec.Queries[0].Args, []any{id}) {
+		t.Errorf("Get bound %#v, want exactly the key %#v", rec.Queries[0].Args, []any{id})
+	}
+}
+
+// A store with no DB, or no store at all, answers with an error and not a
+// nil-pointer panic, and sends nothing.
+func TestArticleStore_NilDB(t *testing.T) {
+	const want = "article store: nil DB"
+	id := mustUUID(t, coreArticleID)
+
+	got, err := (&ArticleStore{}).Get(context.Background(), id)
+	if got != nil || err == nil || err.Error() != want {
+		t.Errorf("(&ArticleStore{}).Get = (%v, %v), want (nil, %q)", got, err, want)
+	}
+
+	var nilStore *ArticleStore
+	got, err = nilStore.Get(context.Background(), id)
+	if got != nil || err == nil || err.Error() != want {
+		t.Errorf("(*ArticleStore)(nil).Get = (%v, %v), want (nil, %q)", got, err, want)
+	}
+
+	// The second entity words it with its own name.
+	_, err = (&UserStore{}).Get(context.Background(), id)
+	if err == nil || err.Error() != "user store: nil DB" {
+		t.Errorf("(&UserStore{}).Get error = %v, want %q", err, "user store: nil DB")
+	}
+}
+
+func TestArticleGet_TimeoutApplied(t *testing.T) {
+	if queryTimeout != 5*time.Second {
+		t.Fatalf("queryTimeout = %v, want 5s (spec §6.8)", queryTimeout)
+	}
+	c := testConn(t)
+	resetTables(t, c)
+	id := mustUUID(t, coreMissingID)
+
+	// No deadline of the caller's own: the store's is 5 s from the call.
+	rec := &recordingDB{Inner: c}
+	before := time.Now()
+	_, _ = (&ArticleStore{DB: rec}).Get(context.Background(), id)
+	after := time.Now()
+	d := rec.Queries[0].Deadline
+	if d.IsZero() {
+		t.Fatal("the statement ran without a deadline")
+	}
+	if d.Before(before.Add(5*time.Second)) || d.After(after.Add(5*time.Second)) {
+		t.Errorf("deadline %v is not 5s after the call, which began in [%v, %v]", d, before, after)
+	}
+
+	// A caller's shorter deadline is kept: the store never lengthens it.
+	rec = &recordingDB{Inner: c}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	callerDeadline, _ := ctx.Deadline()
+	_, _ = (&ArticleStore{DB: rec}).Get(ctx, id)
+	if d := rec.Queries[0].Deadline; d.After(callerDeadline) {
+		t.Errorf("deadline %v is later than the caller's %v", d, callerDeadline)
+	}
+}
+
+type spyHooks struct{ hooks.NoopArticleHooks }
+
+func TestHooksOrNoop_NilIsNoop(t *testing.T) {
+	if got := (&ArticleStore{}).hooksOrNoop(); got != (hooks.NoopArticleHooks{}) {
+		t.Errorf("hooksOrNoop with no hooks = %#v, want hooks.NoopArticleHooks{}", got)
+	}
+
+	h := spyHooks{}
+	if got := (&ArticleStore{Hooks: h}).hooksOrNoop(); got != hooks.ArticleHooks(h) {
+		t.Errorf("hooksOrNoop with hooks = %#v, want the store's own %#v", got, h)
+	}
+}
+
+func TestSQLBuilder_PlaceholdersFollowBindOrder(t *testing.T) {
+	var b sqlBuilder
+	b.lit(`SELECT 1 WHERE "a" = `)
+	b.bind(5)
+	b.lit(` AND "b" = `)
+	b.bind("x")
+	b.lit(` AND "a" > `)
+	b.bind(7)
+
+	if got, want := b.query(), `SELECT 1 WHERE "a" = $1 AND "b" = $2 AND "a" > $3`; got != want {
+		t.Errorf("query() = %q, want %q", got, want)
+	}
+	if want := []any{5, "x", 7}; !reflect.DeepEqual(b.args, want) {
+		t.Errorf("args = %#v, want %#v", b.args, want)
+	}
+
+	var empty sqlBuilder
+	if got := empty.query(); got != "" {
+		t.Errorf("an empty builder's query() = %q, want the empty string", got)
+	}
+	if empty.args != nil {
+		t.Errorf("an empty builder's args = %#v, want nil", empty.args)
+	}
+}
+
+func TestMapWriteError_Classes(t *testing.T) {
+	pg := func(code string) error {
+		return &pgconn.PgError{Severity: "ERROR", Code: code, Message: "detail " + code}
+	}
+	cases := []struct {
+		name     string
+		err      error
+		sentinel error // the sentinel the result must wrap; nil means "returned untouched"
+		text     string
+	}{
+		{"unique violation", pg("23505"), ErrConflict, "conflict: ERROR: detail 23505 (SQLSTATE 23505)"},
+		{"foreign key violation", pg("23503"), ErrConflict, "conflict: ERROR: detail 23503 (SQLSTATE 23503)"},
+		{"invalid byte sequence", pg("22021"), ErrInvalidValue, "invalid value: ERROR: detail 22021 (SQLSTATE 22021)"},
+		{"numeric out of range", pg("22003"), ErrInvalidValue, "invalid value: ERROR: detail 22003 (SQLSTATE 22003)"},
+		{"the last of class 22", pg("22P05"), ErrInvalidValue, "invalid value: ERROR: detail 22P05 (SQLSTATE 22P05)"},
+		{"not null violation", pg("23502"), nil, "ERROR: detail 23502 (SQLSTATE 23502)"},
+		{"check violation", pg("23514"), nil, "ERROR: detail 23514 (SQLSTATE 23514)"},
+		{"class 02, not 22", pg("02000"), nil, "ERROR: detail 02000 (SQLSTATE 02000)"},
+		{"a non-driver error", errors.New("boom"), nil, "boom"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := mapWriteError(c.err)
+			if got.Error() != c.text {
+				t.Errorf("mapWriteError(%v) = %q, want %q", c.err, got.Error(), c.text)
+			}
+			for _, s := range []error{ErrConflict, ErrInvalidValue, ErrVersionConflict, ErrNotFound} {
+				if want := s == c.sentinel; errors.Is(got, s) != want {
+					t.Errorf("errors.Is(mapWriteError(%v), %v) = %v, want %v", c.err, s, !want, want)
+				}
+			}
+			// The driver's own error stays reachable, for the log.
+			var pgErr *pgconn.PgError
+			if _, isPg := c.err.(*pgconn.PgError); isPg && !errors.As(got, &pgErr) {
+				t.Errorf("mapWriteError(%v) hides the *pgconn.PgError from errors.As", c.err)
+			}
+			if c.sentinel == nil && got != c.err {
+				t.Errorf("mapWriteError(%v) returned a different error value, want it untouched", c.err)
+			}
+		})
+	}
+
+	if got := mapWriteError(nil); got != nil {
+		t.Errorf("mapWriteError(nil) = %v, want nil", got)
+	}
+}
+
+// A hook chose its status and code: whatever it wrapped, the store hands the
+// error back as it was.
+func TestMapWriteError_HooksErrorPassesUntouched(t *testing.T) {
+	he := hooks.NewValidationError("title is taken", map[string]string{"title": "taken"})
+	if got := mapWriteError(he); got != error(he) {
+		t.Errorf("mapWriteError(*hooks.Error) = %v, want the same pointer", got)
+	}
+
+	// A *hooks.Error that wraps a driver unique violation is still the hook's
+	// own: it must not be recoloured into a 409.
+	wrapped := fmt.Errorf("hook: %w", &joined{he, &pgconn.PgError{Code: "23505"}})
+	if got := mapWriteError(wrapped); got != wrapped {
+		t.Errorf("mapWriteError(a *hooks.Error beside a unique violation) = %v, want it untouched", got)
+	}
+	if errors.Is(mapWriteError(wrapped), ErrConflict) {
+		t.Error("a *hooks.Error beside a unique violation was reported as ErrConflict")
+	}
+}
+
+// joined is an error that wraps two, the way errors.Join does.
+type joined struct{ a, b error }
+
+func (j *joined) Error() string   { return j.a.Error() + "; " + j.b.Error() }
+func (j *joined) Unwrap() []error { return []error{j.a, j.b} }
+
+// The classification against the errors a real server produces.
+func TestMapWriteError_AgainstTheDatabase(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, coreAuthorID); err != nil {
+		t.Fatalf("inserting the first user: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		sql      string
+		args     []any
+		sentinel error
+		code     string
+	}{
+		{
+			name:     "duplicate email",
+			sql:      `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'again')`,
+			args:     []any{coreMissingID},
+			sentinel: ErrConflict,
+			code:     "23505",
+		},
+		{
+			name:     "unknown author",
+			sql:      `INSERT INTO articles (id, title, status, views, featured, version, author_id) VALUES ($1, 't', 'draft', 0, false, 1, $2)`,
+			args:     []any{coreArticleID, coreMissingID},
+			sentinel: ErrConflict,
+			code:     "23503",
+		},
+		{
+			name:     "NUL in text",
+			sql:      `INSERT INTO users (id, email, handle) VALUES ($1, $2, 'nul')`,
+			args:     []any{coreMissingID, "a\x00b"},
+			sentinel: ErrInvalidValue,
+			code:     "22021",
+		},
+		{
+			name:     "integer out of range",
+			sql:      `SELECT 2147483648::integer`,
+			sentinel: ErrInvalidValue,
+			code:     "22003",
+		},
+		{
+			name: "missing required value",
+			sql:  `INSERT INTO users (id, email) VALUES ($1, 'x@example.com')`,
+			args: []any{coreMissingID},
+			code: "23502",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := c.Exec(ctx, tc.sql, tc.args...)
+			var pgErr *pgconn.PgError
+			if !errors.As(err, &pgErr) || pgErr.Code != tc.code {
+				t.Fatalf("the server answered %v, want a *pgconn.PgError with code %s", err, tc.code)
+			}
+			got := mapWriteError(err)
+			for _, s := range []error{ErrConflict, ErrInvalidValue} {
+				if want := s == tc.sentinel; errors.Is(got, s) != want {
+					t.Errorf("errors.Is(mapWriteError(%s), %v) = %v, want %v", tc.code, s, !want, want)
+				}
+			}
+			if !errors.As(got, &pgErr) {
+				t.Errorf("mapWriteError(%s) hides the driver's error from errors.As", tc.code)
+			}
+		})
+	}
+}

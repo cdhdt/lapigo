@@ -84,11 +84,11 @@ func (em *emitter) header() {
 // varchar(n) there.
 func (em *emitter) table(e *ir.Entity) {
 	em.b.WriteString("CREATE TABLE ")
-	em.b.WriteString(quoteIdent(e.Table))
+	em.b.WriteString(QuoteIdent(e.Table))
 	em.b.WriteString(" (\n")
 	for _, f := range e.Fields {
 		em.b.WriteString("    ")
-		em.b.WriteString(quoteIdent(f.Column))
+		em.b.WriteString(QuoteIdent(f.Column))
 		em.b.WriteByte(' ')
 		em.b.WriteString(f.PgType())
 		if !f.Nullable {
@@ -105,14 +105,14 @@ func (em *emitter) table(e *ir.Entity) {
 	em.b.WriteString("    CONSTRAINT ")
 	em.b.WriteString(fitName(e.Table + "_pkey"))
 	em.b.WriteString(" PRIMARY KEY (")
-	em.b.WriteString(quoteIdent(e.PK.Column))
+	em.b.WriteString(QuoteIdent(e.PK.Column))
 	em.b.WriteString(")")
 	for _, f := range e.Fields {
 		if f.Unique && !f.PK {
 			em.b.WriteString(",\n    CONSTRAINT ")
 			em.b.WriteString(fitName(e.Table + "_" + f.Column + "_key"))
 			em.b.WriteString(" UNIQUE (")
-			em.b.WriteString(quoteIdent(f.Column))
+			em.b.WriteString(QuoteIdent(f.Column))
 			em.b.WriteString(")")
 		}
 	}
@@ -123,7 +123,7 @@ func (em *emitter) table(e *ir.Entity) {
 		em.b.WriteString(",\n    CONSTRAINT ")
 		em.b.WriteString(fitName(e.Table + "_" + f.Column + "_check"))
 		em.b.WriteString(" CHECK (")
-		em.b.WriteString(quoteIdent(f.Column))
+		em.b.WriteString(QuoteIdent(f.Column))
 		em.b.WriteString(" IN (")
 		for i, v := range f.EnumValues {
 			if i > 0 {
@@ -175,15 +175,15 @@ func (em *emitter) foreignKeys(e *ir.Entity) {
 			continue
 		}
 		em.b.WriteString("ALTER TABLE ")
-		em.b.WriteString(quoteIdent(e.Table))
+		em.b.WriteString(QuoteIdent(e.Table))
 		em.b.WriteString(" ADD CONSTRAINT ")
 		em.b.WriteString(fitName(e.Table + "_" + rel.Column + "_fkey"))
 		em.b.WriteString(" FOREIGN KEY (")
-		em.b.WriteString(quoteIdent(rel.Column))
+		em.b.WriteString(QuoteIdent(rel.Column))
 		em.b.WriteString(") REFERENCES ")
-		em.b.WriteString(quoteIdent(rel.Target.Table))
+		em.b.WriteString(QuoteIdent(rel.Target.Table))
 		em.b.WriteString(" (")
-		em.b.WriteString(quoteIdent(rel.Target.PK.Column))
+		em.b.WriteString(QuoteIdent(rel.Target.PK.Column))
 		em.b.WriteString(") ON DELETE ")
 		em.b.WriteString(rel.OnDelete)
 		em.b.WriteString(";\n\n")
@@ -223,11 +223,11 @@ func (em *emitter) indexes(e *ir.Entity) {
 		group.WriteString("CREATE INDEX ")
 		group.WriteString(em.indexName(e.Table, names))
 		group.WriteString(" ON ")
-		group.WriteString(quoteIdent(e.Table))
+		group.WriteString(QuoteIdent(e.Table))
 		group.WriteString(" (")
 		quoted := make([]string, len(names))
 		for i, n := range names {
-			quoted[i] = quoteIdent(n)
+			quoted[i] = QuoteIdent(n)
 		}
 		group.WriteString(strings.Join(quoted, ", "))
 		group.WriteString(");\n")
@@ -350,7 +350,7 @@ func quoteSQL(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
-// quoteIdent renders s as a double-quoted SQL identifier. Every table and
+// QuoteIdent renders s as a double-quoted SQL identifier. Every table and
 // column name is emitted through here, whatever its spelling: the parser's
 // identifier grammar accepts Postgres reserved words ("order", "select",
 // "user" are all valid schema field names -- the canonical example's `user`
@@ -363,6 +363,12 @@ func quoteSQL(s string) string {
 // not an expected path. Derived names (constraints, indexes) are built from
 // identifier segments plus fixed suffixes and are never reserved words, so
 // they pass unquoted.
-func quoteIdent(s string) string {
+//
+// It is exported because the generated store quotes the same identifiers the
+// same way (step 7): a statement that spelled "order" differently from the
+// migration that created the table would be a different, failing query. The
+// generator calls it at generation time; the generated code carries the
+// resulting literals and never calls it.
+func QuoteIdent(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 }

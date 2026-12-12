@@ -9,7 +9,11 @@
 #   - an `immutable` field, which PATCH must refuse to write;
 #   - a non-primary-key `default: uuid` field, which the store mints in Go
 #     (spec §3.2) exactly as it mints the key (issue #69);
-#   - a single entity whose five endpoints are all present.
+#   - a first entity, `task`, whose five endpoints are all present;
+#   - `kinded`, a get-only entity whose primary key is an ENUM. The validator
+#     accepts any key type on an entity without `create` (pk.go), and Get names
+#     its key parameter's type in package store, where a model enum has to be
+#     written model.<Type>: the only fixture that has one.
 entities:
   task:
     fields:
@@ -24,3 +28,8 @@ entities:
     sort: [priority, due_on, id]
     filters: [state, owner]
     endpoints: [list, get, create, update, delete]
+  kinded:
+    fields:
+      kind:  { type: enum, values: [a, b], pk: true }
+      label: { type: string }
+    endpoints: [get]

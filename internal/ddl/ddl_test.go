@@ -156,6 +156,26 @@ func TestQuoteSQL(t *testing.T) {
 	}
 }
 
+// TestQuoteIdent pins the identifier quoting the DDL and, since step 7, the
+// generated store share: a reserved word is quoted rather than rejected, and a
+// double quote doubles. The store calls it for every table and column it
+// writes into a statement, so a statement and the migration that created the
+// table spell each name the same way.
+func TestQuoteIdent(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"articles", `"articles"`},
+		{"order", `"order"`},
+		{"user", `"user"`},
+		{`a"b`, `"a""b"`},
+		{"", `""`},
+	}
+	for _, c := range cases {
+		if got := QuoteIdent(c.in); got != c.want {
+			t.Errorf("QuoteIdent(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
 // TestEmit_SkipsPrimaryKeyOnlyIndex pins the skip rule: an entity whose only
 // index column list is the primary key's own must emit no CREATE INDEX -- the
 // pkey constraint already created exactly that index, and a second one would

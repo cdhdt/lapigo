@@ -78,14 +78,14 @@ func TestEmit_GoldenApplies(t *testing.T) {
 			schema := "lapigo_apply_" + name
 			if _, err := conn.Exec(ctx, fmt.Sprintf(
 				`DROP SCHEMA IF EXISTS %s CASCADE; CREATE SCHEMA %s; SET search_path TO %s;`,
-				quoteIdent(schema), quoteIdent(schema), quoteIdent(schema),
+				QuoteIdent(schema), QuoteIdent(schema), QuoteIdent(schema),
 			)); err != nil {
 				t.Fatalf("preparing fresh schema: %v", err)
 			}
 			t.Cleanup(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
-				if _, err := conn.Exec(ctx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", quoteIdent(schema))); err != nil {
+				if _, err := conn.Exec(ctx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", QuoteIdent(schema))); err != nil {
 					t.Errorf("dropping schema after test: %v", err)
 				}
 			})

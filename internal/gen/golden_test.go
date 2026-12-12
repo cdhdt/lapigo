@@ -65,6 +65,11 @@ var goldenCases = []string{
 	// name_collisions_test.go, one that rejected too much is not -- this
 	// fixture is what fails then.
 	"name_near_misses",
+
+	// store_times is the store package's time corpus: the four shapes of a
+	// time column -- timestamp and date, nullable and not -- that the row
+	// scanner converts to UTC. See the fixture's own header.
+	"store_times",
 }
 
 // TestGolden_NoOrphanFixtures fails on a testdata/*.yaml that no case runs.
