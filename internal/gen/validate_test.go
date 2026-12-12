@@ -258,6 +258,17 @@ func TestValidateMembersFor_HiddenMembers(t *testing.T) {
 				Default: &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: "x"}},
 			{Name: at("doc"), GoName: "Doc", Column: "doc", Type: ir.FieldTypeJSON, Nullable: true, ReadOnly: true},
 			{Name: at("rank"), GoName: "Rank", Column: "rank", Type: ir.FieldTypeInt, Nullable: true, ReadOnly: true},
+			// A readonly enum with a default: the shape a hook can write an
+			// undeclared value into, and the one that must stay membership-
+			// checked or the value reaches the CHECK constraint (23514,
+			// unmapped, a 500: issue #96 closed exactly that).
+			{Name: at("tier"), GoName: "Tier", Column: "tier", Type: ir.FieldTypeEnum, Nullable: false, ReadOnly: true,
+				EnumGoType: "GadgetTier",
+				EnumValues: []ir.EnumValue{
+					{Name: at("basic"), GoName: "Basic"},
+					{Name: at("pro"), GoName: "Pro"},
+				},
+				Default: &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: "basic"}},
 		},
 		Endpoints: []ir.Endpoint{{Kind: ir.EndpointCreate}, {Kind: ir.EndpointUpdate}},
 	}
@@ -273,6 +284,15 @@ func TestValidateMembersFor_HiddenMembers(t *testing.T) {
 				CheckNUL: true, NULMessage: "must not contain a NUL character",
 			},
 			{GoName: "Doc", Column: "doc", IsCreate: isCreate, CheckJSON: true},
+			{
+				GoName: "Tier", Column: "tier", IsCreate: isCreate, Mandatory: false, NullCheck: true,
+				IsEnum: true, EnumGoType: "GadgetTier",
+				EnumValues: []ir.EnumValue{
+					{Name: at("basic"), GoName: "Basic"},
+					{Name: at("pro"), GoName: "Pro"},
+				},
+				EnumMessage: "must be one of: basic, pro",
+			},
 		}
 		if !reflect.DeepEqual(members, want) {
 			t.Errorf("validate members (create = %v) = %#v, want %#v", isCreate, members, want)
