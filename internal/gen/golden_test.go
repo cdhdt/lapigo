@@ -51,6 +51,12 @@ var goldenCases = []string{
 	// a date and a string among the sort keys, and an entity with a
 	// two-word name. See the fixture's own header for why each is there.
 	"blog",
+
+	// store_shapes is the store package's corpus fixture: an ascending
+	// three-key sort over int, date and uuid, a bigint version, an immutable
+	// field and a non-primary-key `default: uuid`. See the fixture's own
+	// header for why each is there.
+	"store_shapes",
 }
 
 // TestGolden_NoOrphanFixtures fails on a testdata/*.yaml that no case runs.

@@ -144,68 +144,11 @@ func declarationSet(s *ir.Schema) map[string][]string {
 	}
 	byPackage[packageHooks] = sorted(hooks)
 
-	// store, as rendered by templates/store_cursor.tmpl (step 7's cursor
-	// codec, spec §7.4): per entity that declares `list`, its fingerprint
-	// constant, its wire and decoded cursor types, and its encoder and
-	// decoder; plus the fixed envelope, encoder and decoder they are built
-	// on.
-	//
-	// The fixed names are appended only when at least one entity lists,
-	// because the file itself is emitted only then (planStoreCursorFiles's
-	// doc comment says why it is not emitted unconditionally the way
-	// model/optional.go is). Predicting them unconditionally would fail
-	// direction 2 of the equality test on a schema that never paginates --
-	// no_list is exactly that fixture.
-	//
-	// The rest of the package -- <Entity>Store and its methods,
-	// <Entity>ListQuery, scan<Entity> -- is still pendingDeclarations', and
-	// so is httpapi in full.
-	var store []string
-	hasUUIDKey, hasTimeKey := false, false
-	for _, e := range s.Entities {
-		if !e.HasList() {
-			continue
-		}
-		for _, k := range e.Sort.Keys {
-			hasUUIDKey = hasUUIDKey || k.Field.Type == ir.FieldTypeUUID
-			hasTimeKey = hasTimeKey || k.Field.Type == ir.FieldTypeTimestamp || k.Field.Type == ir.FieldTypeDate
-		}
-		// Spelled out in full rather than read from cursorIdents: this is
-		// the table the rendered output is compared AGAINST, and a table
-		// that asked the generator for its own names would agree with it
-		// whatever it emitted.
-		g := e.GoName
-		store = append(store,
-			"fingerprint"+g+"Cursor",
-			"keys"+g+"Cursor",
-			"decoded"+g+"Cursor",
-			"encode"+g+"Cursor",
-			"decode"+g+"Cursor",
-		)
-	}
-	if len(store) != 0 {
-		// The fixed names come from cursorFixedNames, the list the structural
-		// collision tests read as well: a name added to the template and not
-		// to that list fails the equality test, and a name added to the
-		// list and not to the template fails it too.
-		store = append(store, cursorFixedNames...)
-		// The strict uuid and time wire types exist only when some listing
-		// entity sorts on one (cursorUUIDName, cursorTimeName), and with
-		// them their two methods each.
-		if hasUUIDKey {
-			store = append(store,
-				cursorUUIDName,
-				cursorUUIDName+".MarshalJSON",
-				cursorUUIDName+".UnmarshalJSON",
-			)
-		}
-		if hasTimeKey {
-			store = append(store,
-				cursorTimeName,
-				cursorTimeName+".MarshalJSON",
-				cursorTimeName+".UnmarshalJSON",
-			)
-		}
+	// store: the cursor codec's declarations (templates/store_cursor.tmpl,
+	// spec §7.4) and each concern's own, as store.go adds them up. Set only
+	// when there is something to compare, as the cursor's rows were: a schema
+	// whose store emits no declaration has no store row to be equal to.
+	if store := storeDeclarations(s); len(store) != 0 {
 		byPackage[packageStore] = sorted(store)
 	}
 
@@ -246,37 +189,15 @@ func pendingDeclarations(s *ir.Schema) map[string][]string {
 	// row this table predicted for model, now that model_entity.tmpl actually
 	// renders them.
 	//
-	// store's remaining rows are the store type itself and its methods. Its
-	// fixed row -- the cursor codec of spec §7.4 -- moved into declarationSet
-	// with issue #28 too, which is why nothing fixed is left here.
-	var store []string
+	// store's rows are the concerns' own (store.go): the cursor codec of
+	// spec §7.4 moved into declarationSet with issue #28, and everything else
+	// is pending until the concern that owns it writes its template.
+	//
 	// httpapi's fixed row: respondError is the one identifier spec §6.7
 	// names outright.
 	httpapi := []string{"respondError"}
 
-	for _, e := range s.Entities {
-		g := e.GoName
-
-		storeType, scan, listQuery := storeTypeIdents(g)
-		store = append(store, storeType, scan)
-		if e.HasList() {
-			store = append(store, listQuery, storeType+".List")
-		}
-		if e.HasGet() {
-			store = append(store, storeType+".Get")
-		}
-		if e.HasCreate() {
-			store = append(store, storeType+".Create")
-		}
-		if e.HasUpdate() {
-			store = append(store, storeType+".Update")
-		}
-		if e.HasDelete() {
-			store = append(store, storeType+".Delete")
-		}
-	}
-
-	byPackage[packageStore] = sorted(store)
+	byPackage[packageStore] = sorted(storePendingDeclarations(s))
 	byPackage[packageHTTPAPI] = sorted(httpapi)
 	return byPackage
 }

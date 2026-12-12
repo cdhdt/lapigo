@@ -1,0 +1,12 @@
+{{- /*
+The create concern's stubs (step 7 plan, task 0): uuid.go and the per-entity
+<entity>_create.go render the header and the package clause and nothing else.
+Task 5 gives them their bodies.
+*/ -}}
+{{- define "store/uuid.go" -}}
+{{template "header" .}}
+{{- end -}}
+
+{{- define "store/entity_create.go" -}}
+{{template "header" .}}
+{{- end -}}

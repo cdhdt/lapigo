@@ -76,6 +76,21 @@ func TestGenerate_FileSet(t *testing.T) {
 		"internal/gen/hooks/article.go",
 		"internal/gen/hooks/user.go",
 		"internal/gen/store/cursor.go",
+		"internal/gen/store/store.go",
+		"internal/gen/store/sql.go",
+		"internal/gen/store/write.go",
+		"internal/gen/store/list.go",
+		"internal/gen/store/uuid.go",
+		"internal/gen/store/article_store.go",
+		"internal/gen/store/article_list.go",
+		"internal/gen/store/article_create.go",
+		"internal/gen/store/article_update.go",
+		"internal/gen/store/article_delete.go",
+		"internal/gen/store/user_store.go",
+		"internal/gen/store/user_list.go",
+		"internal/gen/store/user_create.go",
+		"internal/gen/store/user_update.go",
+		"internal/gen/store/user_delete.go",
 	}
 	got := make([]string, 0, len(files))
 	for path := range files {
