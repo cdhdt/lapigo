@@ -1,0 +1,92 @@
+package store
+
+// This file is not Go source in this repository: it is the core driver
+// TestGeneratedStore_Postgres copies, as core_test.go, into the store package
+// of the `store_times` fixture's generated module, with __MODULE__ replaced by
+// that module's path. It is about one thing: the four shapes of a time column
+// -- timestamp and date, nullable and not -- come back from Get in UTC, in a
+// process whose own zone is not.
+
+import (
+	"context"
+	"reflect"
+	"testing"
+	"time"
+
+	"__MODULE__/internal/gen/model"
+)
+
+const timesReadingID = "77777777-7777-4777-8777-777777777777"
+
+func TestReadingGet_EveryTimeShapeIsUTC(t *testing.T) {
+	requireNonUTCLocal(t)
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO readings (id, taken_at, synced_at, day, closed_on)
+		VALUES ($1, '2026-09-11 12:34:56.789012+02', '2026-01-02 23:30:00-05', '2026-10-01', '2026-10-02')`, timesReadingID); err != nil {
+		t.Fatalf("inserting the reading: %v", err)
+	}
+
+	// The precondition that gives the assertions below their teeth: read
+	// straight through pgx, a timestamptz arrives in the process's own zone.
+	var rawTaken time.Time
+	var rawSynced *time.Time
+	if err := c.QueryRow(ctx, `SELECT taken_at, synced_at FROM readings WHERE id = $1`, timesReadingID).Scan(&rawTaken, &rawSynced); err != nil {
+		t.Fatalf("reading the timestamps directly: %v", err)
+	}
+	if _, offset := rawTaken.Zone(); offset == 0 {
+		t.Fatalf("pgx scanned taken_at as %v, which is already UTC: the test could not tell a store that converts from one that does not", rawTaken)
+	}
+	if rawSynced == nil {
+		t.Fatal("pgx scanned synced_at as NULL")
+	}
+	if _, offset := rawSynced.Zone(); offset == 0 {
+		t.Fatalf("pgx scanned synced_at as %v, which is already UTC: the test could not tell a store that converts from one that does not", *rawSynced)
+	}
+
+	got, err := (&ReadingStore{DB: c}).Get(ctx, mustUUID(t, timesReadingID))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want := &model.Reading{
+		ID:       mustUUID(t, timesReadingID),
+		TakenAt:  time.Date(2026, 9, 11, 10, 34, 56, 789012000, time.UTC),
+		SyncedAt: ptr(time.Date(2026, 1, 3, 4, 30, 0, 0, time.UTC)),
+		Day:      time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC),
+		ClosedOn: ptr(time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC)),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Get returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+	if got.TakenAt.Location() != time.UTC {
+		t.Errorf("TakenAt is in %v, want UTC", got.TakenAt.Location())
+	}
+	if got.SyncedAt == nil || got.SyncedAt.Location() != time.UTC {
+		t.Errorf("SyncedAt is not in UTC: %v", got.SyncedAt)
+	}
+}
+
+// NULL stays NULL: converting a nullable time must not invent a value.
+func TestReadingGet_NullTimesStayNil(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO readings (id, taken_at, day) VALUES ($1, '2026-01-02 03:04:05+00', '2026-01-02')`, timesReadingID); err != nil {
+		t.Fatalf("inserting the reading: %v", err)
+	}
+	got, err := (&ReadingStore{DB: c}).Get(ctx, mustUUID(t, timesReadingID))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want := &model.Reading{
+		ID:      mustUUID(t, timesReadingID),
+		TakenAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		Day:     time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Get returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+}

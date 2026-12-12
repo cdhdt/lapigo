@@ -1,0 +1,206 @@
+package store
+
+// This file is not Go source in this repository: it is the helper driver
+// TestGeneratedStore_Postgres copies, as helpers_test.go, into the store
+// package of a fixture's generated module, with __MODULE__ replaced by that
+// module's path. Every other driver of the fixture builds on it.
+//
+// The drivers are in package store, so they reach what a user's code cannot:
+// the unexported scan functions, the sqlBuilder, the hooks accessor.
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+// The store is meant to run on a pool, a single connection or an open
+// transaction, and imports none of them. These two lines are the compile-time
+// proof for the last two; pgxpool is not used by the drivers because it would
+// add a module the generated tree otherwise never needs.
+var (
+	_ DB = (*pgx.Conn)(nil)
+	_ DB = pgx.Tx(nil)
+)
+
+// testURLVar is where the parent test puts the connection URL, already
+// pointing at the schema it created for this run.
+const testURLVar = "LAPIGO_GEN_TEST_URL"
+
+// testConn opens a connection to the run's database. It fails, never skips,
+// when the URL is missing: the parent guarantees it, and a driver that skipped
+// would let the run report a pass that proved nothing.
+func testConn(t *testing.T) *pgx.Conn {
+	t.Helper()
+
+	url := os.Getenv(testURLVar)
+	if url == "" {
+		t.Fatalf("%s is unset: the parent test must provide it", testURLVar)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close(context.Background()) })
+	return c
+}
+
+// resetTables empties every table of the connection's current schema, so that
+// each test starts from no rows whatever ran before it.
+func resetTables(t *testing.T, c *pgx.Conn) {
+	t.Helper()
+
+	ctx := context.Background()
+	rows, err := c.Query(ctx, `SELECT tablename FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename`)
+	if err != nil {
+		t.Fatalf("listing tables: %v", err)
+	}
+	var quoted []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scanning a table name: %v", err)
+		}
+		quoted = append(quoted, pgx.Identifier{name}.Sanitize())
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("listing tables: %v", err)
+	}
+	if len(quoted) == 0 {
+		t.Fatal("the schema has no table: the fixture's migration was not applied")
+	}
+	if _, err := c.Exec(ctx, "TRUNCATE "+strings.Join(quoted, ", ")+" CASCADE"); err != nil {
+		t.Fatalf("truncating: %v", err)
+	}
+}
+
+// mustUUID parses s as a uuid.
+func mustUUID(t *testing.T, s string) pgtype.UUID {
+	t.Helper()
+
+	var u pgtype.UUID
+	if err := u.Scan(s); err != nil {
+		t.Fatalf("uuid %q: %v", s, err)
+	}
+	return u
+}
+
+// ptr returns a pointer to a copy of v: how a test writes a nullable member of
+// the model in a literal.
+func ptr[T any](v T) *T { return &v }
+
+// asJSON renders v for a failure message. The model carries a json tag on
+// every field, and a struct of pointers prints as addresses otherwise.
+func asJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprintf("<%v>", err)
+	}
+	return string(b)
+}
+
+// requireNonUTCLocal fails unless the process's local zone is one that differs
+// from UTC at the instant the drivers use. The store's promise to hand back
+// UTC is only observable when the driver would otherwise get something else;
+// on a UTC host a store that forgot to convert would pass.
+func requireNonUTCLocal(t *testing.T) {
+	t.Helper()
+
+	_, offset := time.Date(2026, 9, 11, 12, 0, 0, 0, time.Local).Zone()
+	if offset == 0 {
+		t.Fatalf("the local zone is %s, which is UTC at this date: the parent test sets TZ and it did not take effect", time.Local)
+	}
+}
+
+// recordedQuery is one statement a recordingDB saw.
+type recordedQuery struct {
+	SQL  string
+	Args []any
+	// Deadline is the context deadline the statement ran under; the zero time
+	// when it had none.
+	Deadline time.Time
+}
+
+// recordingDB is a DB that remembers every statement run through it, its own
+// and those of the transactions it begins, and passes each on to Inner.
+type recordingDB struct {
+	Inner   DB
+	Queries []recordedQuery
+}
+
+func (r *recordingDB) record(ctx context.Context, sql string, args []any) {
+	d, _ := ctx.Deadline()
+	r.Queries = append(r.Queries, recordedQuery{SQL: sql, Args: args, Deadline: d})
+}
+
+func (r *recordingDB) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := r.Inner.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &recordingTx{Tx: tx, db: r}, nil
+}
+
+func (r *recordingDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	r.record(ctx, sql, args)
+	return r.Inner.Query(ctx, sql, args...)
+}
+
+func (r *recordingDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	r.record(ctx, sql, args)
+	return r.Inner.QueryRow(ctx, sql, args...)
+}
+
+// recordingTx is the pgx.Tx a recordingDB begins: the statements run through
+// it are recorded in the same list, in the order they ran.
+type recordingTx struct {
+	pgx.Tx
+	db *recordingDB
+}
+
+func (x *recordingTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	x.db.record(ctx, sql, args)
+	return x.Tx.Exec(ctx, sql, args...)
+}
+
+func (x *recordingTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	x.db.record(ctx, sql, args)
+	return x.Tx.Query(ctx, sql, args...)
+}
+
+func (x *recordingTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	x.db.record(ctx, sql, args)
+	return x.Tx.QueryRow(ctx, sql, args...)
+}
+
+// failingDB is a DB for the tests that must prove no statement was sent: any
+// call fails the test.
+type failingDB struct{ t *testing.T }
+
+func (f failingDB) Begin(context.Context) (pgx.Tx, error) {
+	f.t.Helper()
+	f.t.Fatalf("Begin was called: a statement reached the database")
+	return nil, nil
+}
+
+func (f failingDB) Query(_ context.Context, sql string, _ ...any) (pgx.Rows, error) {
+	f.t.Helper()
+	f.t.Fatalf("Query was called with %q: a statement reached the database", sql)
+	return nil, nil
+}
+
+func (f failingDB) QueryRow(_ context.Context, sql string, _ ...any) pgx.Row {
+	f.t.Helper()
+	f.t.Fatalf("QueryRow was called with %q: a statement reached the database", sql)
+	return nil
+}

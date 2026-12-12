@@ -1,0 +1,91 @@
+package store
+
+// This file is not Go source in this repository: it is the core driver
+// TestGeneratedStore_Postgres copies, as core_test.go, into the store package
+// of the `store_shapes` fixture's generated module, with __MODULE__ replaced
+// by that module's path. What the `full` fixture's core driver does not reach:
+// a non-nullable date, a bigint version, an enum with a default, and a key
+// read from a table whose default name is not the entity's.
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+	"time"
+
+	"__MODULE__/internal/gen/model"
+)
+
+const (
+	shapesTaskID  = "44444444-4444-4444-8444-444444444444"
+	shapesRef     = "55555555-5555-4555-8555-555555555555"
+	shapesMissing = "66666666-6666-4666-8666-666666666666"
+
+	getTaskSQL = `SELECT "id", "priority", "due_on", "state", "owner", "ref", "note", "rev" FROM "tasks" WHERE "id" = $1`
+)
+
+func TestTaskGet_ReturnsScannedRow(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO tasks (id, priority, due_on, state, owner, ref, note, rev)
+		VALUES ($1, 2, '2026-12-24', 'done', 'ada', $2, 'remember', 9000000000)`, shapesTaskID, shapesRef); err != nil {
+		t.Fatalf("inserting the task: %v", err)
+	}
+
+	got, err := (&TaskStore{DB: c}).Get(ctx, mustUUID(t, shapesTaskID))
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want := &model.Task{
+		ID:       mustUUID(t, shapesTaskID),
+		Priority: 2,
+		DueOn:    time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC),
+		State:    model.TaskStateDone,
+		Owner:    "ada",
+		Ref:      mustUUID(t, shapesRef),
+		Note:     ptr("remember"),
+		Rev:      9000000000,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Get returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+	if got.DueOn.Location() != time.UTC {
+		t.Errorf("DueOn is in %v, want UTC", got.DueOn.Location())
+	}
+}
+
+func TestTaskGet_NotFound(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+
+	_, err := (&TaskStore{DB: c}).Get(context.Background(), mustUUID(t, shapesMissing))
+	if !errors.Is(err, ErrNotFound) || err.Error() != "task get: not found" {
+		t.Errorf("Get error = %v, want %q wrapping ErrNotFound", err, "task get: not found")
+	}
+}
+
+func TestTaskGet_SQLText(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	rec := &recordingDB{Inner: c}
+	id := mustUUID(t, shapesMissing)
+
+	_, _ = (&TaskStore{DB: rec}).Get(context.Background(), id)
+
+	if len(rec.Queries) != 1 {
+		t.Fatalf("Get sent %d statements, want 1: %+v", len(rec.Queries), rec.Queries)
+	}
+	if rec.Queries[0].SQL != getTaskSQL {
+		t.Errorf("Get sent\n%s\nwant\n%s", rec.Queries[0].SQL, getTaskSQL)
+	}
+}
+
+func TestTaskStore_NilDB(t *testing.T) {
+	_, err := (&TaskStore{}).Get(context.Background(), mustUUID(t, shapesTaskID))
+	if err == nil || err.Error() != "task store: nil DB" {
+		t.Errorf("Get error = %v, want %q", err, "task store: nil DB")
+	}
+}
