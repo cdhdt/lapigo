@@ -1,0 +1,4 @@
+entities:
+  validation_error:
+    fields:
+      id: { type: uuid, pk: true }

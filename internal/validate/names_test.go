@@ -1,6 +1,9 @@
 package validate
 
 import (
+	"fmt"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/cdhdt/lapigo/internal/diag"
@@ -146,4 +149,105 @@ func TestValidatePackageNames_KeepsFirstPriorAcrossThreeWayEnumValueCollision(t 
 			t.Errorf("diags[%d] =\n%+v\nwant:\n%+v", i, diags[i], want[i])
 		}
 	}
+}
+
+// TestFixedNames_EveryRegisteredPackageIsChecked fails when a package is
+// registered in fixedPackages but derivedFor has no accessor for it: the
+// table would say a name is reserved and the validator would never look. The
+// registered fixed set is what "reject, never mangle" (spec §5.6) promises
+// to enforce, so a row nothing enforces is a promise nothing keeps.
+func TestFixedNames_EveryRegisteredPackageIsChecked(t *testing.T) {
+	for _, p := range fixedPackages {
+		if _, _, ok := derivedFor(p.name, &ir.Schema{}); !ok {
+			t.Errorf("fixedPackages registers %q but derivedFor has no accessor for it: "+
+				"validateFixedNames would never check it", p.name)
+		}
+	}
+}
+
+// TestFixedNames_EveryFixedEntryIsRejected makes every row of fixedPackages
+// refuse something: for each fixed identifier, an entity whose Go name is it,
+// and for each fixed file, an entity whose file name is that file's.
+// Without it a row could be misspelled (or a case added to derivedFor could
+// compare the wrong field) and every other test would still pass, because
+// they name the fixed values literally rather than reading them from the
+// table.
+func TestFixedNames_EveryFixedEntryIsRejected(t *testing.T) {
+	for _, pkg := range FixedPackageNames() {
+		idents, files := FixedDeclarations(pkg)
+
+		for _, ident := range idents {
+			t.Run(pkg+"/ident/"+ident, func(t *testing.T) {
+				var diags diag.Diagnostics
+				// An entity name that is not a fixed file's, so only the
+				// identifier rule is in play.
+				name := "x_" + ident
+				validateFixedNames(entitySchema(name, ident), "lapigo.yaml", &diags)
+				want := diag.Diagnostics{{
+					Severity:  diag.Error,
+					File:      "lapigo.yaml",
+					Pos:       source.Pos{Line: 2, Column: 3},
+					EndColumn: 3 + len(name),
+					Message: fmt.Sprintf("entity %q produces Go identifier %q, which collides with the fixed declaration %q of the generated %s package",
+						name, ident, ident, pkg),
+					Hint: fmt.Sprintf("rename it so its Go identifier is not one of the %s package's fixed names: %s (spec §5.6)",
+						pkg, strings.Join(idents, ", ")),
+				}}
+				if !reflect.DeepEqual(diags, want) {
+					t.Errorf("diagnostics = %+v, want %+v", diags, want)
+				}
+			})
+		}
+
+		for _, f := range files {
+			name := strings.TrimSuffix(f, ".go")
+			t.Run(pkg+"/file/"+f, func(t *testing.T) {
+				var diags diag.Diagnostics
+				// A GoName that cannot equal a fixed identifier, so only the
+				// file rule is in play.
+				validateFixedNames(entitySchema(name, "X"+name), "lapigo.yaml", &diags)
+				want := diag.Diagnostics{{
+					Severity:  diag.Error,
+					File:      "lapigo.yaml",
+					Pos:       source.Pos{Line: 2, Column: 3},
+					EndColumn: 3 + len(name),
+					Message: fmt.Sprintf("entity %q is written to file %q, which collides with the fixed file %q of the generated %s package",
+						name, f, f, pkg),
+					Hint: fmt.Sprintf("rename it so its file name is not one of the %s package's fixed files: %s (spec §5.6)",
+						pkg, strings.Join(files, ", ")),
+				}}
+				if !reflect.DeepEqual(diags, want) {
+					t.Errorf("diagnostics = %+v, want %+v", diags, want)
+				}
+			})
+		}
+	}
+}
+
+// TestFixedDeclarations_ReturnsACopy pins that a caller cannot edit the
+// table through the slices it is given.
+func TestFixedDeclarations_ReturnsACopy(t *testing.T) {
+	idents, files := FixedDeclarations("model")
+	idents[0], files[0] = "Mutated", "mutated.go"
+
+	gotIdents, gotFiles := FixedDeclarations("model")
+	if !reflect.DeepEqual(gotIdents, []string{"Optional", "ValidationError"}) ||
+		!reflect.DeepEqual(gotFiles, []string{"optional.go", "validate.go"}) {
+		t.Errorf("FixedDeclarations(model) = %q, %q after a caller edited its result; the table must be unaffected", gotIdents, gotFiles)
+	}
+	if i, f := FixedDeclarations("store"); i != nil || f != nil {
+		t.Errorf("FixedDeclarations(store) = %q, %q, want nil, nil: store has no row yet", i, f)
+	}
+}
+
+// entitySchema is a one-entity schema whose entity is written as name, with
+// Go name goName and its name span at line 2, column 3 (the position every
+// fixture in testdata/ gives its first entity).
+func entitySchema(name, goName string) *ir.Schema {
+	start := source.Pos{Line: 2, Column: 3}
+	end := source.Pos{Line: 2, Column: 3 + len(name)}
+	return &ir.Schema{Entities: []*ir.Entity{{
+		Name: name, GoName: goName,
+		NameSpan: source.Span{Start: start, End: end},
+	}}}
 }

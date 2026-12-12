@@ -5,6 +5,7 @@ package model
 import (
 	"encoding/json"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
@@ -16,21 +17,24 @@ import (
 // no field is omitempty -- a NULL column must serialise as null rather than
 // vanish from the object (spec §6.9.2).
 type Article struct {
-	ID        pgtype.UUID      `json:"id"`
-	Title     string           `json:"title"`
-	Body      *string          `json:"body"`
-	Status    ArticleStatus    `json:"status"`
-	Slug      *string          `json:"slug"`
-	Views     int32            `json:"views"`
-	Rank      *int64           `json:"rank"`
-	Score     *float64         `json:"score"`
-	Price     *pgtype.Numeric  `json:"price"`
-	Featured  bool             `json:"featured"`
-	CreatedAt time.Time        `json:"created_at"`
-	DueOn     *time.Time       `json:"due_on"`
-	Metadata  *json.RawMessage `json:"metadata"`
-	AuthorID  *pgtype.UUID     `json:"author_id"`
-	Version   int32            `json:"version"`
+	ID         pgtype.UUID       `json:"id"`
+	Title      string            `json:"title"`
+	Body       *string           `json:"body"`
+	Summary    *string           `json:"summary"`
+	Status     ArticleStatus     `json:"status"`
+	Slug       *string           `json:"slug"`
+	Views      int32             `json:"views"`
+	Rank       *int64            `json:"rank"`
+	Score      *float64          `json:"score"`
+	Price      *pgtype.Numeric   `json:"price"`
+	Featured   bool              `json:"featured"`
+	Lang       string            `json:"lang"`
+	Visibility ArticleVisibility `json:"visibility"`
+	CreatedAt  time.Time         `json:"created_at"`
+	DueOn      *time.Time        `json:"due_on"`
+	Metadata   *json.RawMessage  `json:"metadata"`
+	AuthorID   *pgtype.UUID      `json:"author_id"`
+	Version    int32             `json:"version"`
 }
 
 // ArticleStatus is the generated type of the "status" field.
@@ -42,6 +46,16 @@ const (
 	ArticleStatusDraft      ArticleStatus = "draft"
 	ArticleStatusInProgress ArticleStatus = "in_progress"
 	ArticleStatusPublished  ArticleStatus = "published"
+)
+
+// ArticleVisibility is the generated type of the "visibility" field.
+// Its members are exactly the values the schema declares; the CHECK constraint
+// in the migration is what enforces them in the database.
+type ArticleVisibility string
+
+const (
+	ArticleVisibilityPublic  ArticleVisibility = "public"
+	ArticleVisibilityPrivate ArticleVisibility = "private"
 )
 
 // ArticleCreateInput is the generated request body for Article's create
@@ -56,19 +70,87 @@ const (
 // an inbound key for it -- but a hook may still set it through Optional[T]'s
 // Set/SetNull (spec §6.5, "off the wire, not out of the struct").
 type ArticleCreateInput struct {
-	Title     Optional[string]          `json:"title"`
-	Body      Optional[string]          `json:"body"`
-	Status    Optional[ArticleStatus]   `json:"status"`
-	Slug      Optional[string]          `json:"-"`
-	Views     Optional[int32]           `json:"views"`
-	Rank      Optional[int64]           `json:"rank"`
-	Score     Optional[float64]         `json:"score"`
-	Price     Optional[pgtype.Numeric]  `json:"price"`
-	Featured  Optional[bool]            `json:"featured"`
-	CreatedAt Optional[time.Time]       `json:"-"`
-	DueOn     Optional[time.Time]       `json:"due_on"`
-	Metadata  Optional[json.RawMessage] `json:"metadata"`
-	AuthorID  Optional[pgtype.UUID]     `json:"author_id"`
+	Title      Optional[string]            `json:"title"`
+	Body       Optional[string]            `json:"body"`
+	Summary    Optional[string]            `json:"summary"`
+	Status     Optional[ArticleStatus]     `json:"status"`
+	Slug       Optional[string]            `json:"-"`
+	Views      Optional[int32]             `json:"views"`
+	Rank       Optional[int64]             `json:"rank"`
+	Score      Optional[float64]           `json:"score"`
+	Price      Optional[pgtype.Numeric]    `json:"price"`
+	Featured   Optional[bool]              `json:"featured"`
+	Lang       Optional[string]            `json:"lang"`
+	Visibility Optional[ArticleVisibility] `json:"visibility"`
+	CreatedAt  Optional[time.Time]         `json:"-"`
+	DueOn      Optional[time.Time]         `json:"due_on"`
+	Metadata   Optional[json.RawMessage]   `json:"metadata"`
+	AuthorID   Optional[pgtype.UUID]       `json:"author_id"`
+}
+
+// Validate reports whether in satisfies spec §6.5's "Question 2"
+// (mandatory members), §3.1's `max:` and enum-membership checks, and §6.6's
+// rule that an explicit null is rejected against a member whose column does
+// not accept one. It runs before a transaction is opened (spec §6.5's fixed
+// handler order: decode, Validate, open the transaction, BeforeX), so by the
+// time BeforeCreate runs, every mandatory member is Present() and not
+// IsNull().
+func (in *ArticleCreateInput) Validate() error {
+	fields := map[string]string{}
+
+	if !in.Title.Present() || in.Title.IsNull() {
+		fields["title"] = "required"
+	} else if v, ok := in.Title.Get(); ok {
+		if utf8.RuneCountInString(v) > 200 {
+			fields["title"] = "must be at most 200 characters"
+		}
+	}
+
+	if v, ok := in.Summary.Get(); ok {
+		if utf8.RuneCountInString(v) > 280 {
+			fields["summary"] = "must be at most 280 characters"
+		}
+	}
+
+	if !in.Status.Present() || in.Status.IsNull() {
+		fields["status"] = "required"
+	} else if v, ok := in.Status.Get(); ok {
+		switch v {
+		case ArticleStatusDraft, ArticleStatusInProgress, ArticleStatusPublished:
+		default:
+			fields["status"] = "must be one of: draft, in_progress, published"
+		}
+	}
+
+	if !in.Views.Present() || in.Views.IsNull() {
+		fields["views"] = "required"
+	}
+
+	if !in.Featured.Present() || in.Featured.IsNull() {
+		fields["featured"] = "required"
+	}
+
+	if in.Lang.IsNull() {
+		fields["lang"] = "must not be null"
+	} else if v, ok := in.Lang.Get(); ok {
+		if utf8.RuneCountInString(v) > 8 {
+			fields["lang"] = "must be at most 8 characters"
+		}
+	}
+
+	if in.Visibility.IsNull() {
+		fields["visibility"] = "must not be null"
+	} else if v, ok := in.Visibility.Get(); ok {
+		switch v {
+		case ArticleVisibilityPublic, ArticleVisibilityPrivate:
+		default:
+			fields["visibility"] = "must be one of: public, private"
+		}
+	}
+	if len(fields) != 0 {
+		return &ValidationError{Fields: fields}
+	}
+	return nil
 }
 
 // ArticleUpdateInput is the generated request body for Article's update
@@ -76,17 +158,84 @@ type ArticleCreateInput struct {
 // what distinguishes that from an explicit null, which PATCH semantics
 // require and a pointer cannot express (spec §6.5, §13).
 type ArticleUpdateInput struct {
-	Title     Optional[string]          `json:"title"`
-	Body      Optional[string]          `json:"body"`
-	Status    Optional[ArticleStatus]   `json:"status"`
-	Slug      Optional[string]          `json:"-"`
-	Views     Optional[int32]           `json:"views"`
-	Rank      Optional[int64]           `json:"rank"`
-	Score     Optional[float64]         `json:"score"`
-	Price     Optional[pgtype.Numeric]  `json:"price"`
-	Featured  Optional[bool]            `json:"featured"`
-	CreatedAt Optional[time.Time]       `json:"-"`
-	DueOn     Optional[time.Time]       `json:"due_on"`
-	Metadata  Optional[json.RawMessage] `json:"metadata"`
-	AuthorID  Optional[pgtype.UUID]     `json:"author_id"`
+	Title      Optional[string]            `json:"title"`
+	Body       Optional[string]            `json:"body"`
+	Summary    Optional[string]            `json:"summary"`
+	Status     Optional[ArticleStatus]     `json:"status"`
+	Slug       Optional[string]            `json:"-"`
+	Views      Optional[int32]             `json:"views"`
+	Rank       Optional[int64]             `json:"rank"`
+	Score      Optional[float64]           `json:"score"`
+	Price      Optional[pgtype.Numeric]    `json:"price"`
+	Featured   Optional[bool]              `json:"featured"`
+	Lang       Optional[string]            `json:"lang"`
+	Visibility Optional[ArticleVisibility] `json:"visibility"`
+	CreatedAt  Optional[time.Time]         `json:"-"`
+	DueOn      Optional[time.Time]         `json:"due_on"`
+	Metadata   Optional[json.RawMessage]   `json:"metadata"`
+	AuthorID   Optional[pgtype.UUID]       `json:"author_id"`
+}
+
+// Validate reports whether in satisfies spec §6.5's "Question 2"
+// (mandatory members), §3.1's `max:` and enum-membership checks, and §6.6's
+// rule that an explicit null is rejected against a member whose column does
+// not accept one. An absent member means "unchanged" (spec §6.6) and is
+// never an error here, mandatory or not; only an explicit null against a
+// mandatory member, or against one whose column is NOT NULL, is rejected.
+func (in *ArticleUpdateInput) Validate() error {
+	fields := map[string]string{}
+
+	if in.Title.IsNull() {
+		fields["title"] = "required"
+	} else if v, ok := in.Title.Get(); ok {
+		if utf8.RuneCountInString(v) > 200 {
+			fields["title"] = "must be at most 200 characters"
+		}
+	}
+
+	if v, ok := in.Summary.Get(); ok {
+		if utf8.RuneCountInString(v) > 280 {
+			fields["summary"] = "must be at most 280 characters"
+		}
+	}
+
+	if in.Status.IsNull() {
+		fields["status"] = "required"
+	} else if v, ok := in.Status.Get(); ok {
+		switch v {
+		case ArticleStatusDraft, ArticleStatusInProgress, ArticleStatusPublished:
+		default:
+			fields["status"] = "must be one of: draft, in_progress, published"
+		}
+	}
+
+	if in.Views.IsNull() {
+		fields["views"] = "required"
+	}
+
+	if in.Featured.IsNull() {
+		fields["featured"] = "required"
+	}
+
+	if in.Lang.IsNull() {
+		fields["lang"] = "must not be null"
+	} else if v, ok := in.Lang.Get(); ok {
+		if utf8.RuneCountInString(v) > 8 {
+			fields["lang"] = "must be at most 8 characters"
+		}
+	}
+
+	if in.Visibility.IsNull() {
+		fields["visibility"] = "must not be null"
+	} else if v, ok := in.Visibility.Get(); ok {
+		switch v {
+		case ArticleVisibilityPublic, ArticleVisibilityPrivate:
+		default:
+			fields["visibility"] = "must be one of: public, private"
+		}
+	}
+	if len(fields) != 0 {
+		return &ValidationError{Fields: fields}
+	}
+	return nil
 }
