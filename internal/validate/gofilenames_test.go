@@ -121,7 +121,8 @@ func TestValidateEntityFileNames_ThreeWayCaseCollisionKeepsFirstPrior(t *testing
 // entity.
 //
 // That root is the toolchain linked into this test binary, verified to be it
-// (its VERSION is runtime.Version()), which is also the go/build that
+// (its VERSION is runtime.Version() minus the GOEXPERIMENT suffix a build with
+// experiments carries), which is also the go/build that
 // TestGoToolchainFileIssue_AgreesWithGoBuild consults: the two tests therefore
 // speak of one toolchain. Neither the `go` found on PATH nor a bare
 // build.Default.GOROOT is that toolchain in every setup: a test binary run

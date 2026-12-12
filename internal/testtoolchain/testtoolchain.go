@@ -17,8 +17,11 @@
 //     unless GOROOT is set.
 //
 // Root therefore does not trust a root it was handed: it requires the first
-// line of $root/VERSION to equal runtime.Version(), the release that was
-// compiled into the binary, and fails when it does not.
+// line of $root/VERSION to equal the release compiled into the binary, and
+// fails when it does not. That release is runtime.Version() without the
+// GOEXPERIMENT suffix the linker appends to it ("go1.26.11-X:jsonv2"), which
+// $root/VERSION never carries: a toolchain is the same toolchain whatever
+// experiments a build turned on.
 package testtoolchain
 
 import (
@@ -38,8 +41,9 @@ import (
 // test binary, verified against runtime.Version(). It starts from
 // build.Default.GOROOT and, when that is empty (a -trimpath build), asks the
 // `go` on PATH for `go env GOROOT`; either way the root must be the release
-// the binary was compiled by, or Root returns an error rather than a root that
-// would make the test speak of another toolchain.
+// the binary was compiled by (runtime.Version() without its GOEXPERIMENT
+// suffix), or Root returns an error rather than a root that would make the
+// test speak of another toolchain.
 func Root() (string, error) {
 	return resolve(build.Default.GOROOT, runtime.Version(), goEnvGOROOT)
 }
@@ -67,8 +71,10 @@ func Go() (string, error) {
 }
 
 // resolve is Root with its three inputs given: the root the binary reports,
-// the release compiled into it, and how to ask `go env GOROOT`.
+// the runtime.Version() compiled into it (suffix included, as the linker wrote
+// it), and how to ask `go env GOROOT`.
 func resolve(buildRoot, version string, goEnv func() (string, error)) (string, error) {
+	want := release(version)
 	root := buildRoot
 	if root == "" {
 		var err error
@@ -82,19 +88,35 @@ func resolve(buildRoot, version string, goEnv func() (string, error)) (string, e
 	}
 	data, err := os.ReadFile(filepath.Join(root, "VERSION"))
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", fmt.Errorf("the toolchain at %q has no VERSION file, so it cannot be told to be %s which built this test binary", root, version)
+		return "", fmt.Errorf("the toolchain at %q has no VERSION file, so it cannot be told to be %s which built this test binary", root, want)
 	}
 	if err != nil {
 		return "", fmt.Errorf("the toolchain at %q: %w", root, err)
 	}
-	if got := versionLine(data); got != version {
-		return "", fmt.Errorf("the toolchain at %q is %s, not %s which built this test binary (GOROOT set to another tree?)", root, got, version)
+	if got := versionLine(data); got != want {
+		return "", fmt.Errorf("the toolchain at %q is %s, not %s which built this test binary (GOROOT set to another tree?)", root, got, want)
 	}
 	return root, nil
 }
 
+// release is what a toolchain's VERSION file says of the version that
+// runtime.Version() reports: the same string without the " X:<experiments>"
+// suffix cmd/link appends when GOEXPERIMENT turns on a non-default experiment.
+// The separator is a hyphen ("go1.26.11-X:jsonv2"), or a space when the
+// release already holds a hyphen ("go1.27-devel_abc X:jsonv2", go.dev/issue/75953).
+func release(version string) string {
+	cut := len(version)
+	for _, sep := range []string{"-X:", " X:"} {
+		if i := strings.Index(version, sep); i >= 0 && i < cut {
+			cut = i
+		}
+	}
+	return version[:cut]
+}
+
 // versionLine is the first line of a VERSION file ("go1.26.11"), the one
-// runtime.Version() is compared to; the file's second line is a build time.
+// release(runtime.Version()) is compared to; the file's second line is a build
+// time.
 func versionLine(data []byte) string {
 	line, _, _ := bytes.Cut(data, []byte("\n"))
 	return strings.TrimSpace(string(line))

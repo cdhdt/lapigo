@@ -49,6 +49,7 @@ func TestResolve(t *testing.T) {
 
 	cases := []struct {
 		name      string
+		version   string // runtime.Version() of the test binary; "go1.26.11" when empty
 		buildRoot string
 		goEnv     func() (string, error)
 		want      string
@@ -96,10 +97,53 @@ func TestResolve(t *testing.T) {
 			goEnv:     goEnvReturns(""),
 			wantErr:   `build.Default.GOROOT is empty (a binary built with -trimpath records no GOROOT) and "go env GOROOT" answered nothing`,
 		},
+		{
+			// GOEXPERIMENT=jsonv2 go test: the linker appends "-X:jsonv2" to
+			// runtime.Version(), which VERSION never carries.
+			name:      "a binary built with a GOEXPERIMENT is the toolchain whose release is its version without the suffix",
+			version:   "go1.26.11-X:jsonv2",
+			buildRoot: good,
+			goEnv:     goEnvMustNotRun(t),
+			want:      good,
+		},
+		{
+			// The linker's separator is a space when the release already holds
+			// a hyphen (go.dev/issue/75953).
+			name:      "the suffix after a space is cut as well",
+			version:   "go1.26.11 X:jsonv2,nogreenteagc",
+			buildRoot: good,
+			goEnv:     goEnvMustNotRun(t),
+			want:      good,
+		},
+		{
+			name:      "a GOEXPERIMENT does not excuse a root of another release, and the error names the release only",
+			version:   "go1.26.11-X:jsonv2",
+			buildRoot: other,
+			goEnv:     goEnvMustNotRun(t),
+			wantErr:   fmt.Sprintf("the toolchain at %q is go1.27.4, not go1.26.11 which built this test binary (GOROOT set to another tree?)", other),
+		},
+		{
+			name:      "a suffixed binary with an empty root finds the toolchain through go env",
+			version:   "go1.26.11-X:jsonv2",
+			buildRoot: "",
+			goEnv:     goEnvReturns(good),
+			want:      good,
+		},
+		{
+			name:      "a root with no VERSION file is refused with the release of a suffixed binary",
+			version:   "go1.26.11-X:jsonv2",
+			buildRoot: bare,
+			goEnv:     goEnvMustNotRun(t),
+			wantErr:   fmt.Sprintf("the toolchain at %q has no VERSION file, so it cannot be told to be go1.26.11 which built this test binary", bare),
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := resolve(c.buildRoot, "go1.26.11", c.goEnv)
+			version := c.version
+			if version == "" {
+				version = "go1.26.11"
+			}
+			got, err := resolve(c.buildRoot, version, c.goEnv)
 			if c.wantErr != "" {
 				if err == nil {
 					t.Fatalf("resolve = %q, want the error %q", got, c.wantErr)
@@ -134,6 +178,27 @@ func TestVersionLine(t *testing.T) {
 	}
 }
 
+// TestRelease pins how the release is read out of runtime.Version(): the
+// linker appends the non-default GOEXPERIMENTs to it, with a hyphen, or with a
+// space when the release already holds a hyphen (cmd/link/internal/ld/main.go),
+// and nothing else is cut.
+func TestRelease(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"go1.26.11", "go1.26.11"},
+		{"go1.26.11-X:jsonv2", "go1.26.11"},
+		{"go1.26.11-X:jsonv2,nogreenteagc", "go1.26.11"},
+		{"go1.27rc1", "go1.27rc1"},
+		{"go1.27-devel_abc123 X:jsonv2", "go1.27-devel_abc123"},
+		{"go1.27-devel_abc123", "go1.27-devel_abc123"},
+		{"devel go1.27-abc123 Mon Dec 1 10:00:00 2026 +0000", "devel go1.27-abc123 Mon Dec 1 10:00:00 2026 +0000"},
+		{"", ""},
+	} {
+		if got := release(c.in); got != c.want {
+			t.Errorf("release(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
 // TestGo_AnswersForTheToolchainLinkedIntoThisBinary asks the go command Go
 // returns what release it is, and requires the answer to be the release this
 // test binary was compiled by. That is the property the helper exists for, and
@@ -149,8 +214,8 @@ func TestGo_AnswersForTheToolchainLinkedIntoThisBinary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%s env GOVERSION: %v", goCmd, err)
 	}
-	if got := strings.TrimSpace(string(out)); got != runtime.Version() {
-		t.Errorf("%s env GOVERSION = %q, want %q (the release that compiled this test)", goCmd, got, runtime.Version())
+	if got, want := strings.TrimSpace(string(out)), release(runtime.Version()); got != want {
+		t.Errorf("%s env GOVERSION = %q, want %q (the release that compiled this test)", goCmd, got, want)
 	}
 }
 
@@ -159,6 +224,9 @@ func TestGo_AnswersForTheToolchainLinkedIntoThisBinary(t *testing.T) {
 func TestProbe(t *testing.T) {
 	if os.Getenv("LAPIGO_TESTTOOLCHAIN_PROBE") == "" {
 		t.Skip("run by TestRoot_InBinariesBuiltAndRunDifferently")
+	}
+	if os.Getenv("LAPIGO_TESTTOOLCHAIN_PROBE") == "version" {
+		fmt.Printf("PROBE version: %s\n", runtime.Version())
 	}
 	root, err := Root()
 	if err != nil {
@@ -192,12 +260,12 @@ func TestRoot_InBinariesBuiltAndRunDifferently(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	compile := func(t *testing.T, flags ...string) string {
+	compile := func(t *testing.T, env []string, flags ...string) string {
 		t.Helper()
 		bin := filepath.Join(t.TempDir(), "probe.test")
 		args := append([]string{"test", "-c", "-o", bin}, flags...)
 		cmd := exec.Command(goCmd, append(args, ".")...)
-		cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local", "GOFLAGS=")
+		cmd.Env = append(append(os.Environ(), "GOTOOLCHAIN=local", "GOFLAGS="), env...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("go %v: %v\n%s", args, err, out)
 		}
@@ -235,7 +303,7 @@ func TestRoot_InBinariesBuiltAndRunDifferently(t *testing.T) {
 	}
 
 	t.Run("trimpath", func(t *testing.T) {
-		got := probe(t, compile(t, "-trimpath"), "")
+		got := probe(t, compile(t, nil, "-trimpath"), "")
 		want := []string{"PROBE root: " + root, "PROBE go: " + filepath.Join(root, "bin", "go")}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("probe = %q, want %q", got, want)
@@ -249,16 +317,41 @@ func TestRoot_InBinariesBuiltAndRunDifferently(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(shims, "go"), []byte("#!/bin/sh\necho go version go0.0.1 shim/none\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		got := probe(t, compile(t), shims)
+		got := probe(t, compile(t, nil), shims)
 		want := []string{"PROBE root: " + root, "PROBE go: " + filepath.Join(root, "bin", "go")}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("probe = %q, want %q", got, want)
 		}
 	})
+	t.Run("a GOEXPERIMENT suffixes the version of the binary", func(t *testing.T) {
+		// A test binary built with a non-default experiment reports
+		// "go1.26.11-X:jsonv2" for itself while the toolchain's VERSION file
+		// says "go1.26.11": the toolchain that built it must still be
+		// recognised as that toolchain. Which setting of jsonv2 is the
+		// non-default one depends on the release (off in Go 1.26, on in Go
+		// 1.27), so both are built and the one the linker suffixes is the case.
+		suffixed := 0
+		for _, setting := range []string{"jsonv2", "nojsonv2"} {
+			got := probe(t, compile(t, []string{"GOEXPERIMENT=" + setting}), "", "LAPIGO_TESTTOOLCHAIN_PROBE=version")
+			if len(got) == 0 || !strings.HasPrefix(got[0], "PROBE version: ") {
+				t.Fatalf("GOEXPERIMENT=%s: no version line in %q", setting, got)
+			}
+			if strings.Contains(got[0], "X:") {
+				suffixed++
+			}
+			want := []string{"PROBE root: " + root, "PROBE go: " + filepath.Join(root, "bin", "go")}
+			if !reflect.DeepEqual(got[1:], want) {
+				t.Errorf("GOEXPERIMENT=%s (%s): probe = %q, want %q", setting, got[0], got[1:], want)
+			}
+		}
+		if suffixed != 1 {
+			t.Fatalf("%d of the two binaries reported a GOEXPERIMENT suffix, want exactly 1: this case guards nothing otherwise", suffixed)
+		}
+	})
 	t.Run("GOROOT names another tree", func(t *testing.T) {
 		other := tree(t, "go0.0.1")
-		got := probe(t, compile(t), "", "GOROOT="+other)
-		want := []string{fmt.Sprintf("PROBE error: the toolchain at %q is go0.0.1, not %s which built this test binary (GOROOT set to another tree?)", other, runtime.Version())}
+		got := probe(t, compile(t, nil), "", "GOROOT="+other)
+		want := []string{fmt.Sprintf("PROBE error: the toolchain at %q is go0.0.1, not %s which built this test binary (GOROOT set to another tree?)", other, release(runtime.Version()))}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("probe = %q, want %q", got, want)
 		}
