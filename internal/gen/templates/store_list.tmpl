@@ -1,0 +1,12 @@
+{{- /*
+The list concern's stubs (step 7 plan, task 0): list.go and the per-entity
+<entity>_list.go render the header and the package clause and nothing else.
+Task 4 gives them their bodies.
+*/ -}}
+{{- define "store/list.go" -}}
+{{template "header" .}}
+{{- end -}}
+
+{{- define "store/entity_list.go" -}}
+{{template "header" .}}
+{{- end -}}

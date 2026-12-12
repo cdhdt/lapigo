@@ -1,0 +1,20 @@
+{{- /*
+The core concern's stubs (step 7 plan, task 0): store.go, sql.go, write.go and
+the per-entity <entity>_store.go render the header and the package clause and
+nothing else. Task 1 gives them their bodies.
+*/ -}}
+{{- define "store/store.go" -}}
+{{template "header" .}}
+{{- end -}}
+
+{{- define "store/sql.go" -}}
+{{template "header" .}}
+{{- end -}}
+
+{{- define "store/write.go" -}}
+{{template "header" .}}
+{{- end -}}
+
+{{- define "store/entity_store.go" -}}
+{{template "header" .}}
+{{- end -}}

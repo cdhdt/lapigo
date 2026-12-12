@@ -94,6 +94,34 @@ func TestPlan_Full(t *testing.T) {
 			Template: "store/cursor.go",
 		},
 	}
+	// The rest of the store package: stubs for now, at their final paths. A
+	// file's import set is its concern's to state (wantStoreImports), so
+	// filling a template in edits that concern's test file and not this one.
+	for _, sf := range []struct{ file, template string }{
+		{"store.go", "store/store.go"},
+		{"sql.go", "store/sql.go"},
+		{"write.go", "store/write.go"},
+		{"list.go", "store/list.go"},
+		{"uuid.go", "store/uuid.go"},
+		{"article_store.go", "store/entity_store.go"},
+		{"article_list.go", "store/entity_list.go"},
+		{"article_create.go", "store/entity_create.go"},
+		{"article_update.go", "store/entity_update.go"},
+		{"article_delete.go", "store/entity_delete.go"},
+		{"user_store.go", "store/entity_store.go"},
+		{"user_list.go", "store/entity_list.go"},
+		{"user_create.go", "store/entity_create.go"},
+		{"user_update.go", "store/entity_update.go"},
+		{"user_delete.go", "store/entity_delete.go"},
+	} {
+		path := "internal/gen/store/" + sf.file
+		want = append(want, OutputFile{
+			Path:     path,
+			Package:  "store",
+			Imports:  wantStoreImports(t, path, testModulePath),
+			Template: sf.template,
+		})
+	}
 
 	if len(files) != len(want) {
 		t.Fatalf("plan returned %d files, want %d (%v): %v", len(files), len(want), want, files)
@@ -139,6 +167,21 @@ func TestPlan_OrderFollowsTheSortedEntities(t *testing.T) {
 		"internal/gen/hooks/article.go",
 		"internal/gen/hooks/user.go",
 		"internal/gen/store/cursor.go",
+		"internal/gen/store/store.go",
+		"internal/gen/store/sql.go",
+		"internal/gen/store/write.go",
+		"internal/gen/store/list.go",
+		"internal/gen/store/uuid.go",
+		"internal/gen/store/article_store.go",
+		"internal/gen/store/article_list.go",
+		"internal/gen/store/article_create.go",
+		"internal/gen/store/article_update.go",
+		"internal/gen/store/article_delete.go",
+		"internal/gen/store/user_store.go",
+		"internal/gen/store/user_list.go",
+		"internal/gen/store/user_create.go",
+		"internal/gen/store/user_update.go",
+		"internal/gen/store/user_delete.go",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("plan order = %v, want %v", got, want)

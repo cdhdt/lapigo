@@ -114,7 +114,7 @@ func plan(s *ir.Schema, modulePath string) ([]OutputFile, error) {
 	// store last, after the packages it imports: the plan's order is the
 	// order the generated tree reads in, and model comes before the hooks
 	// that name its types and the store that fills them (spec §6.1).
-	storeFiles, err := planStoreCursorFiles(s, modulePath)
+	storeFiles, err := planStoreFiles(s, modulePath)
 	if err != nil {
 		return nil, err
 	}
