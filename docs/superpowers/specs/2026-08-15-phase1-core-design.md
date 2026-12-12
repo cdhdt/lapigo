@@ -989,13 +989,58 @@ may land on; an identifier is). The table of fixed names lives in
 `internal/validate` and is linked to the templates the same way the rest of
 §5.6 is: `internal/gen` renders the schema with **no entities**, which by
 construction produces exactly the fixed set, and asserts the table equals it
-in both directions. `model` is the only package with a row so far; `httpapi`
-adds its own with the commit that gives it fixed declarations, and `hooks`'
-(`Error`, `NewValidationError`, `error.go`) is on an explicit inventory until
-then, so a package cannot become fixed and be forgotten. `store` has fixed
+in both directions. `model` and `hooks` have a row; `httpapi` adds its own with
+the commit that gives it fixed declarations, and a package that renders fixed
+content before its row exists is on an explicit inventory, so a package cannot
+become fixed and be forgotten. `hooks`' row is `Error`, `NewValidationError` and
+`error.go`: no schema-derived hooks identifier can equal the first two (every
+one ends in `Hooks`, a premise a test pins), but an entity `error` **with a write
+operation** is written to `hooks/error.go`, and the validator rejects it; one
+without a write operation has no file in `hooks` and is legal. `store` has fixed
 names but no row: its cursor codec is emitted only when some entity declares
 `list`, so the empty schema does not render it, and the next paragraph says why
 no schema-derived name can collide with it.
+
+**Names compared within a package are the ones the templates emit, under the
+templates' own conditions.** The `model` comparison covers, beside the entity,
+its enum types and constants, `<E>CreateInput` when the entity has `create` and
+`<E>UpdateInput` when it has `update`: entity `article` and an entity
+`article_create_input`, or an enum field `create` with a value `input` on
+`article`, are one identifier, and the validator rejects them (issue #75). The
+`hooks` comparison is its own namespace, `<E>Hooks` and `Noop<E>Hooks` for every
+entity with at least one of create, update and delete (`ir.Entity.HasWrite`, the
+predicate the generator reads as well): `Noop` + `Article` + `Hooks` is also
+`NoopArticle` + `Hooks`, so `article` and `noop_article` collide there while
+passing every `model` comparison (issue #70). Two declarations built on the same
+entity Go name are not reported again: that pair is the entity collision, already
+reported once. `internal/gen`'s `TestDerivedNames_EqualWhatTheTemplatesRender`
+renders the fixture matrix and asserts, in both directions, that the identifiers
+and files `internal/validate` derives equal the rendered ones.
+
+**A per-entity file name must be one the Go toolchain builds, and must not
+differ from another's only in case.** `model` and `hooks` write `<entity>.go`.
+The toolchain gives three kinds of name a meaning: a name ending in `_test` is a
+test file, left out of the build; a name ending in a GOOS or GOARCH word
+(`event_linux`, `job_amd64`, `report_windows_arm64`) is restricted to that
+platform; a name beginning with `_` is skipped. Each silently removes the
+entity's declarations from the build, and the error appears in the packages that
+use them (`undefined: model.LoadTest`). The validator rejects such an entity at
+its name, the more conservative of rejecting and renaming the file, which would
+make the output path a function of a platform list Go extends (issue #73). The
+rule is go/build's, order and quirks included (everything before the name's
+first underscore is ignored, so `windows_arm64` is constrained by its
+architecture alone; a platform word that is the whole name, with no underscore,
+is just a name), and the words are `internal/syslist`'s `KnownOS` and
+`KnownArch`, which a test parses out of the GOROOT it runs on and requires equal
+to the validator's list in both directions; a second test asks `go/build`
+itself, on a corpus of file names, which it builds. An entity whose Go name
+begins with a digit is not also reported for its file (it is rejected already).
+Two entities whose files differ only in case (`abc`, `aBc`) are rejected too,
+which `go build` refuses on every filesystem; `model` carries every entity's
+file, and a pair that collides in `hooks` or `store` collides in `model`, so the
+comparison is made once, on `model`'s (a test pins that `hooks`' files are a
+subset of `model`'s). `store` names its per-entity files `<entity>_<concern>.go`
+and is out of the toolchain-name rules by construction.
 
 **`store`'s derived cursor names collide with nothing, by construction rather
 than by check.** The validator compares entities and enums, and it cannot see
@@ -2300,3 +2345,4 @@ A change here is a change to the contract — record it, do not make it silently
 | 2026-12-12 | §5.6 | The validator rejects every entity, field and `belongsTo` whose Go name begins with a digit, at the name's own span. The rule is stated on the identifier the generator **emits**, so an enum value is not rejected for starting with a digit (`1x` on `article.status` is the constant `ArticleStatus1x`); an enum type or constant built on a name already reported is not reported again, and a name rejected for this reason is left out of the collision comparison | Issue #78: §5.6 listed "leading digits" and nothing enforced it. Measured with `parse.Parse`, `validate.Validate` and `Generate`: entity `_1x`, a field `_1x`, a `belongsTo` `_1x` and an enum field `_1x` all validated clean and failed with `rendered output is not valid Go` (`internal/gen/model/_1x.go:15:6: expected 'IDENT', found 1`; `1x A1x` as a struct field), because the grammar admits a leading underscore and the Go name drops it. The issue also names enum values, and the same measurement says otherwise: a schema with values `1x`, `2-3` generates without error, since a constant is `EnumGoType + GoName`. Rejecting them would refuse values like `2fa` and `4k` that compile, so the rule is held to the issue's own criterion, the computed identifier, which reaches a value only behind a type name that already begins with a digit (a hand-built IR in `leadingdigit_test.go`; no schema built by `parse` gets there). One name is reported once: a `belongsTo` is a field and a relation on one span, and entity `_1x` with an enum would otherwise yield an entity, an enum type and a constant diagnostic for one name to rename. Excluding the name from the collision comparison follows 2026-09-09's second finding on PR #39: `_1x` and `__1x` both give `1x`, and each already has its diagnostic. |
 | 2026-12-12 | §3.1.1 | `default: now` and `default: uuid` are keywords only when written bare: quoted, in either style, they are the literal text `now` / `uuid`. A `default:` that is a YAML null (`~`, `null`, `Null`, `NULL`, or empty), a block scalar (`\|`, `>-`), a tag (`!!str`), an anchor or an alias is refused by the parser with a diagnostic on the value, not interpreted. Any other string is read as its decoded value. | Issue #84, measured against the parser at `26d4f67`: `buildDefault` read the source token, so `default: \|` on `{type: string, max: 3}` stored the literal `\|` (Postgres accepts it) and `default: !!str abcd` stored `!!str`; and `default: 'now'` / `"uuid"` were the keywords, so an enum with a member `now` could not default to it. The conservative choice: a block scalar's value depends on chomping, folding and indentation rules, and a tag on a type assertion, neither of which a one-line default needs; a quoted string already carries the text. A YAML null was added after review: read as written it stored the text `~` or `null` (`default: ~` on a `text`, `default: null` on a `string`) in every row that left the field out, and the first wording of this row and of §3.1.1 ("read as written") would have recorded that as the contract; the predating behaviour is reversed here, not kept. Pinned by `internal/parse/testdata/default_*.diag` and `default_literals_test.go` (`TestBuildDefault_RejectedForms`: one row per refused form, alias and the five null spellings included). |
 | 2026-12-12 | §3.3 | When the `[-<pk>]` the parser synthesizes (2026-08-19) has a type that may not be a sort key (`decimal`, `float`, `json`), the validator reports it **at the primary key's own declaration** (`primary key "id" has type "float", which may not be a sort key`), with a hint naming the real fixes: a sortable key type, an explicit `sort:` ending in another unique field, or no `list` endpoint. It is **not reported at all when the entity has no `list` endpoint**: nothing is paginated, so no cursor is built from the key. The conservative side was chosen where two were open: an unusable key is still rejected whenever `list` could page by it, and a `sort:` the author wrote is still rejected where it was written even without `list` (unchanged) — nothing newly accepted that a `list` could page by. | Issue #85, measured on the merged validator: `id: {type: float, pk: true}` with no `sort:` produced `lapigo.yaml: sort key "id" has type "float", which may not be a sort key` — no line, no caret — with the hint "remove `id` from `sort`", though the author wrote no `sort:`; the same diagnostic fired for `endpoints: [get, update, delete]`, where nothing is paginated. Fixtures `pk_{float,decimal,json}_default_sort` (rejected, positioned), `pk_{float,decimal,json}_no_list_ok` (accepted), `pk_float_explicit_sort_ok`, `pk_float_explicit_sort_no_list` (a written `sort: [-id]` still rejected at its own span) pin it. |
+| 2026-12-12 | §5.6 | Name collisions the validator did not compare are rejected, each at the entity or value that causes it. (a) The `model` namespace includes `<E>CreateInput` (when the entity declares `create`) and `<E>UpdateInput` (`update`), so `article` with `article_create_input`, or with an enum field `create` valued `input`, is rejected; two declarations built on one entity Go name are not reported twice. (b) `hooks` gets a row in the fixed-name table (`Error`, `NewValidationError`, `error.go`) and its own derived namespace, `<E>Hooks` and `Noop<E>Hooks` for every entity with a write operation (`ir.Entity.HasWrite`), so `article` with `noop_article` and an entity `error` with a write operation are rejected; `hooks` leaves the inventory of packages not yet checked. (c) Per-entity file names are compared case-insensitively (`abc` with `aBc`), and an entity whose file `<name>.go` the Go toolchain does not build as an ordinary source file is rejected: a name ending in `_test`, in a GOOS or GOARCH word (`_windows_arm64` included) or beginning with `_`; the platform words are the toolchain's `KnownOS`/`KnownArch`, linked by a test that parses them from the GOROOT in use. The decision taken where two were open: **reject, not rename** the files (the issue offered both), and reject the leading underscore as well, which neither issue named and which is the same silent loss. An entity already rejected for a leading digit is not reported for its file. | Issues #70, #73, #75, each reproduced with `go build` on the output of `Generate` for a schema that validated with zero diagnostics (`TestRejectedNames_AreRealBuildFailures`): `ArticleCreateInput redeclared in this block` (entity and enum-constant cases), `NoopArticleHooks redeclared in this block`, `case-insensitive file name collision: "aBc.go" and "abc.go"` (model, hooks and store), `undefined: model.LoadTest` for `load_test`, `undefined: model.EventPlan9` for `event_plan9` and `undefined: model.JobS390x` for `job_s390x` (files constrained to another platform), `undefined: model.Hidden` for `_hidden`, and `gen: two output files claim the path "internal/gen/hooks/error.go"` for `error`. Renaming was not chosen because the path of a generated file would then depend on a platform list that Go extends (§5.6's "reject, never mangle" argument). Fixtures `input_type_*`, `hooks_*`, `file_name_*` (rejected, exact diagnostics) and their `_ok` counterparts pin the rules; `name_near_misses` in `internal/gen` compiles the legal neighbours. |
