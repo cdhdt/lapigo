@@ -1,0 +1,4 @@
+lapigo.yaml:7:18: field `count` `default` must not be a block scalar
+   7 |         default: >-
+     |                  ^^
+   write the text as a quoted scalar, using \n for a line break, e.g. `default: "first line\nsecond line"`

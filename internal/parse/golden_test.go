@@ -103,6 +103,17 @@ var goldenCases = []string{
 	// checkUnfillableFields runs (see its own doc comment). Without this
 	// fixture that claim is only a comment, not a checked fact.
 	"readonly_required_no_default_belongs_to",
+
+	// The default_* fixtures are issue #84: buildDefault used to read the
+	// source token of a `default:` value instead of the value, so a block
+	// scalar became the literal `|` / `>-` (which Postgres accepts for a
+	// varchar(3)), and a tag became `!!str`. The decision (spec §13,
+	// 2026-12-12) is to reject each form rather than interpret it; every
+	// fixture below was a silent wrong default before.
+	"default_block_literal",
+	"default_block_folded_strip",
+	"default_tag_str",
+	"default_anchor",
 }
 
 // successFixtures are the .yaml files under testdata/ that parse cleanly and
