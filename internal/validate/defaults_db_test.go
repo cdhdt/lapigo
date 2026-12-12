@@ -50,14 +50,14 @@ const mintedUUID = "123e4567-e89b-42d3-a456-426614174000"
 // schema and then a row that relies on field "c"'s default. For a `default:
 // uuid` the DDL carries no default (the generator supplies the value), so
 // the row supplies one of the shape the generator mints.
-func acceptsDefault(t *testing.T, ctx context.Context, conn *pgx.Conn, src string) (ok bool, why string) {
+func acceptsDefault(t *testing.T, ctx context.Context, conn *pgx.Conn, pgSchema, src string) (ok bool, why string) {
 	t.Helper()
 	schema, _ := parseFrozen(t, src)
 	sql := string(ddl.Emit(schema))
 
-	// Fixed name: every row gets its own schema, dropped and recreated.
-	const pgSchema = "lapigo_default_probe"
-	if _, err := conn.Exec(ctx, fmt.Sprintf(`DROP SCHEMA IF EXISTS %[1]s CASCADE; CREATE SCHEMA %[1]s; SET search_path TO %[1]s;`, pgSchema)); err != nil {
+	// pgSchema is unique to this run (the caller draws it once): every row
+	// drops and recreates it on this connection, and no other run shares it.
+	if _, err := conn.Exec(ctx, schemaResetSQL(t, pgSchema)); err != nil {
 		t.Fatalf("preparing schema: %v", err)
 	}
 	if _, err := conn.Exec(ctx, sql); err != nil {
@@ -94,10 +94,14 @@ func TestValidateDefaults_AgainstPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
+	// One name per run: with a fixed one, two runs against the same database
+	// dropped each other's schema mid-row (issue #93).
+	pgSchema := uniqueSchemaName(t, "lapigo_default_probe")
+	dropSQL := schemaDropSQL(t, pgSchema)
 	t.Cleanup(func() {
 		c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_, _ = conn.Exec(c, `DROP SCHEMA IF EXISTS lapigo_default_probe CASCADE`)
+		_, _ = conn.Exec(c, dropSQL)
 		_ = conn.Close(c)
 	})
 
@@ -105,7 +109,7 @@ func TestValidateDefaults_AgainstPostgres(t *testing.T) {
 		t.Helper()
 		schema, f := parseFrozen(t, src)
 		validatorOK := len(Validate(schema, f.Name)) == 0
-		dbOK, why := acceptsDefault(t, ctx, conn, src)
+		dbOK, why := acceptsDefault(t, ctx, conn, pgSchema, src)
 		switch {
 		case validatorOK && !dbOK:
 			t.Errorf("Validate accepts a default Postgres rejects (%s)\n%s", why, truncate(src))

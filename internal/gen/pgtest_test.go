@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -82,12 +83,17 @@ func requireTestDatabase(t *testing.T) string {
 // maxSchemaNameBytes is Postgres's identifier limit (NAMEDATALEN - 1).
 const maxSchemaNameBytes = 63
 
-// schemaNameFor returns the name of the throwaway schema a test applies a
-// fixture into: "lapigo_gen_<fixture>_<suffix>", lower-cased and reduced to
-// [a-z0-9_]. A name that would exceed Postgres's limit is cut and given a
-// hash of the full name, so that two long names never collide into one
-// schema, which would let two tests drop each other's tables.
-func schemaNameFor(fixture, suffix string) string {
+// maxSchemaPrefixBytes is what is left of Postgres's limit once
+// uniqueSchemaName has appended its 17 bytes.
+const maxSchemaPrefixBytes = maxSchemaNameBytes - schemaSuffixBytes
+
+// schemaPrefixFor returns the part of a throwaway schema's name that the
+// fixture decides: "lapigo_gen_<fixture>_<suffix>", lower-cased and reduced to
+// [a-z0-9_]. It is a prefix, not a name: applyFixtureDDL gives it to
+// uniqueSchemaName, which adds the per-run suffix. A prefix that would leave
+// no room for that suffix is cut and given a hash of the full text, so that
+// two long prefixes stay distinct.
+func schemaPrefixFor(fixture, suffix string) string {
 	clean := func(s string) string {
 		var b strings.Builder
 		for _, r := range strings.ToLower(s) {
@@ -100,25 +106,32 @@ func schemaNameFor(fixture, suffix string) string {
 		return b.String()
 	}
 	name := "lapigo_gen_" + clean(fixture) + "_" + clean(suffix)
-	if len(name) <= maxSchemaNameBytes {
+	if len(name) <= maxSchemaPrefixBytes {
 		return name
 	}
 	sum := sha256.Sum256([]byte(name))
 	tag := hex.EncodeToString(sum[:4])
-	return name[:maxSchemaNameBytes-len(tag)-1] + "_" + tag
+	return name[:maxSchemaPrefixBytes-len(tag)-1] + "_" + tag
 }
 
-// applyFixtureDDL creates the schema lapigo_gen_<fixture>_<suffix>, applies
-// the fixture's migration (ddl.Emit) into it, drops the schema when the test
-// ends, and returns dbURL with search_path set to it, so that every
-// connection a driver opens sees exactly the fixture's tables.
+// applyFixtureDDL creates a schema named schemaPrefixFor(fixture, suffix)
+// plus a random suffix, applies the fixture's migration (ddl.Emit) into it,
+// drops the schema when the test ends, and returns dbURL with search_path set
+// to it, so that every connection a driver opens sees exactly the fixture's
+// tables.
 //
-// A schema left behind by a run that was killed is dropped first.
+// The name is unique to the call, as in the other Postgres tiers: a name
+// fixed per fixture made two runs against one database drop each other's
+// schema in the middle of a migration or an INSERT (issue #93). The statements
+// are built by schemaResetSQL and schemaDropSQL, which refuse a name
+// uniqueSchemaName did not return. A schema left behind by a run that was
+// killed stays: nothing else reuses its name.
 func applyFixtureDDL(t *testing.T, dbURL, fixture, suffix string) string {
 	t.Helper()
 
-	schema := schemaNameFor(fixture, suffix)
-	quoted := ddl.QuoteIdent(schema)
+	schema := uniqueSchemaName(t, schemaPrefixFor(fixture, suffix))
+	resetSQL := schemaResetSQL(t, schema)
+	dropSQL := schemaDropSQL(t, schema)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -130,14 +143,13 @@ func applyFixtureDDL(t *testing.T, dbURL, fixture, suffix string) string {
 	// Cleanups run LIFO: the drop registered second runs before this close.
 	t.Cleanup(func() { _ = conn.Close(context.Background()) })
 
-	if _, err := conn.Exec(ctx, fmt.Sprintf(
-		`DROP SCHEMA IF EXISTS %s CASCADE; CREATE SCHEMA %s; SET search_path TO %s;`, quoted, quoted, quoted)); err != nil {
+	if _, err := conn.Exec(ctx, resetSQL); err != nil {
 		t.Fatalf("preparing schema %s: %v", schema, err)
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if _, err := conn.Exec(ctx, "DROP SCHEMA IF EXISTS "+quoted+" CASCADE"); err != nil {
+		if _, err := conn.Exec(ctx, dropSQL); err != nil {
 			t.Errorf("dropping schema %s: %v", schema, err)
 		}
 	})
@@ -418,27 +430,96 @@ func TestCheckDriverOutput(t *testing.T) {
 	}
 }
 
-// TestSchemaNameFor pins the throwaway schema's name: its shape, the cleaning
-// of characters Postgres would need quoted, and the cut that keeps two long
-// names apart.
-func TestSchemaNameFor(t *testing.T) {
+// TestSchemaPrefixFor pins the part of the throwaway schema's name that the
+// fixture decides: its shape, the cleaning of characters Postgres would need
+// quoted, and the cut that keeps two long prefixes apart and leaves room for
+// the 17 bytes uniqueSchemaName appends. The hashes are sha256 of the whole
+// cleaned name, computed outside this code.
+func TestSchemaPrefixFor(t *testing.T) {
 	cases := []struct{ fixture, suffix, want string }{
 		{"full", "store", "lapigo_gen_full_store"},
 		{"store_shapes", "Core", "lapigo_gen_store_shapes_core"},
 		{"a-b", "x.y", "lapigo_gen_a_b_x_y"},
+		// 46 bytes: the longest prefix that is kept whole.
+		{"fixture", strings.Repeat("a", 27), "lapigo_gen_fixture_aaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		// 47 bytes: one too many, so it is cut and given a hash of the whole.
+		{"fixture", strings.Repeat("a", 28), "lapigo_gen_fixture_aaaaaaaaaaaaaaaaaa_e19ef1b4"},
+		{"fixture", strings.Repeat("a", 80) + "1", "lapigo_gen_fixture_aaaaaaaaaaaaaaaaaa_51fdadc0"},
+		{"fixture", strings.Repeat("a", 80) + "2", "lapigo_gen_fixture_aaaaaaaaaaaaaaaaaa_e4ab232a"},
 	}
 	for _, c := range cases {
-		if got := schemaNameFor(c.fixture, c.suffix); got != c.want {
-			t.Errorf("schemaNameFor(%q, %q) = %q, want %q", c.fixture, c.suffix, got, c.want)
+		got := schemaPrefixFor(c.fixture, c.suffix)
+		if got != c.want {
+			t.Errorf("schemaPrefixFor(%q, %q) = %q, want %q", c.fixture, c.suffix, got, c.want)
+		}
+		// uniqueSchemaName fails the test when the prefix leaves no room for
+		// its 17 bytes, so reaching the comparison already proves it fits.
+		if full := uniqueSchemaName(t, got); len(full) != len(got)+schemaSuffixBytes {
+			t.Errorf("uniqueSchemaName(%q) = %q, want %d bytes", got, full, len(got)+schemaSuffixBytes)
 		}
 	}
+}
 
-	long1 := schemaNameFor("fixture", strings.Repeat("a", 80)+"1")
-	long2 := schemaNameFor("fixture", strings.Repeat("a", 80)+"2")
-	if len(long1) != maxSchemaNameBytes || len(long2) != maxSchemaNameBytes {
-		t.Errorf("long names have lengths %d and %d, want %d", len(long1), len(long2), maxSchemaNameBytes)
+// TestApplyFixtureDDL_SchemaIsPerCall holds applyFixtureDDL to the rule of
+// issue #93: two calls for the same fixture, as two runs of this package
+// against one database make, must not share a schema. Before the fix the
+// second call dropped the first one's schema and both returned the same
+// search_path, so two concurrent `go test` of this package failed with
+// `duplicate key value violates unique constraint "pg_namespace_nspname_index"`
+// or `relation "kindeds" does not exist`.
+//
+// The test pins three things on the real database: each search_path is
+// "lapigo_gen_full_store_" plus 16 hex characters, the two differ, and the
+// first schema still holds its two tables after the second call.
+func TestApplyFixtureDDL_SchemaIsPerCall(t *testing.T) {
+	dbURL := requireTestDatabase(t)
+
+	first := applyFixtureDDL(t, dbURL, "full", "store")
+	second := applyFixtureDDL(t, dbURL, "full", "store")
+
+	re := regexp.MustCompile(`^lapigo_gen_full_store_[0-9a-f]{16}$`)
+	var schemas [2]string
+	for i, raw := range []string{first, second} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("applyFixtureDDL returned %q, which is not a URL: %v", raw, err)
+		}
+		schemas[i] = u.Query().Get("search_path")
+		if !re.MatchString(schemas[i]) {
+			t.Errorf("call %d: search_path = %q, want it to match %s", i+1, schemas[i], re)
+		}
 	}
-	if long1 == long2 {
-		t.Errorf("two names differing in their last byte share the schema name %q", long1)
+	if schemas[0] == schemas[1] {
+		t.Fatalf("two calls share the schema %q: concurrent runs would drop each other's tables", schemas[0])
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, dbURL)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer func() { _ = conn.Close(context.Background()) }()
+	for i, schema := range schemas {
+		rows, err := conn.Query(ctx,
+			`SELECT table_name FROM information_schema.tables WHERE table_schema = $1 ORDER BY table_name`, schema)
+		if err != nil {
+			t.Fatalf("listing the tables of %s: %v", schema, err)
+		}
+		var tables []string
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				t.Fatalf("scanning a table name: %v", err)
+			}
+			tables = append(tables, name)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatalf("listing the tables of %s: %v", schema, err)
+		}
+		if got, want := strings.Join(tables, ","), "articles,users"; got != want {
+			t.Errorf("call %d: schema %s holds tables %q, want %q", i+1, schema, got, want)
+		}
 	}
 }
