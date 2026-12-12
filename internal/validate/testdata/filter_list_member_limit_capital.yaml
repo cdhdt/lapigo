@@ -1,0 +1,8 @@
+entities:
+  thing:
+    fields:
+      id:    { type: uuid, pk: true }
+      Limit: { type: int }
+    sort: [-id]
+    filters: [Limit]
+    endpoints: [list]

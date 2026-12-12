@@ -1,0 +1,7 @@
+entities:
+  article:
+    fields:
+      id:    { type: float, pk: true }
+      title: { type: string, required: true }
+    endpoints: [get, update, delete]
+    sort: [-id]

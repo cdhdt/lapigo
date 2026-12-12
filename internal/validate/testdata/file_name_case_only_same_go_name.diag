@@ -1,0 +1,4 @@
+lapigo.yaml:2:3: entity "Abc" and entity "abc" both produce Go identifier "Abc"
+   2 |   abc:
+     |   ^^^
+   rename one of them so their generated Go identifiers don't collide (spec §5.6)

@@ -1,0 +1,5 @@
+entities:
+  article:
+    fields:
+      id: { type: uuid, pk: true }
+      meta: { type: json, default: '"\ud800"' }

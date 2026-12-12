@@ -1,0 +1,242 @@
+package store
+
+// This file is not Go source in this repository: it is the list driver
+// TestGeneratedStore_Postgres copies, as list_test.go, into the store package
+// of the `store_shapes` fixture's generated module, with __MODULE__ replaced by
+// that module's path. What the `full` fixture's list driver does not reach: an
+// ASCENDING sort of three keys of three types (int, date, uuid), where the
+// keyset predicate compares with `>`, a first key that ties on most rows and a
+// second that ties within it, and filters on an enum and on a string.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODULE__/internal/gen/model"
+)
+
+// listTaskSelect is the head of every statement List sends for a task.
+const listTaskSelect = `SELECT "id", "priority", "due_on", "state", "owner", "ref", "note", "rev" FROM "tasks"`
+
+// listTaskUUID is the n-th uuid of a deterministic sequence whose order is not
+// the order of n.
+func listTaskUUID(n int) string {
+	return fmt.Sprintf("%08x-0000-4000-8000-%012x", uint32(n)*2654435761, n)
+}
+
+func listTaskText(u pgtype.UUID) string {
+	b := u.Bytes
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// listTaskSeed inserts n tasks: three priorities, two due dates, two owners and
+// two states in a pattern that does not follow the order of the keys, so that
+// the groups of equal (priority, due_on) hold n/6 rows each.
+func listTaskSeed(t *testing.T, c *pgx.Conn, n int) {
+	t.Helper()
+
+	day := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < n; i++ {
+		state, owner := "todo", "ada"
+		if i%5 < 2 {
+			state = "done"
+		}
+		if i%7 < 3 {
+			owner = "bob"
+		}
+		if _, err := c.Exec(context.Background(), `INSERT INTO tasks (id, priority, due_on, state, owner, ref, rev)
+			VALUES ($1, $2, $3, $4, $5, $6, 1)`,
+			listTaskUUID(i), i%3, day.AddDate(0, 0, i%2), state, owner, listTaskUUID(i+100000)); err != nil {
+			t.Fatalf("inserting task %d: %v", i, err)
+		}
+	}
+}
+
+// listTaskDBOrder is the ids matching where, in the entity's sort, from the
+// database's own ORDER BY.
+func listTaskDBOrder(t *testing.T, c *pgx.Conn, where string) []string {
+	t.Helper()
+
+	rows, err := c.Query(context.Background(), `SELECT id FROM tasks `+where+` ORDER BY priority, due_on, id`)
+	if err != nil {
+		t.Fatalf("reading the expected order: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id pgtype.UUID
+		if err := rows.Scan(&id); err != nil {
+			t.Fatalf("scanning an id: %v", err)
+		}
+		out = append(out, listTaskText(id))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("reading the expected order: %v", err)
+	}
+	return out
+}
+
+// listTaskPages reads every page of q.
+func listTaskPages(t *testing.T, s *TaskStore, q TaskListQuery) (ids []string, sizes []int) {
+	t.Helper()
+
+	for pages := 0; ; pages++ {
+		if pages > 10000 {
+			t.Fatalf("the listing has not ended after %d pages: the cursor does not advance", pages)
+		}
+		items, next, err := s.List(context.Background(), q)
+		if err != nil {
+			t.Fatalf("List page %d: %v", pages+1, err)
+		}
+		for _, task := range items {
+			ids = append(ids, listTaskText(task.ID))
+		}
+		sizes = append(sizes, len(items))
+		if next == nil {
+			return ids, sizes
+		}
+		q.After = *next
+	}
+}
+
+// An ascending sort pages with `>`, and every key of the row value is compared
+// in that one direction. A predicate that got the direction or the order of
+// the keys wrong repeats rows or drops them in the groups of ties this seed
+// makes of every first key.
+func TestTaskList_AscendingExactlyOnce(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	const total = 120
+	listTaskSeed(t, c, total)
+	want := listTaskDBOrder(t, c, "")
+	if len(want) != total {
+		t.Fatalf("the table holds %d rows, want %d", len(want), total)
+	}
+
+	s := &TaskStore{DB: c}
+	for _, limit := range []int{1, 7, 20, 100} {
+		t.Run(fmt.Sprintf("limit_%d", limit), func(t *testing.T) {
+			got, sizes := listTaskPages(t, s, TaskListQuery{Limit: limit})
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("the pages returned %d ids that differ from the database's order of %d:\n got %v\nwant %v", len(got), len(want), got, want)
+			}
+			wantPages := (total + limit - 1) / limit
+			if len(sizes) != wantPages {
+				t.Errorf("the listing took %d pages, want %d (the last of a listing that is a multiple of the page size must not be an empty one)", len(sizes), wantPages)
+			}
+		})
+	}
+}
+
+func TestTaskList_FiltersExactlyOnce(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	listTaskSeed(t, c, 120)
+	s := &TaskStore{DB: c}
+
+	done, ada := model.TaskStateDone, "ada"
+	cases := []struct {
+		name  string
+		q     TaskListQuery
+		where string
+	}{
+		{"state", TaskListQuery{State: &done}, `WHERE state = 'done'`},
+		{"owner", TaskListQuery{Owner: &ada}, `WHERE owner = 'ada'`},
+		{"state and owner", TaskListQuery{State: &done, Owner: &ada}, `WHERE state = 'done' AND owner = 'ada'`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := listTaskDBOrder(t, c, tc.where)
+			if len(want) < 10 {
+				t.Fatalf("the seed leaves %d rows for %s: too few to page", len(want), tc.name)
+			}
+			for _, limit := range []int{1, 4, 100} {
+				tc.q.Limit = limit
+				got, _ := listTaskPages(t, s, tc.q)
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("limit %d: the pages returned\n%v\nwant\n%v", limit, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestTaskList_SQLText(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+
+	dueOn := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	id := mustUUID(t, listTaskUUID(7))
+	after, err := encodeTaskCursor(&model.Task{Priority: 2, DueOn: dueOn, ID: id})
+	if err != nil {
+		t.Fatalf("encoding the cursor: %v", err)
+	}
+	done, ada := model.TaskStateDone, "ada"
+
+	cases := []struct {
+		name     string
+		q        TaskListQuery
+		wantSQL  string
+		wantArgs []any
+	}{
+		{
+			name:     "first page",
+			q:        TaskListQuery{},
+			wantSQL:  listTaskSelect + ` ORDER BY "priority" ASC, "due_on" ASC, "id" ASC LIMIT $1`,
+			wantArgs: []any{21},
+		},
+		{
+			name:     "with a cursor",
+			q:        TaskListQuery{After: after},
+			wantSQL:  listTaskSelect + ` WHERE ("priority", "due_on", "id") > ($1, $2, $3) ORDER BY "priority" ASC, "due_on" ASC, "id" ASC LIMIT $4`,
+			wantArgs: []any{int32(2), dueOn, id, 21},
+		},
+		{
+			name:     "both filters and a cursor",
+			q:        TaskListQuery{State: &done, Owner: &ada, After: after, Limit: 3},
+			wantSQL:  listTaskSelect + ` WHERE "state" = $1 AND "owner" = $2 AND ("priority", "due_on", "id") > ($3, $4, $5) ORDER BY "priority" ASC, "due_on" ASC, "id" ASC LIMIT $6`,
+			wantArgs: []any{done, ada, int32(2), dueOn, id, 4},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &recordingDB{Inner: c}
+			if _, _, err := (&TaskStore{DB: rec}).List(context.Background(), tc.q); err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if len(rec.Queries) != 1 {
+				t.Fatalf("List sent %d statements, want 1: %+v", len(rec.Queries), rec.Queries)
+			}
+			if got := rec.Queries[0].SQL; got != tc.wantSQL {
+				t.Errorf("List sent\n%s\nwant\n%s", got, tc.wantSQL)
+			}
+			if got := rec.Queries[0].Args; !reflect.DeepEqual(got, tc.wantArgs) {
+				t.Errorf("List bound\n%#v\nwant\n%#v", got, tc.wantArgs)
+			}
+		})
+	}
+}
+
+// A string filter holding U+0000 is a value Postgres refuses with SQLSTATE
+// 22021, which would be a server error for something the caller chose. It is
+// refused before anything is sent.
+func TestTaskList_NULInAFilterIsRefused(t *testing.T) {
+	owner := "a\x00b"
+	items, next, err := (&TaskStore{DB: failingDB{t}}).List(context.Background(), TaskListQuery{Owner: &owner})
+	if !errors.Is(err, ErrInvalidQuery) {
+		t.Fatalf("List error = %v, want one wrapping ErrInvalidQuery", err)
+	}
+	if want := "task list: invalid list query: filter owner contains a NUL byte"; err.Error() != want {
+		t.Errorf("List error = %q, want %q", err.Error(), want)
+	}
+	if items != nil || next != nil {
+		t.Errorf("List returned (%v, %v) alongside its error", items, next)
+	}
+}

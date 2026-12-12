@@ -7,8 +7,9 @@
 // pointer belongs to the collection it claims to, exactly one PK per entity,
 // no duplicate field names within an entity) by the time this package ever
 // sees it. What is left is meaning: is the sort spec safe for keyset
-// pagination, are filters and sort keys legal for their field's type, and do
-// the Go identifiers the generator is about to emit collide with each other.
+// pagination, are filters and sort keys legal for their field's type, can
+// each column hold the `default:` it was given (spec §3.1.1), and do the Go
+// identifiers the generator is about to emit collide with each other.
 //
 // This package never modifies internal/{source,ir,diag,parse}. Every
 // diagnostic here blames the exact source span the offending IR node
@@ -47,13 +48,21 @@ func Validate(schema *ir.Schema, file string) diag.Diagnostics {
 	}
 	var diags diag.Diagnostics
 	for _, e := range schema.Entities {
+		validatePrimaryKey(e, file, &diags)
+		validateDefaults(e, file, &diags)
 		validateSort(e, file, &diags)
 		validateFilters(e, file, &diags)
 		validateFilterReservedNames(e, file, &diags)
+		validateFilterListQueryMembers(e, file, &diags)
 		validateIndexes(e, file, &diags)
 		validateRelations(e, file, &diags)
 		validateEntityStructNames(e, file, &diags)
+		validateLeadingDigits(e, file, &diags)
 	}
 	validatePackageNames(schema, file, &diags)
+	validateHooksNames(schema, file, &diags)
+	validateStoreNames(schema, file, &diags)
+	validateEntityFileNames(schema, file, &diags)
+	validateFixedNames(schema, file, &diags)
 	return diags
 }

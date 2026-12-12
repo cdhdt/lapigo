@@ -26,16 +26,26 @@ func validateSort(e *ir.Entity, file string, diags *diag.Diagnostics) {
 }
 
 // validateSortKeyEligibility reports spec §3.3 rules 3 and 4 for one sort
-// key: no sort key may be nullable, decimal or json. The eligibility
+// key: no sort key may be nullable, decimal, float or json. The eligibility
 // decision itself is *ir.Field.IsSortEligible -- not reimplemented here.
 // This function only turns a non-empty reason into a positioned diagnostic
 // whose wording and hint are tailored to which rule fired, checked in the
 // same order IsSortEligible itself checks them (nullability before type), so
 // the branch taken here always matches the reason IsSortEligible actually
 // returned.
+//
+// A key lapigo synthesized -- the `[-<pk>]` an entity gets when it omits
+// `sort:` (spec §3.3) -- has no span: nothing was written for a diagnostic to
+// blame, and one with no line and no caret, whose hint says to "remove the key
+// from `sort`", tells the author to delete something they never wrote (issue
+// #85). That case is validateSynthesizedSortKey's.
 func validateSortKeyEligibility(e *ir.Entity, k ir.SortKey, file string, diags *diag.Diagnostics) {
 	f := k.Field
 	if f.IsSortEligible() == "" {
+		return
+	}
+	if !k.Span.Start.IsValid() {
+		validateSynthesizedSortKey(e, k, file, diags)
 		return
 	}
 	d := diag.Diagnostic{Severity: diag.Error, File: file, Pos: k.Span.Start, EndColumn: k.Span.End.Column}
@@ -43,12 +53,12 @@ func validateSortKeyEligibility(e *ir.Entity, k ir.SortKey, file string, diags *
 	case f.Nullable:
 		d.Message = fmt.Sprintf("sort key %q must not be nullable", f.Name.Value)
 		d.Hint = fmt.Sprintf("mark `%s` `required: true`, or remove it from `sort` (spec §3.3 rule 3)", f.Name.Value)
-	case f.Type == ir.FieldTypeDecimal:
+	case f.Type == ir.FieldTypeDecimal, f.Type == ir.FieldTypeFloat:
 		d.Message = fmt.Sprintf("sort key %q has type %q, which may not be a sort key", f.Name.Value, f.Type.String())
-		d.Hint = fmt.Sprintf("decimal values are not safely comparable through a JSON-encoded cursor; remove `%s` from `sort` (spec §3.3 rule 4)", f.Name.Value)
+		d.Hint = fmt.Sprintf("%s; remove `%s` from `sort` (spec §3.3 rule 4)", unsortableTypeReason(f.Type), f.Name.Value)
 	case f.Type == ir.FieldTypeJSON:
 		d.Message = fmt.Sprintf("sort key %q has type %q, which may not be a sort key", f.Name.Value, f.Type.String())
-		d.Hint = fmt.Sprintf("json fields are neither sortable nor filterable (spec §3.4); remove `%s` from `sort`", f.Name.Value)
+		d.Hint = fmt.Sprintf("%s (spec §3.4); remove `%s` from `sort`", unsortableTypeReason(f.Type), f.Name.Value)
 	default:
 		// IsSortEligible found some other reason. Every FieldType this
 		// package's callers can actually produce is covered by one of the
@@ -63,6 +73,103 @@ func validateSortKeyEligibility(e *ir.Entity, k ir.SortKey, file string, diags *
 		d.Hint = fmt.Sprintf("remove `%s` from `sort`", f.Name.Value)
 	}
 	diags.Add(d)
+}
+
+// unsortableTypeReason says why a field of type t may not be a sort key (spec
+// §3.3 rule 4, §3.4), in the words the written-key and the synthesized-key
+// diagnostics share. It carries no citation and no advice: each caller adds
+// the ones that fit what the author actually wrote.
+func unsortableTypeReason(t ir.FieldType) string {
+	switch t {
+	case ir.FieldTypeDecimal:
+		return "decimal values are not safely comparable through a JSON-encoded cursor"
+	case ir.FieldTypeFloat:
+		return "float values include NaN and Infinity, which a JSON-encoded cursor cannot carry"
+	case ir.FieldTypeJSON:
+		return "json fields are neither sortable nor filterable"
+	default:
+		return t.String() + " values may not be sort keys"
+	}
+}
+
+// validateSynthesizedSortKey reports a synthesized `[-<pk>]` whose primary key
+// is not a legal sort key (spec §3.3 rule 4; issue #85). The diagnostic blames
+// the primary key's own declaration, the only thing the author wrote that
+// causes it, and its hint names the three real fixes: a sortable key type, an
+// explicit `sort:` ending in another unique field, or no `list` endpoint.
+// The key is quoted with its `-` unconditionally: a synthesized sort is
+// always descending (internal/parse sets SortSpec.Desc with it), so there is
+// no ascending form to name.
+//
+// When the primary key is a belongsTo it has no type to give: its Type is the
+// target's, so the diagnostic names the primary key that type comes from
+// (entity and field, through a chain of belongsTo keys) instead (issue #103).
+//
+// An entity without `list` is not checked at all: nothing is paginated, so no
+// cursor is ever built from the key, and rejecting the schema would refuse a
+// valid read-by-id API for a rule that does not apply to it. The sort stays in
+// the IR (the DDL's index derives from it, spec §7.2); only its eligibility is
+// not enforced.
+//
+// Only the type cases of IsSortEligible can reach here: a primary key is never
+// nullable (internal/parse sets `Nullable = !required && !pk`), and the
+// default of unsortableTypeReason is the same unreachable guard
+// validateSortKeyEligibility has.
+func validateSynthesizedSortKey(e *ir.Entity, k ir.SortKey, file string, diags *diag.Diagnostics) {
+	if !e.HasList() {
+		return
+	}
+	f := k.Field
+	citation := "(spec §3.3 rule 4)"
+	if f.Type == ir.FieldTypeJSON {
+		citation = "(spec §3.4)"
+	}
+	message := fmt.Sprintf("primary key %q has type %q, which may not be a sort key", f.Name.Value, f.Type.String())
+	fix := fmt.Sprintf("give `%s` a sortable type", f.Name.Value)
+	if rel := relationOf(e, f); rel != nil {
+		// A belongsTo primary key has no type of its own: internal/parse
+		// resolved f.Type from the target's key (issue #103). Telling the
+		// author to retype `f` would send them to a field with no `type:` to
+		// change, so blame the key the type comes from.
+		if src, srcEntity := rootPrimaryKey(rel); src != nil {
+			message = fmt.Sprintf("primary key %q is a belongsTo; its type %q comes from primary key %q of entity %q and may not be a sort key",
+				f.Name.Value, f.Type.String(), src.Name.Value, srcEntity.Name)
+			fix = fmt.Sprintf("a belongsTo has no type to give: give the primary key `%s` of entity `%s` a sortable type",
+				src.Name.Value, srcEntity.Name)
+		}
+	}
+	diags.Add(diag.Diagnostic{
+		Severity:  diag.Error,
+		File:      file,
+		Pos:       f.Name.Pos,
+		EndColumn: f.Name.End.Column,
+		Message:   message,
+		Hint: fmt.Sprintf(
+			"%s %s; with no `sort:` written, `list` pages by the primary key, `-%s` (spec §3.3)\n"+
+				"%s, declare an explicit `sort:` that ends in another unique field, or list `endpoints:` without `list`",
+			unsortableTypeReason(f.Type), citation, f.Name.Value, fix),
+	})
+}
+
+// rootPrimaryKey follows a belongsTo primary key to the plain field whose
+// type it carries and returns that field with the entity declaring it. A
+// primary key may itself be a belongsTo onto another entity's belongsTo key
+// (internal/parse resolves the chain, and rejects a cycle of them), so one hop
+// is not always the end: the field an author can actually retype is the last.
+// It returns nil when a target has no primary key, which a schema that got
+// this far does not have (the belongsTo's type could not have been resolved).
+func rootPrimaryKey(rel *ir.Relation) (*ir.Field, *ir.Entity) {
+	for {
+		target := rel.Target
+		if target == nil || target.PK == nil {
+			return nil, nil
+		}
+		next := relationOf(target, target.PK)
+		if next == nil {
+			return target.PK, target
+		}
+		rel = next
+	}
 }
 
 // validateSortKeyUniqueness reports spec §3.3 rule 2: the last sort key must

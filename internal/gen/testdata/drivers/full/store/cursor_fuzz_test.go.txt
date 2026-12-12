@@ -1,0 +1,212 @@
+package store
+
+// This file is not Go source in this repository: it is the cursor fuzz driver
+// TestGeneratedStore_Postgres copies, as cursor_fuzz_test.go, into the store
+// package of the `full` fixture's generated module, with __MODULE__ replaced
+// by that module's path. TestStoreCursor_Fuzz runs it again, under -fuzz.
+//
+// Spec §7.4 says a cursor decodes defensively, that any failure is a 400 and
+// never a panic, and spec §8 puts "a fuzz test behind that guarantee". What
+// the two targets below hold the decoder to is, for ANY string:
+//
+//   - it never panics;
+//   - it either fails with an error wrapping ErrInvalidCursor and returns the
+//     zero position, or it succeeds and the cursor it was given is, byte for
+//     byte, the cursor the encoder mints for the position it returned (issue
+//     #71): a position has one cursor, so a cache keyed on the string cannot
+//     hold one entry per spelling, and a log line is one position's one name;
+//   - nothing the decoder refused reaches the database.
+//
+// Run as ordinary tests, each target runs its seed corpus. The seeds are the
+// valid cursors of both entities and the spellings of a valid position that
+// earlier reviews found the decoder accepting.
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODULE__/internal/gen/model"
+)
+
+// fuzzArticleID is the article primary key every seed uses.
+var fuzzArticleID = pgtype.UUID{
+	Bytes: [16]byte{0x9f, 0x2c, 0x18, 0x3e, 0x4a, 0x5b, 0x4c, 0x6d, 0x8e, 0x7f, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55},
+	Valid: true,
+}
+
+const (
+	fuzzID        = `"9f2c183e-4a5b-4c6d-8e7f-001122334455"`
+	fuzzCreatedAt = `"2026-09-11T10:34:56.789012Z"`
+)
+
+func fuzzB64(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+
+// fuzzArticleBody is a cursor payload under article's fingerprint with the two
+// key members replaced by the given JSON literals.
+func fuzzArticleBody(createdAt, id string) string {
+	return `{"v":1,"f":"` + fingerprintArticleCursor + `","k":{"created_at":` + createdAt + `,"id":` + id + `}}`
+}
+
+// fuzzSeed is one seed of the corpus, named so that a test can say which
+// outcome each is supposed to have.
+type fuzzSeed struct {
+	name   string
+	cursor string
+	// valid is whether the decoder must accept it.
+	valid bool
+}
+
+// fuzzArticleSeeds returns the corpus of FuzzDecodeArticleCursor.
+func fuzzArticleSeeds(t testing.TB) []fuzzSeed {
+	t.Helper()
+
+	minted, err := encodeArticleCursor(&model.Article{
+		ID:        fuzzArticleID,
+		CreatedAt: time.Date(2026, 9, 11, 12, 34, 56, 789012000, time.FixedZone("UTC+2", 2*60*60)),
+	})
+	if err != nil {
+		t.Fatalf("encodeArticleCursor: %v", err)
+	}
+	halfSecond, err := encodeArticleCursor(&model.Article{
+		ID:        fuzzArticleID,
+		CreatedAt: time.Date(2026, 9, 11, 10, 34, 56, 500000000, time.UTC),
+	})
+	if err != nil {
+		t.Fatalf("encodeArticleCursor: %v", err)
+	}
+	user, err := encodeUserCursor(&model.User{ID: fuzzArticleID})
+	if err != nil {
+		t.Fatalf("encodeUserCursor: %v", err)
+	}
+
+	valid := fuzzArticleBody(fuzzCreatedAt, fuzzID)
+	return []fuzzSeed{
+		{"a cursor the encoder minted", minted, true},
+		{"a cursor at a half second", halfSecond, true},
+		{"another entity's cursor", user, false},
+		{"empty", "", false},
+		{"not base64url", "!!!not-base64!!!", false},
+		{"padded base64url", base64.URLEncoding.EncodeToString([]byte(valid)), false},
+		{"base64 trailing bits that are not zero", fuzzNonCanonicalBase64(t, minted), false},
+		{"a timestamp at +02:00", fuzzB64(fuzzArticleBody(`"2026-09-11T12:34:56.789012+02:00"`, fuzzID)), false},
+		{"a timestamp at +14:00", fuzzB64(fuzzArticleBody(`"2026-09-11T10:34:56.789012+14:00"`, fuzzID)), false},
+		{"a timestamp in nanoseconds", fuzzB64(fuzzArticleBody(`"2026-09-11T10:34:56.789012345Z"`, fuzzID)), false},
+		{"a timestamp with a trailing zero", fuzzB64(fuzzArticleBody(`"2026-09-11T10:34:56.789010Z"`, fuzzID)), false},
+		{"a timestamp as a number", fuzzB64(fuzzArticleBody(`1789012345`, fuzzID)), false},
+		{"a uuid in upper case", fuzzB64(fuzzArticleBody(fuzzCreatedAt, `"9F2C183E-4A5B-4C6D-8E7F-001122334455"`)), false},
+		{"a member name in upper case", fuzzB64(`{"V":1,"f":"` + fingerprintArticleCursor + `","k":{"created_at":` + fuzzCreatedAt + `,"id":` + fuzzID + `}}`), false},
+		{"a duplicated member", fuzzB64(`{"v":1,"v":1,"f":"` + fingerprintArticleCursor + `","k":{"created_at":` + fuzzCreatedAt + `,"id":` + fuzzID + `}}`), false},
+		{"key members in the other order", fuzzB64(`{"v":1,"f":"` + fingerprintArticleCursor + `","k":{"id":` + fuzzID + `,"created_at":` + fuzzCreatedAt + `}}`), false},
+		{"whitespace in the object", fuzzB64(`{"v": 1,"f":"` + fingerprintArticleCursor + `","k":{"created_at":` + fuzzCreatedAt + `,"id":` + fuzzID + `}}`), false},
+		{"trailing bytes", fuzzB64(valid + `}`), false},
+		{"another format version", fuzzB64(`{"v":2,"f":"` + fingerprintArticleCursor + `","k":{"created_at":` + fuzzCreatedAt + `,"id":` + fuzzID + `}}`), false},
+		{"another fingerprint", fuzzB64(`{"v":1,"f":"00000000000000000000000000000000","k":{"created_at":` + fuzzCreatedAt + `,"id":` + fuzzID + `}}`), false},
+		{"a key that is null", fuzzB64(fuzzArticleBody(fuzzCreatedAt, `null`)), false},
+		{"a key that is missing", fuzzB64(`{"v":1,"f":"` + fingerprintArticleCursor + `","k":{"id":` + fuzzID + `}}`), false},
+		{"an unknown member", fuzzB64(`{"v":1,"f":"` + fingerprintArticleCursor + `","k":{"created_at":` + fuzzCreatedAt + `,"id":` + fuzzID + `},"x":1}`), false},
+		{"not an object", fuzzB64(`[1,2,3]`), false},
+		{"truncated", fuzzB64(valid[:len(valid)/2]), false},
+		{"JSON null", fuzzB64(`null`), false},
+	}
+}
+
+// fuzzNonCanonicalBase64 sets the spare low bits of cursor's last base64
+// digit, which a lenient base64 decoder ignores: the same payload under a
+// second spelling.
+func fuzzNonCanonicalBase64(t testing.TB, cursor string) string {
+	t.Helper()
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	spare := map[int]int{2: 4, 3: 2}[len(cursor)%4]
+	if spare == 0 {
+		t.Fatalf("a %d-character cursor has no spare base64 bits", len(cursor))
+	}
+	i := -1
+	for j := 0; j < len(alphabet); j++ {
+		if alphabet[j] == cursor[len(cursor)-1] {
+			i = j
+		}
+	}
+	if i < 0 || i&(1<<spare-1) != 0 {
+		t.Fatalf("the last digit of %q does not have zero spare bits", cursor)
+	}
+	return cursor[:len(cursor)-1] + string(alphabet[i|1])
+}
+
+// TestArticleCursor_FuzzSeedsHaveTheirOutcome pins which seeds the decoder
+// accepts, so that the property FuzzDecodeArticleCursor checks on success is
+// not vacuous and each rejected spelling is still rejected.
+func TestArticleCursor_FuzzSeedsHaveTheirOutcome(t *testing.T) {
+	accepted := 0
+	for _, s := range fuzzArticleSeeds(t) {
+		_, err := decodeArticleCursor(s.cursor)
+		if s.valid {
+			accepted++
+			if err != nil {
+				t.Errorf("%s: refused with %q, want accepted", s.name, err)
+			}
+			continue
+		}
+		if !errors.Is(err, ErrInvalidCursor) {
+			t.Errorf("%s: error = %v, want one wrapping ErrInvalidCursor", s.name, err)
+		}
+	}
+	if accepted != 2 {
+		t.Errorf("%d seeds are valid, want 2: the success half of the fuzz property needs them", accepted)
+	}
+}
+
+// FuzzDecodeArticleCursor is the decoder's property over any input.
+func FuzzDecodeArticleCursor(f *testing.F) {
+	for _, s := range fuzzArticleSeeds(f) {
+		f.Add(s.cursor)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		got, err := decodeArticleCursor(input)
+		if err != nil {
+			if !errors.Is(err, ErrInvalidCursor) {
+				t.Fatalf("decodeArticleCursor(%q) error %q does not wrap ErrInvalidCursor: httpapi could not answer 400", input, err)
+			}
+			if got != (decodedArticleCursor{}) {
+				t.Fatalf("decodeArticleCursor(%q) failed with %q but returned the position %+v", input, err, got)
+			}
+			return
+		}
+		again, err := encodeArticleCursor(&model.Article{ID: got.ID, CreatedAt: got.CreatedAt})
+		if err != nil {
+			t.Fatalf("decodeArticleCursor(%q) accepted a position that does not encode: %v", input, err)
+		}
+		if again != input {
+			t.Fatalf("decodeArticleCursor accepted %q, the position %+v, whose one cursor is %q", input, got, again)
+		}
+	})
+}
+
+// FuzzArticleList_After holds the whole path to the property that matters
+// most: whatever the decoder refuses, List refuses with ErrInvalidCursor
+// before it sends anything. The DB fails the test at its first call.
+func FuzzArticleList_After(f *testing.F) {
+	for _, s := range fuzzArticleSeeds(f) {
+		f.Add(s.cursor)
+	}
+	f.Fuzz(func(t *testing.T, after string) {
+		if after == "" {
+			return // no cursor: the first page, which does query
+		}
+		if _, err := decodeArticleCursor(after); err == nil {
+			return // a position List would query for
+		}
+		s := &ArticleStore{DB: failingDB{t}}
+		items, next, err := s.List(context.Background(), ArticleListQuery{After: after})
+		if !errors.Is(err, ErrInvalidCursor) {
+			t.Fatalf("List(After: %q) error = %v, want one wrapping ErrInvalidCursor", after, err)
+		}
+		if items != nil || next != nil {
+			t.Fatalf("List(After: %q) returned (%v, %v) alongside its error", after, items, next)
+		}
+	})
+}

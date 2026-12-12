@@ -1,0 +1,4 @@
+lapigo.yaml:5:7: enum type "validation.error" produces Go identifier "ValidationError", which collides with the fixed declaration "ValidationError" of the generated model package
+   5 |       error: { type: enum, values: [a, b], required: true }
+     |       ^^^^^
+   rename it so its Go identifier is not one of the model package's fixed names: Optional, ValidationError (spec §5.6)

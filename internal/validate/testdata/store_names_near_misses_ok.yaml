@@ -1,0 +1,172 @@
+# store_names_near_misses_ok is the store's counterpart of the name collision
+# fixtures: the pairs of entities whose store names -- <E>Store, scan<E>,
+# <E>ListQuery and the cursor codec's prefix + <E> + "Cursor" -- are the
+# closest a schema can come to each other and to the package's fixed names,
+# and which must not be refused because they are different identifiers (spec
+# §5.6: the construction makes them so). `article`/`new_article` is the pair a
+# New<E>Store constructor would have collided on; `x`/`encode_x` and
+# `scan_foo_bar`/`foo_bar_cursor` are the ones the first cursor scheme did.
+# The readers have list and get only: with a write operation `article` and
+# `noop_article` collide in the hooks package, which is another rule
+# (hooks_noop_collision).
+entities:
+  x:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  encode_x:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  decode_x:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  keys_x:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  decoded_x:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  fingerprint_x:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  scan_x:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  x_store:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  x_list_query:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  x_cursor:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  scan_foo_bar:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  foo_bar_cursor:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  foo_bar:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  article:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  new_article:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  noop_article:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  encode:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  decode:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  db:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  db_store:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  store:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  list_query:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  cursor:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  scan:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  err_not_found:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  err_invalid_cursor:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  default_limit:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  max_limit:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  new_uuid:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  query_timeout:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  sql_builder:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  map_write_error:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  cursor_envelope:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  cursor_uuid:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  cursor_time:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  cursor_keys:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  writer:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get, create, update, delete]
+  new_writer:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get, create, update, delete]
+  scan_writer:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get, create, update, delete]
+  writer_store:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get, create, update, delete]

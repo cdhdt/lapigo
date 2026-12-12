@@ -1,0 +1,4 @@
+lapigo.yaml:5:38: default "NaN" is not a valid float for field "ratio"
+   5 |       ratio: { type: float, default: NaN }
+     |                                      ^^^
+   a float default is a decimal number such as `1.5` or `-2e-3`; NaN, Infinity and hexadecimal forms are not accepted

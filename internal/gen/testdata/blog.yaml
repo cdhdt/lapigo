@@ -1,0 +1,17 @@
+# blog is the cursor codec's corpus fixture for what full.yaml does not reach:
+# an ASCENDING sort (every other fixture sorts descending, so a fingerprint
+# that ignored the direction would still pass), an enum key and a date key
+# (the two sort-key types whose Go type or normalisation is decided in the
+# generator rather than by encoding/json), a string key (the one that can carry
+# a NUL a Postgres parameter refuses), and an entity whose name is two words,
+# so that every identifier built from it has a camel-case join to get wrong.
+entities:
+  blog_post:
+    fields:
+      id:           { type: uuid, pk: true }
+      status:       { type: enum, values: [draft, published], required: true }
+      published_on: { type: date, required: true }
+      slug:         { type: string, required: true, unique: true }
+    sort: [status, published_on, slug]
+    filters: [status]
+    endpoints: [list, get]

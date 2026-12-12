@@ -1,0 +1,8 @@
+entities:
+  thing:
+    fields:
+      id:    { type: uuid, pk: true }
+      After: { type: string }
+    sort: [-id]
+    filters: [After]
+    endpoints: [list]

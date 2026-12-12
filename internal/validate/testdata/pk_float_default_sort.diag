@@ -1,0 +1,5 @@
+lapigo.yaml:4:7: primary key "id" has type "float", which may not be a sort key
+   4 |       id:    { type: float, pk: true }
+     |       ^^
+   float values include NaN and Infinity, which a JSON-encoded cursor cannot carry (spec §3.3 rule 4); with no `sort:` written, `list` pages by the primary key, `-id` (spec §3.3)
+   give `id` a sortable type, declare an explicit `sort:` that ends in another unique field, or list `endpoints:` without `list`

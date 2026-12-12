@@ -1,0 +1,4 @@
+lapigo.yaml:4:7: primary key "user" of entity "profile" must be a plain uuid field, not a belongsTo, because "profile" declares `create`
+   4 |       user:  { type: belongsTo, target: user, pk: true }
+     |       ^^^^
+   phase 1 mints a random uuid for the key of a created row, which would reference no row of "user" (spec §3.2); use a plain `type: uuid` key, or list `endpoints:` without `create` (client-supplied keys are tracked in #76)

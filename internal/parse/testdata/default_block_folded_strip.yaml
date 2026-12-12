@@ -1,0 +1,8 @@
+entities:
+  article:
+    fields:
+      id: { type: uuid, pk: true }
+      count:
+        type: int
+        default: >-
+          5

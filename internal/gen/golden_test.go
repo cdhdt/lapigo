@@ -46,6 +46,45 @@ var goldenCases = []string{
 	// no_list has `list` absent while the four other endpoints are present
 	// -- the one state the two fixtures above do not reach between them.
 	"no_list",
+
+	// blog is the cursor codec's corpus fixture: an ascending sort, an enum,
+	// a date and a string among the sort keys, and an entity with a
+	// two-word name. See the fixture's own header for why each is there.
+	"blog",
+
+	// store_shapes is the store package's corpus fixture: an ascending
+	// three-key sort over int, date and uuid, a bigint version, an immutable
+	// field and a non-primary-key `default: uuid`. See the fixture's own
+	// header for why each is there.
+	"store_shapes",
+
+	// name_near_misses holds the legal neighbours of the names internal/validate
+	// rejects for colliding or for being a file the Go toolchain skips (issues
+	// #70, #73, #75). It is here so that the compile tier builds them: a
+	// validator that rejected too little is caught by the tests in
+	// name_collisions_test.go, one that rejected too much is not -- this
+	// fixture is what fails then.
+	"name_near_misses",
+
+	// store_times is the store package's time corpus: the four shapes of a
+	// time column -- timestamp and date, nullable and not -- that the row
+	// scanner converts to UTC. See the fixture's own header.
+	"store_times",
+
+	// store_copies is the committed hook's copy corpus: a required json and a
+	// required decimal member, which the model holds by value and which still
+	// share memory, and an optional enum. See the fixture's own header.
+	"store_copies",
+
+	// store_filters is the list filter corpus (issue #116): a filter of every
+	// type, tried one value at a time against Postgres. See the fixture's own
+	// header.
+	"store_filters",
+
+	// store_enum_keys is the enum primary key corpus (issue #114): the key's
+	// type is declared in model and named qualified in hooks and store. See
+	// the fixture's own header.
+	"store_enum_keys",
 }
 
 // TestGolden_NoOrphanFixtures fails on a testdata/*.yaml that no case runs.

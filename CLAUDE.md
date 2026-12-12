@@ -31,7 +31,7 @@ from their toolchain without rewriting their application.
 
 ## Project status
 
-**Phase 1, in build. Steps 1-6 of the build order are merged; step 7 is in progress.**
+**Phase 1, in build. Steps 1-6 of the build order are merged; step 7 is done on `integration/step7` and awaits its merge into `develop`.**
 
 The architecture is settled (see below) and the phase 1 specification is
 **accepted**: `docs/superpowers/specs/2026-08-15-phase1-core-design.md`,
@@ -47,7 +47,7 @@ from revision 1 — so a change that reopens one of those needs an issue.
 | 4. DDL emitter: `CREATE TABLE`, constraints, indexes from §7.2 | done — `4f1c8d4` |
 | 5. Template engine, formatting, determinism, staging, lock | done — `e09bba8` (write pipeline, lock), `de09998` (plan, render, format, declaration-set check) |
 | 6. Hooks interfaces and no-op implementations, plus `model`'s `Optional[T]` and the `CreateInput`/`UpdateInput` struct types (§6.5) their signatures require | done — `3f5e738` |
-| 7. Input validation (`Validate() error`, §6.5), store, cursor encoding, keyset predicate | **in progress** — issue #28; draft PRs #64 (cursor codec) and #65 (`Validate()`); store, keyset predicate and `limit+1` peek remain |
+| 7. Input validation (`Validate() error`, §6.5), store, cursor encoding, keyset predicate | done — `integration/step7` (issue #28) |
 | 8. Handlers, error envelope, router, resource bounds | not started |
 | 9. `lapigo new`, `lapigo gen` | not started |
 
@@ -58,12 +58,13 @@ What exists under `internal/`: `source`, `diag`, `ir`, `parse`, `validate`,
 The order in §10 is a real dependency order, not a preference: hooks precede
 the store because the store invokes them inside their transaction, and the
 handlers depend on the store's types and cursor encoding. Step 5 carries a
-debt recorded in spec §10 on `internal/validate`'s `reservedMethodNames`.
-Half of it is closed: `internal/gen`'s declaration-set test (`de09998`)
+debt recorded in spec §10 on `internal/validate`'s `reservedMethodNames`, and
+step 7 closed the last of it: `internal/gen`'s declaration-set test (`de09998`)
 asserts, per package and in both directions, that the table of §5.6 equals
-what the templates render. The other half, the containment check (every method
-name emitted is reserved), is not checkable before step 7's `Validate()` lands
-(spec §13, 2026-09-11). Do not start a step whose predecessor is not merged.
+what the templates render, and, now that `Validate()` has landed (spec §13,
+2026-09-11), `TestDeclarationSet_MethodsOnCoveredReceiversAreReserved` asserts
+the containment (every method name emitted on a covered receiver is reserved).
+Do not start a step whose predecessor is not merged.
 
 Step 6's row was corrected on 2026-09-11 (spec §13): §6.3's hook signatures
 name `*model.<Entity>CreateInput`/`UpdateInput` outright, so those two struct

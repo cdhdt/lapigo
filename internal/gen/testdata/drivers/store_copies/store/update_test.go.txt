@@ -1,0 +1,135 @@
+package store
+
+// This file is not Go source in this repository: it is the update driver
+// TestGeneratedStore_Postgres copies, as update_test.go, into the store
+// package of the `store_copies` fixture's generated module, with __MODULE__
+// replaced by that module's path.
+//
+// It is create_test.go's twin, for AfterUpdateCommitted: the `full` fixture's
+// driver covers the nullable json and decimal members, whose model type is a
+// pointer; this one covers what that fixture cannot, a json and a decimal
+// member that are REQUIRED, so that the model holds them by value, and a
+// nullable enum. The committed hook's copy has to be independent of the
+// returned row for those too.
+//
+// Every identifier it declares starts with `upd` or `update`, so that the
+// create driver beside it cannot collide with it.
+
+import (
+	"context"
+	"encoding/json"
+	"math/big"
+	"reflect"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODULE__/internal/gen/hooks"
+	"__MODULE__/internal/gen/model"
+)
+
+const updLedgerID = "11111111-1111-4111-8111-111111111111"
+
+// updateHooks is a LedgerHooks whose AfterUpdateCommitted is a function the
+// test supplies; every other hook is the embedded no-op.
+type updateHooks struct {
+	hooks.NoopLedgerHooks
+	committed func(ctx context.Context, a *model.Ledger)
+}
+
+func (h *updateHooks) AfterUpdateCommitted(ctx context.Context, a *model.Ledger) {
+	if h.committed != nil {
+		h.committed(ctx, a)
+	}
+}
+
+// TestLedgerUpdate_CommittedHookCannotChangeTheResult: the hook writes into the
+// slice behind the required json member, into the *big.Int and the exponent of
+// the required decimal, and through the pointer of the nullable enum. The
+// caller's row is untouched, and is what the database holds. It is run for a
+// patch that sets members and for an empty one, which reads the row instead of
+// writing it and hands the hook a copy all the same.
+func TestLedgerUpdate_CommittedHookCannotChangeTheResult(t *testing.T) {
+	cases := []struct {
+		name  string
+		patch func(in *model.LedgerUpdateInput)
+		want  func(id pgtype.UUID) *model.Ledger
+		db    [3]string // payload, amount and kind as the database holds them
+	}{
+		{
+			"patch",
+			func(in *model.LedgerUpdateInput) {
+				in.Payload.Set(json.RawMessage(`{"k":[3,4]}`))
+				in.Amount.Set(pgtype.Numeric{Int: big.NewInt(5678), Exp: -2, Valid: true})
+				in.Kind.Set(model.LedgerKindCredit)
+			},
+			func(id pgtype.UUID) *model.Ledger {
+				return &model.Ledger{
+					ID:      id,
+					Payload: json.RawMessage(`{"k": [3, 4]}`),
+					Amount:  pgtype.Numeric{Int: big.NewInt(5678), Exp: -2, Valid: true},
+					Kind:    ptr(model.LedgerKindCredit),
+				}
+			},
+			[3]string{`{"k": [3, 4]}`, "56.78", "credit"},
+		},
+		{
+			"empty patch",
+			func(*model.LedgerUpdateInput) {},
+			func(id pgtype.UUID) *model.Ledger {
+				return &model.Ledger{
+					ID:      id,
+					Payload: json.RawMessage(`{"k": [1, 2]}`),
+					Amount:  pgtype.Numeric{Int: big.NewInt(1234), Exp: -2, Valid: true},
+					Kind:    ptr(model.LedgerKindDebit),
+				}
+			},
+			[3]string{`{"k": [1, 2]}`, "12.34", "debit"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testConn(t)
+			resetTables(t, c)
+			ctx := context.Background()
+			if _, err := c.Exec(ctx, `INSERT INTO ledgers (id, payload, amount, kind) VALUES ($1, '{"k":[1,2]}', 12.34, 'debit')`, updLedgerID); err != nil {
+				t.Fatalf("seeding the ledger: %v", err)
+			}
+			id := mustUUID(t, updLedgerID)
+
+			var in model.LedgerUpdateInput
+			tc.patch(&in)
+
+			var seen string
+			h := &updateHooks{committed: func(_ context.Context, a *model.Ledger) {
+				// The hook is given the row: what it reads is what was stored.
+				seen = asJSON(a)
+
+				a.Payload[2] = 'X'
+				a.Amount.Int.SetInt64(1)
+				a.Amount.Exp = 7
+				*a.Kind = model.LedgerKindDebit
+			}}
+			got, err := (&LedgerStore{DB: c, Hooks: h}).Update(ctx, id, &in)
+			if err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+
+			want := tc.want(id)
+			if seen != asJSON(want) {
+				t.Errorf("the hook was given\n%s\nwant\n%s", seen, asJSON(want))
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("Update returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+			}
+
+			var payload, amount, kind string
+			if err := c.QueryRow(ctx, `SELECT payload::text, amount::text, kind FROM ledgers WHERE id = $1`, id).Scan(&payload, &amount, &kind); err != nil {
+				t.Fatalf("reading the row back: %v", err)
+			}
+			if got := [3]string{payload, amount, kind}; got != tc.db {
+				t.Errorf("the database holds payload=%s amount=%s kind=%s, want payload=%s amount=%s kind=%s", got[0], got[1], got[2], tc.db[0], tc.db[1], tc.db[2])
+			}
+		})
+	}
+}

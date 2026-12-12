@@ -1,0 +1,5 @@
+entities:
+  optional:
+    fields:
+      id: { type: uuid, pk: true }
+      doc: { type: json }

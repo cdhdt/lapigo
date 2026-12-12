@@ -1,0 +1,12 @@
+entities:
+  article:
+    fields:
+      id:       { type: uuid, pk: true }
+      category: { type: belongsTo, target: category }
+    sort: [-id]
+    endpoints: [get, list]
+  category:
+    fields:
+      slug: { type: string, pk: true }
+    sort: [-slug]
+    endpoints: [get]

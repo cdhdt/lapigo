@@ -1,0 +1,175 @@
+package store
+
+// This file is not Go source in this repository: it is the core driver
+// TestGeneratedStore_Postgres copies, as core_test.go, into the store package
+// of the `store_enum_keys` fixture's generated module, with __MODULE__
+// replaced by that module's path. It is about one thing: an entity whose
+// primary key is an enum (issue #114) gets, updates, deletes and lists by that
+// key, and the hook that is handed the key names its type, model.KindedKind.
+//
+// Every name here starts with "enumKey" or "Kinded": the drivers of a fixture
+// are compiled together into one package.
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+
+	"__MODULE__/internal/gen/hooks"
+	"__MODULE__/internal/gen/model"
+)
+
+func enumKeySeed(t *testing.T, c *pgx.Conn) {
+	t.Helper()
+	resetTables(t, c)
+	if _, err := c.Exec(context.Background(), `INSERT INTO kindeds (kind, label) VALUES ('a', 'first'), ('b', NULL)`); err != nil {
+		t.Fatalf("inserting the rows: %v", err)
+	}
+}
+
+func TestKindedGet_ByEnumKey(t *testing.T) {
+	c := testConn(t)
+	enumKeySeed(t, c)
+	ctx := context.Background()
+
+	got, err := (&KindedStore{DB: c}).Get(ctx, model.KindedKindA)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	want := &model.Kinded{Kind: model.KindedKindA, Label: ptr("first")}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Get returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+
+	// A key that is not in the table is a miss, not an error of another kind.
+	if _, err := c.Exec(ctx, `DELETE FROM kindeds WHERE kind = 'b'`); err != nil {
+		t.Fatalf("deleting the second row: %v", err)
+	}
+	_, err = (&KindedStore{DB: c}).Get(ctx, model.KindedKindB)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get of a missing key returned %v, want an error wrapping ErrNotFound", err)
+	}
+}
+
+func TestKindedUpdate_ByEnumKey(t *testing.T) {
+	c := testConn(t)
+	enumKeySeed(t, c)
+	ctx := context.Background()
+
+	var in model.KindedUpdateInput
+	in.Label.Set("renamed")
+	got, err := (&KindedStore{DB: c}).Update(ctx, model.KindedKindB, &in)
+	if err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	want := &model.Kinded{Kind: model.KindedKindB, Label: ptr("renamed")}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Update returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+
+	// Only the row of the key changed.
+	first, err := (&KindedStore{DB: c}).Get(ctx, model.KindedKindA)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if wantFirst := (&model.Kinded{Kind: model.KindedKindA, Label: ptr("first")}); !reflect.DeepEqual(first, wantFirst) {
+		t.Errorf("the other row is\n%s\nwant\n%s", asJSON(first), asJSON(wantFirst))
+	}
+}
+
+// kindedSpy is a BeforeDelete hook the way a project writes one: its
+// signature names the key's type, which is the declaration that did not
+// compile before issue #114.
+type kindedSpy struct {
+	hooks.NoopKindedHooks
+
+	beforeKey   model.KindedKind
+	beforeCalls int
+}
+
+func (h *kindedSpy) BeforeDelete(_ context.Context, _ pgx.Tx, id model.KindedKind) error {
+	h.beforeCalls++
+	h.beforeKey = id
+	return nil
+}
+
+func TestKindedDelete_ByEnumKeyHandsTheHookTheKey(t *testing.T) {
+	c := testConn(t)
+	enumKeySeed(t, c)
+	ctx := context.Background()
+
+	h := &kindedSpy{}
+	got, err := (&KindedStore{DB: c, Hooks: h}).Delete(ctx, model.KindedKindA)
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	want := &model.Kinded{Kind: model.KindedKindA, Label: ptr("first")}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Delete returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+	if h.beforeCalls != 1 {
+		t.Fatalf("BeforeDelete ran %d times, want 1", h.beforeCalls)
+	}
+	if h.beforeKey != model.KindedKindA {
+		t.Errorf("BeforeDelete was given %q, want %q", h.beforeKey, model.KindedKindA)
+	}
+
+	var left []string
+	rows, err := c.Query(ctx, `SELECT kind FROM kindeds ORDER BY kind`)
+	if err != nil {
+		t.Fatalf("listing the rows left: %v", err)
+	}
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			t.Fatalf("scanning: %v", err)
+		}
+		left = append(left, k)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("listing the rows left: %v", err)
+	}
+	if want := []string{"b"}; !reflect.DeepEqual(left, want) {
+		t.Errorf("the rows left are %v, want %v", left, want)
+	}
+
+	_, err = (&KindedStore{DB: c}).Delete(ctx, model.KindedKindA)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Delete of a deleted key returned %v, want an error wrapping ErrNotFound", err)
+	}
+}
+
+// The key is the sort key, and its type is what the cursor carries: two pages
+// of one row each, in descending key order, joined by a cursor that names the
+// enum member the first page ended on.
+func TestKindedList_PagesByEnumKey(t *testing.T) {
+	c := testConn(t)
+	enumKeySeed(t, c)
+	ctx := context.Background()
+	s := &KindedStore{DB: c}
+
+	page1, next, err := s.List(ctx, KindedListQuery{Limit: 1})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if want := []model.Kinded{{Kind: model.KindedKindB}}; !reflect.DeepEqual(page1, want) {
+		t.Errorf("the first page is\n%s\nwant\n%s", asJSON(page1), asJSON(want))
+	}
+	if next == nil {
+		t.Fatal("the first page has no next cursor")
+	}
+
+	page2, next2, err := s.List(ctx, KindedListQuery{Limit: 1, After: *next})
+	if err != nil {
+		t.Fatalf("List after the cursor: %v", err)
+	}
+	if want := []model.Kinded{{Kind: model.KindedKindA, Label: ptr("first")}}; !reflect.DeepEqual(page2, want) {
+		t.Errorf("the second page is\n%s\nwant\n%s", asJSON(page2), asJSON(want))
+	}
+	if next2 != nil {
+		t.Errorf("the last page has the next cursor %q, want none", *next2)
+	}
+}

@@ -1,0 +1,161 @@
+package store
+
+// This file is not Go source in this repository: it is the delete driver
+// TestGeneratedStore_Postgres copies, as delete_test.go, into the store
+// package of the `store_times` fixture's generated module, with __MODULE__
+// replaced by that module's path. It is about one thing: a Delete whose key is
+// a time hands BeforeDelete the key the statement deletes by.
+//
+// pgx encodes a date from the zone of the value it is given, so the store
+// binds every time.Time key in UTC (plan B.11). A hook that is given the
+// caller's own value, in the caller's zone, and looks the row up with it,
+// reads another calendar day than the one the store is about to delete: a
+// BeforeDelete guard ("refuse to delete a locked row") then checks one row and
+// lets another go.
+//
+// Every name here starts with "del" or "Delete": the drivers of a fixture are
+// compiled together into one package.
+
+import (
+	"context"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"__MODULE__/internal/gen/hooks"
+	"__MODULE__/internal/gen/model"
+)
+
+// delNewYork is UTC-5, with no tzdata to load: 23:30 on the 2nd there is
+// 04:30 on the 3rd in UTC.
+var delNewYork = time.FixedZone("EST", -5*60*60)
+
+// calendarSpy is a BeforeDelete guard the way a project writes one: it looks
+// the row up with the key it was given, in the hook's transaction, and
+// remembers both.
+type calendarSpy struct {
+	hooks.NoopCalendarHooks
+
+	beforeID    time.Time
+	beforeLabel *string
+	beforeCalls int
+}
+
+func (h *calendarSpy) BeforeDelete(ctx context.Context, tx pgx.Tx, id time.Time) error {
+	h.beforeCalls++
+	h.beforeID = id
+	return tx.QueryRow(ctx, `SELECT label FROM calendars WHERE day = $1`, id).Scan(&h.beforeLabel)
+}
+
+// tickSpy is the same for the entity keyed by a timestamp.
+type tickSpy struct {
+	hooks.NoopTickHooks
+
+	beforeID    time.Time
+	beforeCalls int
+}
+
+func (h *tickSpy) BeforeDelete(_ context.Context, _ pgx.Tx, id time.Time) error {
+	h.beforeCalls++
+	h.beforeID = id
+	return nil
+}
+
+// 23:30 on January 2nd in New York is January 3rd in UTC. The store deletes
+// the 3rd, so that is the row BeforeDelete must be able to read with the key it
+// gets: not the 2nd, which is what the caller's own value names to pgx.
+func TestCalendarDelete_BeforeDeleteSeesTheKeyThatIsDeleted(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO calendars (day, label) VALUES ('2026-01-02', 'second'), ('2026-01-03', 'third')`); err != nil {
+		t.Fatalf("inserting the rows: %v", err)
+	}
+
+	key := time.Date(2026, 1, 2, 23, 30, 0, 0, delNewYork)
+	if key.Day() != 2 {
+		t.Fatalf("the key is %v: the test could not tell a store that binds UTC from one that does not", key)
+	}
+
+	h := &calendarSpy{}
+	got, err := (&CalendarStore{DB: c, Hooks: h}).Delete(ctx, key)
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	want := &model.Calendar{
+		Day:   time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC),
+		Label: ptr("third"),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Delete returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+
+	if h.beforeCalls != 1 {
+		t.Fatalf("BeforeDelete ran %d times, want 1", h.beforeCalls)
+	}
+	if h.beforeLabel == nil {
+		t.Errorf("BeforeDelete found no label with the key it was given, want the row that is deleted, %q", "third")
+	} else if *h.beforeLabel != "third" {
+		t.Errorf("BeforeDelete read the row labelled %q with the key it was given, want the row that is deleted, %q", *h.beforeLabel, "third")
+	}
+	if wantID := time.Date(2026, 1, 3, 4, 30, 0, 0, time.UTC); !reflect.DeepEqual(h.beforeID, wantID) {
+		t.Errorf("BeforeDelete was given %v, want %v", h.beforeID, wantID)
+	}
+
+	var days []string
+	rows, err := c.Query(ctx, `SELECT day::text FROM calendars ORDER BY day`)
+	if err != nil {
+		t.Fatalf("listing the rows left: %v", err)
+	}
+	for rows.Next() {
+		var day string
+		if err := rows.Scan(&day); err != nil {
+			t.Fatalf("scanning: %v", err)
+		}
+		days = append(days, day)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("listing the rows left: %v", err)
+	}
+	if want := []string{"2026-01-02"}; !reflect.DeepEqual(days, want) {
+		t.Errorf("the rows left are %v, want %v", days, want)
+	}
+}
+
+// A timestamp key finds its row in any zone, so the statement cannot tell
+// whether the store converted it; BeforeDelete can: it is handed the UTC value
+// the statement binds, not the caller's.
+func TestTickDelete_BeforeDeleteIsGivenTheKeyInUTC(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO ticks (at, label) VALUES ('2026-01-03 04:30:00+00', 'tick')`); err != nil {
+		t.Fatalf("inserting the row: %v", err)
+	}
+
+	key := time.Date(2026, 1, 2, 23, 30, 0, 0, delNewYork)
+	h := &tickSpy{}
+	got, err := (&TickStore{DB: c, Hooks: h}).Delete(ctx, key)
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	want := &model.Tick{
+		At:    time.Date(2026, 1, 3, 4, 30, 0, 0, time.UTC),
+		Label: ptr("tick"),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Delete returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+	if h.beforeCalls != 1 {
+		t.Fatalf("BeforeDelete ran %d times, want 1", h.beforeCalls)
+	}
+	if wantID := time.Date(2026, 1, 3, 4, 30, 0, 0, time.UTC); !reflect.DeepEqual(h.beforeID, wantID) {
+		t.Errorf("BeforeDelete was given %v, want %v", h.beforeID, wantID)
+	}
+}

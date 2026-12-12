@@ -2,7 +2,7 @@
 
 Status: **accepted**, revision 2
 Date: 2026-08-15
-Amended: through 2026-09-11 — every amendment is listed in §13
+Amended: through 2026-12-12 — every amendment is listed in §13
 
 Revision 2 follows an adversarial review of revision 1 conducted against live
 PostgreSQL 17.10 and 18.6, pgx v5.10.0, Go 1.26.5 and goccy/go-yaml v1.19.2.
@@ -327,9 +327,9 @@ entities:
 | `unique` | `UNIQUE` constraint. Makes the field eligible as a sort tiebreaker. |
 | `max` | Maximum length for `string`. Emits `varchar(n)` **and** a validation check. |
 | `values` | Enum members. Emits a `CHECK` constraint. |
-| `target` | `belongsTo` target entity. |
+| `target` | `belongsTo` target entity. Its primary key may be of any type but `enum` (§13, 2026-12-12, #114). |
 | `on_delete` | `restrict` (default), `cascade`, `set_null`. |
-| `default` | `now`, `uuid`, or a literal. **Supplied at insert when the request omits the field.** The field stays settable — a client may send it on create and on update (§6.5). |
+| `default` | `now`, `uuid`, or a literal. **Supplied at insert when the request omits the field.** The field stays settable — a client may send it on create and on update (§6.5). The validator refuses a default the column cannot hold — see §3.1.1. |
 | `readonly` | Persisted and returned, **never accepted from a request** — not on create, not on update. This, not `default:`, is how a field is made unsettable. |
 | `immutable` | Accepted on create, rejected on update. |
 | `version` | Optimistic concurrency column. At most one per entity, and constrained by §3.6. Excluded from both input types (§6.5). |
@@ -345,6 +345,80 @@ a CRUD API in which the status can never be changed, and it deleted the
 commonest field shape in the format: optional, with a fallback. `default:` now
 means only what its name says, and the two options compose:
 `default: now, readonly: true` is the `created_at` shape, spelled out.
+
+#### 3.1.1 What a `default:` may be
+
+A default is written into the migration (§13, 2026-08-22: `now` as `CURRENT_TIMESTAMP`, a
+literal as a quoted SQL string Postgres coerces to the column's type, `uuid`
+not at all) and into the enum's `CHECK`. One the column cannot hold applies
+cleanly and then fails every create that leaves the field out, a `500` from a
+schema that validated clean (#68). The validator therefore refuses it, with the
+diagnostic on the value after `default:`. Postgres decides what "cannot hold"
+means, and the validator's test tier applies the emitted DDL, and a row that
+relies on the default, to a real server for every verdict it reaches.
+
+| Field type | A literal default must be |
+|---|---|
+| `enum` | exactly one of `values:` (the `CHECK` is a case-sensitive `IN` list) |
+| `string` with `max:` | at most `max` characters — runes, as `varchar(n)` counts them |
+| `string`, `text` | any text without NUL |
+| `int`, `bigint` | a whole number in decimal digits within 32 / 64 bits |
+| `float` | a JSON-grammar number within double precision (no `NaN`, no `Infinity`) |
+| `decimal` | a JSON-grammar number within numeric's limits (131072 digits before the point, scale at most 16383) |
+| `bool` | `true` or `false`, any case |
+| `date` | `YYYY-MM-DD`, a real day, year 0001 to 9999 |
+| `timestamp` | RFC 3339 with an explicit offset, year 0001 to 9999, at most six fractional digits |
+| `uuid` | `8-4-4-4-12` hexadecimal digits |
+| `json` | valid JSON that `jsonb` stores (no `\u0000`, no unpaired `\uD800`-`\uDFFF` surrogate escape, numbers within numeric's limits) |
+
+`default: now` keeps its meaning and is accepted on `timestamp` and `date`
+fields only; `default: uuid` on `uuid` and `text` fields, and on a `string`
+whose `max:` is at least 36, the length of what it mints. Either on another
+type is rejected: the DDL does not apply (`now` on an `int`), the first
+create fails (`uuid` on an enum), or the column fills with text that is not
+what the keyword means (`now` on a `text`). A NUL character in any literal is rejected.
+
+**How a `default:` is written** is settled by the parser, before any of the
+above applies (§13, 2026-12-12, #84). `now` and `uuid` are keywords only when
+written bare; `default: 'now'` and `default: "uuid"` are the text they spell,
+which is how an enum with a member called `now` defaults to it. A string is
+read as its value, quotes and escapes decoded. A number or a boolean is read
+as written, which is what the grammar in the table is stated against. Five
+forms are refused with a diagnostic on the value, never interpreted: a YAML
+null (`~`, `null`, `Null`, `NULL`, or nothing after `default:`), a block scalar
+(`|`, `>-`), a tag (`!!str`, `!custom`, `!!null`, a verbatim
+`!<tag:yaml.org,2002:str>`, or a tag with nothing after it), an anchor and an
+alias. Each one has a source token that is not its value, and a quoted scalar
+says the same thing without any of them: a field with no default leaves
+`default:` out, and the text `null` is `default: "null"`. On a `json` field the
+same quoted form is the JSON null, which is how one is written now that the
+bare `null` is refused (§13, 2026-12-12, #94). The diagnostic for a tag on a
+`default:` underlines the whole tag, and one for an anchor or an alias
+underlines its name as well as its sigil. The wording of a refused tag is not
+one sentence: a tag the YAML library builds a node for on a `default:` says
+`` field `x` `default` must not carry a tag (`!!str`) ``, and one it fails on
+(a tag with no value, a verbatim tag in a flow mapping, a tag against a closing
+bracket) says `` `default` must not carry a tag (`!!str`) ``, without the
+field's name. The hint is the same for both. Off a `default:`, only the second
+kind is worded as a tag; one the library does parse is read by the check of the
+key it sits on (§13, 2026-12-12, #95).
+
+The validator is deliberately **stricter than Postgres** where the server's
+leniency depends on its version or session settings, or would not survive the
+generated JSON API: `0x10`, `1_000`, `+5` and surrounding blanks for an
+integer; `yes`/`on`/`1` for a bool; `today`, `12/12/2026` and `infinity` for
+a date; an offset-less timestamp (read in the session's time zone, so one
+migration could store two instants); `NaN` and `Infinity`; and a `varchar(n)`
+default whose only excess is trailing blanks (Postgres truncates those
+silently, so the stored default would not be the one written); and a zero
+whose positive exponent has more than seven digits (`0e99999999`), which
+Postgres reads as zero up to an exponent of 1073741823 (a larger one, or a
+negative one of that width such as `0e-99999999`, is `value overflows numeric
+format` on the server too, so the validator is not stricter there) and which
+the validator refuses before looking at the mantissa (§13, 2026-12-12, #86,
+#110). Every such row is listed, with its reason, in
+`internal/validate/defaults_corpus_test.go`, and the database test fails on a
+row that is stricter without saying why.
 
 `readonly:` subsumes `immutable:` — a field never accepted from a request is
 also never accepted on update — so writing both is legal and redundant.
@@ -398,7 +472,9 @@ three states.
 
 `uuid` primary keys are generated in Go with `crypto/rand` (RFC 4122 v4, about
 fifteen lines, no dependency), not by a database default, so create returns the
-identifier without a round trip and the code stays portable.
+identifier without a round trip and the code stays portable. This is also why an
+entity that declares `create` must have a plain `uuid` primary key: no other
+key type has a value minted for it (§13, 2026-12-12).
 
 ### 3.3 Sort constraints, enforced by the validator
 
@@ -415,7 +491,17 @@ runs:
   unambiguous default tiebreaker — rule 2 is satisfied automatically, with
   `Entity.Sort.Desc` set to `true`. The synthesized `SortKey`'s `Span` is the
   zero `source.Span`: nothing was written in the schema file for a diagnostic
-  to ever blame (`source.Bare`'s own contract).
+  to ever blame (`source.Bare`'s own contract). The same goes for rule 4 below:
+  when the synthesized key's type is not a legal sort key, the validator blames
+  the **primary key's own declaration** — never a position-less diagnostic, and
+  never advice to "remove the key from `sort`" — and its hint names the real
+  fixes: a sortable key type, an explicit `sort:` ending in another unique
+  field, or no `list` endpoint. When the key is a `belongsTo`, it names the
+  target's primary key the type comes from instead of asking the `belongsTo`
+  for a type it cannot have (§13, 2026-12-12, #103). An entity **without `list`** is not checked at
+  all, since nothing is paginated and no cursor is built from the key (§13,
+  2026-12-12). A `sort:` the author did write is checked where it was written,
+  `list` or not.
 - **Writing `sort: []` explicitly is a parse-time error.** The author asked
   for a keyset scan with no tiebreaker, spelled out, and is told so directly —
   a parse diagnostic blaming the empty `[]` — rather than having it silently
@@ -438,10 +524,11 @@ clean parse (zero diagnostics).
    such rows vanish from every page after the seek applies, and a cursor holding
    a `NULL` loses everything after it. Invisible row loss in production is
    strictly worse than a build-time complaint.
-4. **No key may be `decimal` or `json`.** `pgtype.Numeric` marshals to a bare
-   JSON number, which any generic decoder routes through `float64`, defeating
-   the exactness the type exists for. Allowed as fields and filters, not as sort
-   keys.
+4. **No key may be `decimal`, `float` or `json`.** `pgtype.Numeric` marshals to
+   a bare JSON number, which any generic decoder routes through `float64`,
+   defeating the exactness the type exists for; a `float` can hold `NaN` and
+   `Infinity`, which a JSON cursor cannot carry (§13, 2026-12-12). Allowed as
+   fields and filters, not as sort keys.
 5. **Mutable sort keys warn.** A row whose sort value changes can move relative
    to a live cursor. Inherent to keyset pagination, not a bug — a warning plus
    documentation, not an error.
@@ -832,6 +919,24 @@ identifiers; leading digits and empty results; case collisions after export
 method (`validate` → `Validate`); collision with an identifier the generated
 package already exports.
 
+**A leading digit is checked on the identifier the generator emits.** The
+identifier grammar admits `_1x`, the conversion to a Go name drops every
+underscore, and the Go name `1x` is not an identifier. The validator rejects
+every entity, field and `belongsTo` whose Go name (for a `belongsTo`, its
+foreign-key field's `<Name>ID`) begins with a digit, at the name's own span; an
+enum type or constant built on a name already reported is not reported again,
+and a name rejected for this reason is left out of the validator's collision
+comparisons (entities, enum types and constants, input types, hooks types)
+rather than blamed on a sibling. That sentence stops there: two **fields** of
+one entity whose Go names are equal are compared by `internal/parse`
+(`checkFieldCollisions`) before the validator runs, on every field whose name
+is a valid identifier, so `_1x` and `__1x` as fields of one entity are
+reported as a collision as well as for their leading digit. An enum **value** is not rejected for beginning
+with a digit: the constant is `EnumGoType + GoName`, so `1x` on `article.status`
+is `ArticleStatus1x`, valid Go. The rule applies to the constant's identifier
+all the same, and so reaches a value only behind a type name that already
+begins with a digit.
+
 #### What the generated packages declare
 
 "Collision with an identifier the generated package already exports" was
@@ -854,8 +959,11 @@ purpose: `internal/validate`'s `reservedMethodNames` is a list of *method* names
 types), so a table that predicted only types would leave §10's debt exactly
 where it was. Unexported names are in the set for the opposite reason — a
 generated `scanArticle` row helper is a real declaration and its drift is real
-drift — and including them costs the collision check nothing, since a
-schema-derived name is always export-cased and can never equal one.
+drift. Nothing about casing keeps a schema-derived name from equalling a fixed
+one: `store`'s cursor codec derives unexported names from the schema, and the
+first scheme for them (`<e>Cursor`, `encode<E>Cursor`) collided with the fixed
+`encodeCursor` for an entity named `encode`. What does is the construction
+described under the table's `store` rows below.
 
 For every entity with Go name `E`, and every enum field of that entity with Go
 name `F`, **conditioned on that entity's endpoint set** (§6.2's escape hatch 4
@@ -864,7 +972,7 @@ means the set is not fixed):
 | Package | Always | Only when |
 |---|---|---|
 | `model` | `E`, `EF`, one `EF<Value>` per enum member | `ECreateInput` (step 6) and `ECreateInput.Validate` (step 7) — `HasCreate()`; `EUpdateInput` (step 6) and `EUpdateInput.Validate` (step 7) — `HasUpdate()` |
-| `store` | `EStore`, `scanE` | `EListQuery` and `EStore.List` — `HasList()`; `EStore.Get` — `HasGet()`; `EStore.Create` — `HasCreate()`; `EStore.Update` — `HasUpdate()`; `EStore.Delete` — `HasDelete()` |
+| `store` | `EStore`, `EStore.conn` | `scanE` — the entity has at least one endpoint (`endpoints: []` has none, and a scanner nothing calls is a dead declaration); `EStore.hooksOrNoop` — `HasCreate()`, `HasUpdate()` or `HasDelete()`; `fingerprintECursor`, `keysECursor`, `decodedECursor`, `encodeECursor`, `decodeECursor` — `HasList()` (the cursor codec); `EListQuery` and `EStore.List` — `HasList()`; `EStore.Get` — `HasGet()`; `EStore.Create` — `HasCreate()`; `EStore.Update` — `HasUpdate()`; `EStore.Delete` — `HasDelete()` |
 | `hooks` | — | `EHooks`, `NoopEHooks`, and one method trio per generated write operation — `HasCreate()`, `HasUpdate()`, `HasDelete()` respectively |
 | `httpapi` | lands with step 8 | — |
 
@@ -884,8 +992,8 @@ and every package has one:
 
 | Package | Fixed |
 |---|---|
-| `model` | `Optional[T]` and its methods (§6.5) |
-| `store` | the cursor encoder, decoder and decode-error type (§7.4) |
+| `model` | `Optional[T]` and its methods (§6.5); `ValidationError` and its `Error` method (§6.5, §6.7); and, only when some entity has a `json` member that `Validate` checks, `jsonbRefusal` with its two helpers `jsonbUnit` and `jsonbNumberFits` (§6.5). Files `optional.go` and `validate.go` |
+| `store` | every name is **conditional**, and each is declared only when some entity needs it. `store.go`, for any entity: `DB`, `ErrNotFound`, `queryTimeout`. `sql.go`, when some entity has `list`, `create` or `update`: `sqlBuilder` and its methods `lit`, `bind` and `query`. `write.go`, when some entity has `create`, `update` or `delete`: `ErrConflict`, `ErrVersionConflict`, `ErrInvalidValue`, `mapWriteError`. `list.go`, when some entity has `list`: `DefaultLimit`, `MaxLimit`, `ErrInvalidQuery`. `uuid.go`, when some entity has `create`: `newUUID`. `cursor.go`, when some entity has `list` (§7.4): `ErrInvalidCursor`, `cursorEnvelope`, `cursorFormatVersion`, `encodeCursor`, `decodeCursorKeys`, and, only when a listing entity sorts on a uuid or on a timestamp or date, the strict wire types `cursorUUID` and `cursorTime` with their `MarshalJSON` and `UnmarshalJSON` |
 | `hooks` | `Error`, its `Error` method, `NewValidationError` (§6.4) |
 | `httpapi` | the router constructor (§6.2), the request-id middleware (§6.9.6), `respondError` (§6.7) |
 
@@ -894,16 +1002,164 @@ schema-derived name may not collide with and as declarations the equality test
 must predict — a per-entity table alone would fail direction 1 on the first
 package-level helper anyone writes.
 
+A fixed **file** is as much a collision domain as a fixed identifier. `model`
+writes one file per entity, `<entity>.go`, beside its fixed `optional.go` and
+`validate.go`; an entity named `validate` or `optional` would make two output
+files claim one path, and an entity `validation_error`, or an enum field
+`error` on an entity `validation`, would emit `ValidationError` twice. The
+validator rejects each, attributed to the entity's or the enum field's own
+span like every other §5.6 collision, and compares file names
+case-insensitively (a path is not case-sensitive on every filesystem the output
+may land on; an identifier is). The table of fixed names lives in
+`internal/validate` and is linked to the templates the same way the rest of
+§5.6 is: `internal/gen` renders the schema with **no entities**, which by
+construction produces exactly the fixed set, and asserts the table equals it
+in both directions. `model` and `hooks` have a row; `httpapi` adds its own with
+the commit that gives it fixed declarations, and a package that renders fixed
+content before its row exists is on an explicit inventory, so a package cannot
+become fixed and be forgotten. `model`'s three jsonb helpers are **conditional**
+rows of the same table: each is a fixed identifier exactly when some entity has
+a `json` member in an input type it has (`ir.Entity.HasCreate`/`HasUpdate`, and
+a field visible on that input type), the condition `internal/gen` reads as
+`jsonbHelperFor` and a test holds the two to. The equality test takes the
+conditional identifiers a schema makes the templates declare out of the
+rendered set before comparing, so one the templates declare and the table does
+not state fails it. They are unexported, and every name derived from a schema
+begins with an upper-case ASCII letter or a digit (the identifier grammar is
+ASCII and `goName` capitalises its first letter), so no schema can produce one
+today; the rows are the validator's statement of the full declared set, and the
+rejection that stands in the way if that premise ever fails. `hooks`' row is `Error`, `NewValidationError` and
+`error.go`: no schema-derived hooks identifier can equal the first two (every
+one ends in `Hooks`, a premise a test pins), but an entity `error` **with a write
+operation** is written to `hooks/error.go`, and the validator rejects it; one
+without a write operation has no file in `hooks` and is legal. `store` has a row
+too, and every one of its names is **conditional**: the store renders nothing
+for the empty schema, and each concern's fixed file, with the names in it, is
+written only when some entity needs it (`store.go` with `DB`, `ErrNotFound` and
+`queryTimeout` for any entity; `sql.go` with `sqlBuilder` for an entity that has
+`list`, `create` or `update`; `write.go` with `ErrConflict`, `ErrVersionConflict`,
+`ErrInvalidValue` and `mapWriteError` for one that writes; `list.go` with
+`DefaultLimit`, `MaxLimit` and `ErrInvalidQuery`, and `cursor.go` with the cursor
+codec's names, for one that lists; `uuid.go` with `newUUID` for one that
+creates; `cursorUUID` and `cursorTime` as §7.4 says). The conditions are the
+templates' own, and `internal/gen`'s `TestStoreFixedNames_EqualWhatTheTemplatesRender`
+renders the fixture matrix and one entity per subset of the five endpoints
+under three sorts to hold the table to them in both directions. The next
+paragraph says why no schema-derived name can collide with any of them.
+
+**Names compared within a package are the ones the templates emit, under the
+templates' own conditions.** The `model` comparison covers, beside the entity,
+its enum types and constants, `<E>CreateInput` when the entity has `create` and
+`<E>UpdateInput` when it has `update`: entity `article` and an entity
+`article_create_input`, or an enum field `create` with a value `input` on
+`article`, are one identifier, and the validator rejects them (issue #75). The
+`hooks` comparison is its own namespace, `<E>Hooks` and `Noop<E>Hooks` for every
+entity with at least one of create, update and delete (`ir.Entity.HasWrite`, the
+predicate the generator reads as well): `Noop` + `Article` + `Hooks` is also
+`NoopArticle` + `Hooks`, so `article` and `noop_article` collide there while
+passing every `model` comparison (issue #70). Two declarations built on the same
+entity Go name are not reported again: that pair is the entity collision, already
+reported once. `internal/gen`'s `TestDerivedNames_EqualWhatTheTemplatesRender`
+renders the fixture matrix and asserts, in both directions, that the identifiers
+and files `internal/validate` derives equal the rendered ones.
+
+**A per-entity file name must be one the Go toolchain builds, and must not
+differ from another's only in case.** `model` and `hooks` write `<entity>.go`.
+The toolchain gives three kinds of name a meaning: a name ending in `_test` is a
+test file, left out of the build; a name ending in a GOOS or GOARCH word
+(`event_linux`, `job_amd64`, `report_windows_arm64`) is restricted to that
+platform; a name beginning with `_` is skipped. Each silently removes the
+entity's declarations from the build, and the error appears in the packages that
+use them (`undefined: model.LoadTest`). The validator rejects such an entity at
+its name, the more conservative of rejecting and renaming the file, which would
+make the output path a function of a platform list Go extends (issue #73). The
+rule is go/build's, order and quirks included (everything before the name's
+first underscore is ignored, so `windows_arm64` is constrained by its
+architecture alone; a platform word that is the whole name, with no underscore,
+is just a name), and the words are `internal/syslist`'s `KnownOS` and
+`KnownArch`, which a test parses out of the GOROOT it runs on and requires equal
+to the validator's list in both directions; a second test asks `go/build`
+itself, on a corpus of file names, which it builds. An entity whose Go name
+begins with a digit is not also reported for its file (it is rejected already).
+Two entities whose files differ only in case (`abc`, `aBc`) are rejected too,
+which `go build` refuses on every filesystem; `model` carries every entity's
+file, and a pair that collides in `hooks` or `store` collides in `model`, so the
+comparison is made once, on `model`'s (a test pins that `hooks`' files are a
+subset of `model`'s). Two entities with one Go name (`abc`, `Abc`) are not
+compared for their files: the identifier collision already rejects the pair at
+the same span, and renaming either fixes both, so it is one diagnostic. The
+rule is one diagnostic per name, so `_x_test` is told about its leading
+underscore alone, and the rename the hint leads to (`x_test`) is refused for its
+`_test` suffix in a second round (§13, 2026-12-12). `store` names its
+per-entity files `<entity>_<concern>.go`
+and is out of the toolchain-name rules by construction.
+
+**A filter's Go name must not be a member `<E>ListQuery` has of its own.** A
+filter of an entity that lists is a member of its query type, named after the
+field's Go name, and the type already has `Limit` (the page size) and `After`
+(the page cursor). The wire-name rule of §6.9.4 compares `limit` and `after`
+literally, so it cannot see `limit_`, `Limit` or `lImit`, whose Go name is
+`Limit`; the validator compares the Go name, at the `filters:` entry, for every
+entity that has `list` (an entity without it has no query type). A filter whose
+wire name is already reserved is reported once, for that. The two members are a
+table in `internal/validate` (`ListQueryFixedMembers`) that
+`internal/gen`'s `TestListQueryFixedMembers_EqualWhatTheTemplateRenders` holds
+to the rendered query type in both directions (issue #115).
+
+**`store`'s derived names collide with nothing, by construction; the validator
+compares them all the same.** The validator derives the store's identifiers
+(`EStore`, `scanE` when the entity has an endpoint, `EListQuery` and the cursor
+codec's five names when it lists) and compares them to each other and to the
+fixed ones like those of `model` and `hooks`, so a form that breaks the
+construction below is a diagnostic at the entity and not code that does not
+compile; for every identifier the grammar admits it never fires, and
+`internal/gen`'s `TestStoreDerivedNames_NeverCollide` computes that over every
+join of up to three hostile words, against the fixed names, with
+`TestStoreDerivedNames_CheckerSeesAConstructorForm` showing the checker refuse
+the `New<E>Store` form that B.2 of the step 7 plan rejected for exactly this
+class. The guarantee itself lives in how the names are built. Each of the five
+cursor names is `prefix + E + "Cursor"`, where the prefix is one of
+`fingerprint`, `keys`, `decoded`, `encode`, `decode` — a non-empty run of
+lower-case letters — and `E` is the entity's Go name. That is sufficient for
+every pair of identifiers the schema grammar admits (`^[A-Za-z_][A-Za-z0-9_]*$`,
+then `goName`):
+
+1. A Go name is never empty, holds only ASCII letters and digits (the
+   conversion drops every underscore), and never begins with a lower-case
+   letter.
+2. So the leading run of lower-case letters in a derived name is exactly its
+   prefix, which identifies the family: two families never meet.
+3. Stripping the prefix and the `Cursor` suffix returns `E` exactly: within a
+   family two entities never meet, and `article` and `encode_article` yield
+   `encodeArticleCursor` and `encodeEncodeArticleCursor`.
+4. A fixed name is not of that form — its leading lower-case run is not a
+   family prefix, or its middle is empty (`encodeCursor`), and a Go name is not
+   empty. The store type's own names are out of reach too: `EStore` and
+   `EListQuery` begin with a character that is not a lower-case letter — an
+   upper-case letter, or a digit when the Go name begins with one — which no
+   derived cursor name does, and `scanE`'s prefix is not one of the five. The
+   other direction, a *fixed* name that is itself `EStore`, `scanE` or
+   `EListQuery` for some `E` (`scanRow` for an entity `row`), is checked
+   structurally against every fixed name by
+   `TestStoreFixedNames_CannotBeStoreDerived`.
+
+`TestCursorNames_AreInjective` runs the claim over every join of up to three
+words an entity could be named with, and its premises have tests of their own
+(`TestGoNameShape_HoldsForEveryIdentifier`, `TestCursorFamilyPrefixes_*`,
+`TestCursorFixedNames_CannotBeDerived`).
+
 **A package whose templates do not exist yet is listed as pending, and
-contributes no fixture to the matrix until it does.** `store` lands at step 7 and
-`httpapi` at step 8 (§10); the commit that adds each one fills in its rows in
-the same change, which is the only moment at which the two can be written
-together and known to agree. `model`'s conditional row splits across two
-commits rather than landing whole with one package: `ECreateInput`/
-`EUpdateInput` (the struct types) move to step 6, alongside `Optional[T]`,
-because §6.3's hook signatures name them and a step whose own package cannot
-type-check is not a step boundary (§10's amended step 6 row); `Validate`
-stays step 7's, since nothing about hooks needs it.
+contributes no fixture to the matrix until it does.** `store` landed with step 7
+and `httpapi` lands at step 8 (§10); the commit that adds each one fills in its
+rows in the same change, which is the only moment at which the two can be
+written together and known to agree. `store` has no pending row left: every
+name the table gives it is emitted, and the declaration-set test holds the two
+equal in both directions. `model`'s conditional row split across two commits
+rather than landing whole with one package: `ECreateInput`/`EUpdateInput` (the
+struct types) moved to step 6, alongside `Optional[T]`, because §6.3's hook
+signatures name them and a step whose own package cannot type-check is not a
+step boundary (§10's amended step 6 row); `Validate` stayed step 7's, since
+nothing about hooks needs it.
 
 Two properties of that set are load-bearing:
 
@@ -1330,11 +1586,72 @@ A generated `Validate() error` method on each input type, in **`model`** — the
 name `internal/validate`'s `reservedMethodNames` already reserves, and the
 package holding the `required:`, `max:` and enum-membership facts it checks.
 
+`Validate` also refuses a NUL character in a `string` or `text` member,
+with the field's own message, `must not contain a NUL character`: Postgres cannot
+store one in a text column (SQLSTATE `22021`), §6.7 maps it to nothing, and a
+value the database is certain to reject is a client error, not a `500` — the
+reasoning that puts enum membership here and not in the `CHECK` constraint
+alone. An enum member needs no such check, because its values exclude control
+characters at parse time (§13, 2026-08-22). A string that is over its `max:` and
+also carries a NUL is reported as the NUL: no length makes it acceptable.
+
+A `json` member is held to everything `jsonb` refuses, by one generated function,
+`jsonbRefusal`, which answers with the field's message for the first refusal in
+the document, or nothing:
+
+| What `jsonb` refuses | SQLSTATE | Message |
+|---|---|---|
+| text that is not JSON (a hook can set any bytes with `Set`; a request body cannot reach here malformed) | `22P02` | `must be valid JSON` |
+| bytes that are not valid UTF-8 | `22021` | `must be valid UTF-8` |
+| a `\u0000` escape in a string or an object key | `22P05` | `must not contain a NUL character` |
+| a `\uD800`-`\uDFFF` escape that is not half of a pair, in a string or an object key | `22P02` | `must not contain an unpaired UTF-16 surrogate escape` |
+| a number outside `numeric`'s range: more than 131072 digits before the decimal point, a scale above 16383, or an exponent beyond 1073741823 in magnitude | `22003` | `must not contain a number outside the supported range` |
+
+The text of the document is walked, not its decoded value, and for a reason the
+standard library forces: `encoding/json` turns an unpaired surrogate escape into
+U+FFFD and says nothing, so no decoded string can show it. The walk follows the
+escape grammar, so an escaped backslash followed by `u0000` is five ordinary
+characters, which Postgres stores and `Validate` lets through, and it covers the
+*whole* document: a number outside `float64`'s range (`1e400`), which `jsonb`
+accepts, does not end it early. The limits of the last row are the ones a `json`
+`default:` is held to (§3.1.1). A document with two refusals gets one message,
+the first in reading order, as Postgres reports its first; text that is not
+JSON, or not UTF-8, comes before either.
+
 The order in a write handler is fixed: **decode, `Validate`, open the
 transaction, `BeforeX`.** Validation runs before a transaction is opened, so a
 malformed request never costs one; and by the time a hook runs, every mandatory
 member is `Present()` and not `IsNull()`, which is what lets §6.3's example read
 `in.Title.Get()` and discard the second result.
+
+**The store validates again after `BeforeX`.** A hook may set any member —
+`in.Meta.Set(...)` on a `json` member, `in.Slug.Set(...)` on a `readonly` one —
+after the handler's `Validate`, and a value it leaves behind that the database
+refuses would reach the `INSERT` or the `UPDATE` unchecked: a NUL, an
+over-long string, a malformed or out-of-range `json` document, a mandatory
+member set to null (`23502`), each an unmapped SQLSTATE and so a `500` for a
+mistake the hook made in good faith, which is the very case the first
+`Validate` exists to turn into a field error (§13, 2026-12-12, issue #96). So
+`Create` and `Update` call `Validate()` on the input once `BeforeCreate` or
+`BeforeUpdate` has returned without an error, in the same transaction, and
+before any statement of their own is sent. A failure rolls the transaction back,
+hook writes included, and is returned **as it is** — the `*model.ValidationError`,
+neither wrapped nor mapped — so that `httpapi` answers it exactly as it answers
+the first `Validate`'s: 422 `validation_failed` with the same `fields` (§6.7).
+A hook that returns its own error is returned first and nothing is validated.
+
+Two consequences are stated because they are not obvious. A caller that does not
+go through a handler — the store used directly (§6.2, hatch 3) — gets the same
+answer for an input that lacks a mandatory member: a `*model.ValidationError`, no
+longer a `23502` from the driver. And `Validate` therefore checks the **value**
+of a `readonly` member too (length, enum membership, NUL, `jsonb`, and an
+explicit null against a `NOT NULL` column), which a request can never carry but
+a hook can set; it never checks that one is **present**, because before the hook
+has run it legitimately is not (a `readonly` field that is `required` with no
+`default:` is a schema error, above, so no such member is mandatory). What stays
+with the database is only what `Validate` does not look at — a `decimal` or a
+time outside its column's range, a foreign key, a unique key — and those keep
+`mapWriteError`'s mapping (§6.7).
 
 `Validate` returns a `model`-owned error type, never `*hooks.Error`. `hooks`
 imports `model` for every signature in §6.3, so a `model` that returned
@@ -1411,7 +1728,8 @@ One envelope, everywhere:
 | Malformed body, unknown field or query parameter, bad cursor, bad limit, unparseable filter value, bad `If-Match` | 400 | `bad_request`, `invalid_cursor` |
 | Request body over the limit (§6.8) | 413 | `body_too_large` |
 | Missing or non-JSON `Content-Type` on `POST`/`PATCH` | 415 | `unsupported_media_type` |
-| Validation failure | 422 | `validation_failed` |
+| Validation failure, before `BeforeX` (the handler's) or after it (the store's, §6.5) | 422 | `validation_failed` |
+| A write the database refuses as data, SQLSTATE class `22` (`ErrInvalidValue`; no `fields`) | 422 | `validation_failed` |
 | Not found | 404 | `not_found` |
 | Unique or FK violation (`23505`, `23503`) | 409 | `conflict` |
 | `If-Match` mismatch | 409 | `version_conflict` |
@@ -1546,14 +1864,15 @@ Two mechanical consequences for the templates:
 
 ```json
 { "items": [ { "id": "…", "title": "…" } ],
-  "next": "eyJ2IjoxLCJlIjoiYXJ0aWNsZSI…" }
+  "next": "eyJ2IjoxLCJmIjoiNDM4MDQ5ZDkwY2MyMTA4MjJh…" }
 ```
 
 - **`items` is never `null`.** A nil Go slice marshals to `null`, and a client
   looping over `null` is a crash in every language that has ever consumed a JSON
-  API. The store returns a made slice — `make([]T, 0, limit)` — so an empty page
-  is `[]`. This is a property of the store, not of the handler: a handler-side
-  `if items == nil` is a patch that the next code path forgets.
+  API. The store returns a made slice — `make([]T, 0, limit+1)`, the extra
+  element being the peek row (§7.6) — so an empty page is `[]`. This is a
+  property of the store, not of the handler: a handler-side `if items == nil`
+  is a patch that the next code path forgets.
 - **`next` is always present**, and is `null` on the last page. **No
   `omitempty`.** A client testing `"next" in response` must be able to trust the
   key's existence; a cursor that disappears when it is empty makes "last page"
@@ -1585,7 +1904,9 @@ tag. Deleting a row that is not there is **`404`**, not an idempotent `204`.
 Phase 1's delete is a single `DELETE … RETURNING` whose zero-row result the
 store already has to inspect, so the 404 costs nothing; and a 204 for an absent
 row hides a client bug — the same reasoning §6.8 uses to
-reject clamping an out-of-range `limit`.
+reject clamping an out-of-range `limit`. On a versioned entity, an absent row
+with an `If-Match` version is the `409` of §6.6 rather than a `404`, because the
+statement cannot tell an absent row from a moved one (§13, 2026-12-12).
 
 On a versioned entity, every single-resource response above — the `200` from
 get, the `201` from create, the `200` from update — also carries an `ETag`, and
@@ -1621,8 +1942,9 @@ is not "no filter".
 | `int` / `bigint` | `strconv.ParseInt` at the column's bit size | anything out of range — overflow is a 400, never a silent wrap |
 | `float` | a finite `strconv.ParseFloat` | `NaN`, `Inf`, `-Inf` |
 | `bool` | exactly `true` or `false` | `1`, `t`, `TRUE`, and the rest of `ParseBool`'s laxity |
-| `decimal` | a numeric literal `pgtype.Numeric` accepts | — |
-| `timestamp` / `date` | RFC 3339, normalised to UTC before binding | anything else |
+| `decimal` | a numeric literal `pgtype.Numeric` accepts | a number outside `numeric`'s range: more than 131072 digits before the decimal point, or a scale above 16383 |
+| `timestamp` / `date` | RFC 3339, normalised to UTC before binding, and within what Postgres holds | anything else; an instant before 4714-11-24 BC or after 294276-12-31 (`timestamp`), a day before 4714-11-24 BC or after 5874897-12-31 (`date`) |
+| `string` / `text` | any value of valid UTF-8 with no U+0000, the empty string included, whatever its length | invalid UTF-8 (`?name=%FF`), a NUL (`?name=%00`); never a length, which is a limit on what is stored |
 | `enum` | one of the field's declared values | everything else |
 | `json` | — | not filterable at all (open question 2) |
 
@@ -1638,6 +1960,25 @@ Three of those rows are not fussiness:
   `?status=drfat` returns `200` with zero rows, and the typo is indistinguishable
   from an empty result. `400` names the parameter and the schema already holds
   the list of legal values, so the message can print them.
+
+**The store refuses the same values a second time.** A handler parses the
+parameter first and answers its own `400` with the parameter in `fields`; but
+`List` is also called directly (§6.2, escape hatch 3), so it refuses, before it
+sends anything, every filter value Postgres would refuse or be sent as another
+value, and returns `ErrInvalidQuery` with a message that names the filter
+(`article list: invalid list query: filter title is not valid UTF-8`). The
+handler maps `ErrInvalidQuery` to `400 bad_request`, with no `fields` (the
+store's message names the column, not the parameter): the answer to a value
+the handler's parser let through is a `400`, never a `500`. For a string
+filter that is the whole contract: a request that carries invalid UTF-8 or a
+NUL in a string, text or enum parameter is `400 bad_request`, with the
+parameter in `fields` when the parser catches it and without when the store
+does. The values are the ones the rows above name, and for a `timestamp`,
+`date` or `decimal` they include values pgx would **wrap into range** rather
+than hand to Postgres to refuse (it counts microseconds and days in
+fixed-width integers, and a numeric's weight in 16 bits): a year of a billion,
+a decimal of 10^131072. Those are refused for the same reason `?score=NaN` is,
+a filter that is not the one the caller wrote and a `200` that says nothing.
 
 **A repeated parameter is a `400`.** `url.Values.Get` silently returns the first
 value and discards the rest, so `?status=draft&status=published` would filter on
@@ -1868,7 +2209,9 @@ Three rules follow:
 2. **Normalise to UTC before serialising.** pgx scans `timestamptz` into
    `time.Local` by default (`ScanLocation` is nil), so the same instant
    serialises to different bytes depending on the host's `TZ` — cursors would
-   not survive a multi-instance deployment. Set `ScanLocation: time.UTC`.
+   not survive a multi-instance deployment. Register a
+   `pgtype.TimestamptzCodec` with `ScanLocation: time.UTC` on every connection,
+   and normalise in the store as well (§13, 2026-12-12).
 3. **Never compare or order cursor strings lexically.** `time.Time`'s JSON
    encoding strips trailing zeros, so `"…30Z"` sorts after `"…30.5Z"`.
 
@@ -2008,7 +2351,7 @@ because it is believed.
 | 4 | DDL emitter: `CREATE TABLE`, constraints, indexes from §7.2 | `internal/ddl` | done — `4f1c8d4` |
 | 5 | Template engine, formatting, determinism, staging, lock | `internal/gen` | done — `e09bba8`, `de09998` |
 | 6 | Hooks interfaces and no-op implementations, plus `model`'s `Optional[T]` and the `CreateInput`/`UpdateInput` struct types (§6.5) their signatures require | `internal/gen` | done — `3f5e738` |
-| 7 | Input validation (`Validate() error`, §6.5), store, cursor encoding, keyset predicate | `internal/gen` | in progress — issue #28; #64, #65 open as drafts |
+| 7 | Input validation (`Validate() error`, §6.5), store, cursor encoding, keyset predicate | `internal/gen` | done — `integration/step7` (issue #28) |
 | 8 | Handlers, error envelope, router, resource bounds | `internal/gen` | not started |
 | 9 | `lapigo new`, `lapigo gen` | `cmd/lapigo` | not started |
 
@@ -2054,9 +2397,17 @@ option hides every declaration that option controls.
 `reservedMethodNames` is a list of **method** names, so the equality test has to
 see methods or it closes nothing: it compares every top-level declaration
 `go/ast` reports, an `*ast.FuncDecl` with a receiver included, and §5.6's table
-predicts them. The collision set spans four packages; `store`'s share lands with
-step 7 and `httpapi`'s with step 8, and each commit fills in its own rows rather
-than leaving the table to drift until someone notices.
+predicts them. The collision set spans four packages; `store`'s share landed
+with step 7 and `httpapi`'s lands with step 8, and each commit fills in its own
+rows rather than leaving the table to drift until someone notices.
+
+**The containment half of that debt is closed by step 7.** `Validate` on
+`<E>CreateInput` and `<E>UpdateInput` was the first method §5.6's table
+predicted on a receiver `reservedMethodNames` covers, so it was the first time
+"every method name the templates emit on a covered receiver is reserved" could
+be asserted without being vacuously true; `internal/gen`'s
+`TestDeclarationSet_MethodsOnCoveredReceiversAreReserved` asserts it, and the
+validator exposes `IsReservedMethodName` for it alone.
 
 ---
 
@@ -2139,3 +2490,35 @@ A change here is a change to the contract — record it, do not make it silently
 | 2026-09-10 | §2.2 | `Entity`'s struct listing gained the `Indexes []Index` field it was already carrying in code (added by the 2026-08-22 §3.5 amendment above, but never reflected here); `EndpointKind` gained `Method() string`; `Entity` gained `HasList`/`HasGet`/`HasCreate`/`HasUpdate`/`HasDelete`; `Entity` gained `SortedFilters() []Filter`; `FilterOp` gained `SQL() string` | Issue #25: the templates step 5+ will consume were about to inline `"METHOD /path"` strings, per-kind boolean chains, an ad hoc sort for §7.4's fingerprint, and a hardcoded `"="`, each in template code — exactly what §5.1 forbids. `Entity.Filters` itself stays in declaration order; `internal/ddl/ddl.go`'s `indexColumnLists` derives one index per declared filter in that order, so the canonical by-name view §7.4 needs is a separate method, not a sort in place. |
 | 2026-09-10 | §2.2 | `Endpoint.Path` is removed; `Entity` gained `Path(kind EndpointKind) string`, computed from `Kind`, `Table` and `PK.Column`. The single-resource wildcard is named after `PK.Column`, never hardcoded to `"{id}"` | Issue #47: `Path` was a stored field whose only inputs were `Kind`, `Entity.Table` and `Entity.PK.Column`, the exact shape `Field.GoType`/`PgType` already refuse for the same reason (§2.2's own field.go rationale). Worse, `buildEndpoints` runs during entity resolution, before a `belongsTo` PK's `Column` is finalised in `resolvePendingRelations`' fixed point, so a stored `Path` risked freezing a placeholder. A hardcoded `{id}` wildcard also bound a decoded path value to the wrong column on any entity whose PK was not literally named `id` — e.g. `slug`. |
 | 2026-09-11 | §10, §5.6 | Step 6's row grows to include `model.Optional[T]` (all three states, all six methods) and the `CreateInput`/`UpdateInput` struct types — membership and member type only, not `Validate`. Step 7's row narrows to input validation, the store, the cursor codec and the keyset predicate. §5.6's table now attributes `ECreateInput`/`EUpdateInput` to step 6 and `ECreateInput.Validate`/`EUpdateInput.Validate` to step 7 | Issue #62, building step 6 (#27): §6.3's hook signatures name `*model.<Entity>CreateInput`/`UpdateInput` directly, and those two Go identifiers have to resolve for `internal/gen/compile_test.go`'s `go build ./...` to pass. Measured directly against the `full` and `no_list` fixtures (both declare `create`/`update`) with the hooks templates in place and nothing else changed: `full/internal/gen/hooks/article.go:22:57: undefined: model.ArticleCreateInput`, repeated for `ArticleUpdateInput`, `EventCreateInput` and `EventUpdateInput`. The old row order — "7 depends on 6" while 6 needs 7's own types to compile — was backwards, not merely incomplete: a step whose own package cannot type-check is not a step boundary, and `make check` is meant to be green at every one. Stubbing empty structs to force a green build instead was rejected: it would have `model`-package, `HasCreate()`-gated declarations originate from step 6's commit while §5.6 and `names.go` explicitly earmarked them for step 7's, and would ship a type with none of §6.5's actual content (no member carried the field it is named for). `Validate` stays step 7's because nothing about hooks needs it, and because it is still the first method §5.6's table predicts on a receiver `internal/validate`'s `reservedMethodNames` covers — step 6's hooks live on `<Entity>Hooks`/`Noop<Entity>Hooks`, receivers that carry no entity field, so §5.6's own containment debt (its "what this does not yet check") first becomes checkable in step 7, unmoved by this change. |
+| 2026-12-12 | §5.6 | The `model` fixed row gains `ValidationError` and its `Error` method and names the two fixed files, `optional.go` and `validate.go`; the validator now rejects any entity or enum-field name whose Go identifier, or whose generated file name (case-insensitively), equals a fixed one, and the table of fixed names is linked to the templates by rendering the empty schema | Review of PR #65 (issue #28): `ValidationError` joined the fixed set with no row in this table and no check, and §5.6's "reject, never mangle" did not reach it. Measured with `go build` and `Generate` on schemas the validator accepted: an entity `validation_error`, or an entity `validation` with an enum field `error`, gave `ValidationError redeclared`; an entity `validate` gave `two output files claim the path "internal/gen/model/validate.go"`; an entity `optional` already did the same with `optional.go`, and was unreported since step 6. |
+| 2026-12-12 | §7.4, §6.9.3, §5.6 | (a) The fingerprint covers the **declared** filter set — every `filters:` entry, sorted by name — and not the combination a request happens to use; it is a generation-time constant. (b) §6.9.3's example cursor decoded to `{"v":1,"e":"article"…`, a member `e` that §7.4's format (`v`, `f`, `k`) does not have; the example now decodes to `{"v":1,"f":"438049d90cc210822a…`, the real prefix of `article`'s cursor in the `full` fixture. (c) `store`'s cursor identifiers are all `prefix + E + "Cursor"` with one of five lower-case prefixes, and §5.6 now states why no schema can make one collide with another or with a fixed name | Review of PR #64. (a) §7.4's "filters sorted by name, values in declaration order" can be read as the filters of the query or the filters of the entity. Per-query would make the fingerprint a per-request computation and would reject a cursor the moment `?status=` changed between pages, which §7.4 treats as a valid position, not an error; the declared set is a constant, and a changed filter *list* changes it, which is what retires cursors minted under another shape. (b) Revision 2's example was written before the format was; decoding its prefix with `base64` showed the stray member. (c) Three schemas validated clean and generated a `store` package that did not compile — entity `encode` (`encodeCursor` redeclared by the entity's type), entity `decode` (`decodeCursorKeys`), and entities `article` + `encode_article` (`encodeArticleCursor`) — because the first scheme's suffix-only forms let one entity's Go name absorb another family's prefix, and §5.6's claim that a derived name "can never equal" a fixed one rested on casing the cursor codec's unexported names do not have. A Go name is never empty, holds no underscore and never begins with a lower-case letter, so a lower-case prefix is the leading lower-case run of its name and the Go name is what remains between prefix and suffix; `TestCursorNames_AreInjective` checks every join of up to three hostile words and was seen to refuse the old scheme. |
+| 2026-12-12 | §7.4, §5.6 | Every error the generated cursor decoder returns carries the decoder's own text and none of `encoding/json`'s or `time`'s: it classifies the standard library's failure (end of input, syntax, wrong JSON type, unknown member, anything else) and prints a fixed sentence, and a timestamp or date key travels as a strict `cursorTime` the way a uuid travels as `cursorUUID`. §5.6's `store` fixed row gains `cursorUUID` and `cursorTime`, each declared only when some listing entity sorts on one. The unknown member's name is no longer echoed back | Second review of PR #64: under Go 1.27 `TestGeneratedCursor_Full` failed on a timestamp sent as a number or a boolean. Go 1.26 returns `Time.UnmarshalJSON`'s raw error (`input is not a JSON string`) and Go 1.27 a `*json.UnmarshalTypeError`, so the text of the generated API's error depended on the Go version its user built with; `unexpected EOF`, `json: unknown field "…"` and the `time` parse error were passed through the same way. The same review added `scanRow`, `DBStore` and `PostListQuery` to the fixed names by hand and the suite stayed green, because the injectivity test only sees its own vocabulary; the fixed names are now checked structurally against `scan<E>`, `<E>Store` and `<E>ListQuery`, and §5.6's claim about those names is corrected for a Go name that begins with a digit. |
+| 2026-12-12 | §3.1, §3.2, §6.5 | An entity that declares `create` must have a primary key that is a plain `uuid` field — not another scalar, not a `belongsTo`; the validator rejects it with a position on the `pk` field. Identity and client-supplied keys are deferred to 1.5 (#76). | Building the store (step 7): §6.5 keeps `pk` out of `CreateInput` because §3.2 mints the key client-side, but §3.2 mints only `uuid`, and the DDL emits no identity or default for any other key type. A `bigint` or `slug` key validated clean and failed every create with `23502` (a 500); a `belongsTo` key received a random uuid and failed every create with `23503` (a 409). Same treatment as the `readonly` + required + no-default rule of §6.5. |
+| 2026-12-12 | §3.3 | Rule 4 gains `float`: no sort key may be `decimal`, `float` or `json`. The validator rejects it with the same diagnostic shape as `decimal`. Encoding non-finite values in the cursor is not done in phase 1; it can be reopened if a real need for sorting on a float appears. | Issue #72: a `double precision` column can hold `NaN`, `Infinity` and `-Infinity`, and a list page ending on such a row made `encodeCursor` fail with `json: unsupported value: NaN`, a `500` with every later page unreachable. Special strings in the cursor would add syntax to the wire format for an edge case. |
+| 2026-12-12 | §3.1.1 (new), §2.2 | The validator refuses a `default:` the column cannot hold: an enum default outside `values:`, a string longer than `max:` (in runes), a literal that is not a valid value of the field's type, and `now` / `uuid` on a type that cannot hold what they produce. `ir.DefaultValue` gains `Span`, the written value, which the diagnostic blames. Defined by Postgres's own verdict, held by a database test over a corpus; stricter than Postgres only where listed. | Issue #68: `{type: enum, values: [a, b], default: bogus}` and `{type: string, max: 3, default: toolong}` validated with zero diagnostics, and every create that omitted the field was a `500` (a CHECK violation, `value too long for type character varying(3)`). Applying the same schemas' DDL to a real server showed the same class on every other type (`'3000000000'` for an `int`, `'2026-02-30'` for a `date`, `CURRENT_TIMESTAMP` for an `int` column, which does not even apply). |
+| 2026-12-12 | §6.5, §5.2 | `Validate` refuses a NUL character in every `string`, `text` and `json` member of `CreateInput` and `UpdateInput`, with the message `must not contain a NUL character`; for `json` it searches the strings and keys of the decoded document, not its text. The model file's computed import set gains `strings` (any validated string, text or json member) and `bytes` (any validated json member), each exactly when the rendered `Validate` uses it, as `unicode/utf8` already was | Issue #67, found reviewing PR #65. Measured against PostgreSQL 17: a NUL in a text column is `22021` (invalid byte sequence for encoding "UTF8": 0x00), and a `\u0000` escape in a `jsonb` string value or object key is `22P05` (unsupported Unicode escape sequence) while an escaped backslash followed by `u0000` is stored as five characters; §6.7 maps neither, so `Validate` let through a request the database was certain to reject and the client got a `500` for a client error. Pinned by `TestGeneratedValidate_Runs` (the generated code, run) and `TestGeneratedValidate_NULAgreesWithPostgres` (the same values through a real `INSERT`, SQLSTATE included). Review of this change found two gaps, both closed: the json walk stopped at the first `Decoder.Token` error, and without `UseNumber` a number beyond `float64` (`1e400`, `-1e309`) is such an error, so `{"a":1e400,"b":"\u0000"}` validated clean and Postgres answered `22P05` (a `500`); the decoder now runs with `UseNumber`. And no test generated a required json member or a required json member with a default, the two branches of the per-member check the NUL test was added to; `validateRunSchema` gained an entity with both, and mutating either branch's condition now fails the run and database tiers. |
+| 2026-12-12 | §5.6 | The validator rejects every entity, field and `belongsTo` whose Go name begins with a digit, at the name's own span. The rule is stated on the identifier the generator **emits**, so an enum value is not rejected for starting with a digit (`1x` on `article.status` is the constant `ArticleStatus1x`); an enum type or constant built on a name already reported is not reported again, and a name rejected for this reason is left out of the collision comparison | Issue #78: §5.6 listed "leading digits" and nothing enforced it. Measured with `parse.Parse`, `validate.Validate` and `Generate`: entity `_1x`, a field `_1x`, a `belongsTo` `_1x` and an enum field `_1x` all validated clean and failed with `rendered output is not valid Go` (`internal/gen/model/_1x.go:15:6: expected 'IDENT', found 1`; `1x A1x` as a struct field), because the grammar admits a leading underscore and the Go name drops it. The issue also names enum values, and the same measurement says otherwise: a schema with values `1x`, `2-3` generates without error, since a constant is `EnumGoType + GoName`. Rejecting them would refuse values like `2fa` and `4k` that compile, so the rule is held to the issue's own criterion, the computed identifier, which reaches a value only behind a type name that already begins with a digit (a hand-built IR in `leadingdigit_test.go`; no schema built by `parse` gets there). One name is reported once: a `belongsTo` is a field and a relation on one span, and entity `_1x` with an enum would otherwise yield an entity, an enum type and a constant diagnostic for one name to rename. Excluding the name from the collision comparison follows 2026-09-09's second finding on PR #39: `_1x` and `__1x` both give `1x`, and each already has its diagnostic. |
+| 2026-12-12 | §6.5, §5.6 | `Validate` refuses, in a `json` member, everything `jsonb` refuses, not only a NUL: text that is not JSON (`must be valid JSON`), invalid UTF-8 (`must be valid UTF-8`), an unpaired UTF-16 surrogate escape (`must not contain an unpaired UTF-16 surrogate escape`) and a number outside `numeric`'s range (`must not contain a number outside the supported range`), by one generated function `jsonbRefusal` that walks the document's text and replaces the decoder walk of the previous row. `jsonbRefusal` and its two helpers are declared in `model/validate.go`, only when some entity has a `json` member `Validate` checks, with the imports they need; the entity files lose their `bytes` import. A number is refused by the rule §3.1.1 already applies to a `json` default, with the exponent bound measured exactly (`0e1073741823` is stored, `0e1073741824` is not) instead of approximated. A decision, taken as the more conservative one: whatever Postgres refuses is refused here with a message, and nothing Postgres stores is refused | Issue #83, found reviewing PRs #79 and #80. Measured against PostgreSQL 17.12 with a database test of 127 values, each inserted into the table `internal/ddl` emits and run through the generated `Validate`, the two verdicts compared to each other and to a literal: `{"a":"\ud800"}` is `22P02` and was accepted (every unpaired surrogate shape: a lone high, a lone low, a high followed by an escape that is not a low one, in a key, after a valid pair); invalid UTF-8 inside a string is `22021` and was accepted (a stray byte, a truncated sequence, an overlong NUL, a UTF-8-encoded surrogate, a code point above U+10FFFF); `1e131072`, `1e-16384` and `0.0e-16383` are `22003` and were accepted, the three of them a `500` (§6.7 maps none of `22P02`, `22021`, `22003`); and a `json.RawMessage` set by a hook that is not JSON (`{"a":`, empty, `[1,`) made the old decoder walk stop at its first error and accept the member, which is `22P02` at the `INSERT`. The decoder walk could not be extended: it sees `U+FFFD` for an unpaired surrogate, and for the invalid UTF-8 bytes too. The 127 values, boundaries included, are `internal/gen/validate_jsonb_test.go`. |
+| 2026-12-12 | §3.1.1 | `default: now` and `default: uuid` are keywords only when written bare: quoted, in either style, they are the literal text `now` / `uuid`. A `default:` that is a YAML null (`~`, `null`, `Null`, `NULL`, or empty), a block scalar (`\|`, `>-`), a tag (`!!str`), an anchor or an alias is refused by the parser with a diagnostic on the value, not interpreted. Any other string is read as its decoded value. | Issue #84, measured against the parser at `26d4f67`: `buildDefault` read the source token, so `default: \|` on `{type: string, max: 3}` stored the literal `\|` (Postgres accepts it) and `default: !!str abcd` stored `!!str`; and `default: 'now'` / `"uuid"` were the keywords, so an enum with a member `now` could not default to it. The conservative choice: a block scalar's value depends on chomping, folding and indentation rules, and a tag on a type assertion, neither of which a one-line default needs; a quoted string already carries the text. A YAML null was added after review: read as written it stored the text `~` or `null` (`default: ~` on a `text`, `default: null` on a `string`) in every row that left the field out, and the first wording of this row and of §3.1.1 ("read as written") would have recorded that as the contract; the predating behaviour is reversed here, not kept. Pinned by `internal/parse/testdata/default_*.diag` and `default_literals_test.go` (`TestBuildDefault_RejectedForms`: one row per refused form, alias and the five null spellings included). |
+| 2026-12-12 | §3.3 | When the `[-<pk>]` the parser synthesizes (2026-08-19) has a type that may not be a sort key (`decimal`, `float`, `json`), the validator reports it **at the primary key's own declaration** (`primary key "id" has type "float", which may not be a sort key`), with a hint naming the real fixes: a sortable key type, an explicit `sort:` ending in another unique field, or no `list` endpoint. It is **not reported at all when the entity has no `list` endpoint**: nothing is paginated, so no cursor is built from the key. The conservative side was chosen where two were open: an unusable key is still rejected whenever `list` could page by it, and a `sort:` the author wrote is still rejected where it was written even without `list` (unchanged) — nothing newly accepted that a `list` could page by. | Issue #85, measured on the merged validator: `id: {type: float, pk: true}` with no `sort:` produced `lapigo.yaml: sort key "id" has type "float", which may not be a sort key` — no line, no caret — with the hint "remove `id` from `sort`", though the author wrote no `sort:`; the same diagnostic fired for `endpoints: [get, update, delete]`, where nothing is paginated. Fixtures `pk_{float,decimal,json}_default_sort` (rejected, positioned), `pk_{float,decimal,json}_no_list_ok` (accepted), `pk_float_explicit_sort_ok`, `pk_float_explicit_sort_no_list` (a written `sort: [-id]` still rejected at its own span) pin it. |
+| 2026-12-12 | §5.6 | Name collisions the validator did not compare are rejected, each at the entity or value that causes it. (a) The `model` namespace includes `<E>CreateInput` (when the entity declares `create`) and `<E>UpdateInput` (`update`), so `article` with `article_create_input`, or with an enum field `create` valued `input`, is rejected; two declarations built on one entity Go name are not reported twice. (b) `hooks` gets a row in the fixed-name table (`Error`, `NewValidationError`, `error.go`) and its own derived namespace, `<E>Hooks` and `Noop<E>Hooks` for every entity with a write operation (`ir.Entity.HasWrite`), so `article` with `noop_article` and an entity `error` with a write operation are rejected; `hooks` leaves the inventory of packages not yet checked. (c) Per-entity file names are compared case-insensitively (`abc` with `aBc`), and an entity whose file `<name>.go` the Go toolchain does not build as an ordinary source file is rejected: a name ending in `_test`, in a GOOS or GOARCH word (`_windows_arm64` included) or beginning with `_`; the platform words are the toolchain's `KnownOS`/`KnownArch`, linked by a test that parses them from the GOROOT in use. The decision taken where two were open: **reject, not rename** the files (the issue offered both), and reject the leading underscore as well, which neither issue named and which is the same silent loss. An entity already rejected for a leading digit is not reported for its file. | Issues #70, #73, #75, each reproduced with `go build` on the output of `Generate` for a schema that validated with zero diagnostics (`TestRejectedNames_AreRealBuildFailures`): `ArticleCreateInput redeclared in this block` (entity and enum-constant cases), `NoopArticleHooks redeclared in this block`, `case-insensitive file name collision: "aBc.go" and "abc.go"` (model, hooks and store), `undefined: model.LoadTest` for `load_test`, `undefined: model.EventPlan9` for `event_plan9` and `undefined: model.JobS390x` for `job_s390x` (files constrained to another platform), `undefined: model.Hidden` for `_hidden`, and `gen: two output files claim the path "internal/gen/hooks/error.go"` for `error`. Renaming was not chosen because the path of a generated file would then depend on a platform list that Go extends (§5.6's "reject, never mangle" argument). Fixtures `input_type_*`, `hooks_*`, `file_name_*` (rejected, exact diagnostics) and their `_ok` counterparts pin the rules; `name_near_misses` in `internal/gen` compiles the legal neighbours. |
+| 2026-12-12 | §5.6 | The `model` row of the fixed-name table gains three **conditional** identifiers, `jsonbNumberFits`, `jsonbRefusal` and `jsonbUnit`, fixed exactly when some entity has a `json` member in an input type it has (the condition `jsonbHelperFor` reads), and `validate.ConditionalFixedIdents` exposes them to the equality test, which takes them out of the rendered set before comparing. The sentence "a name rejected for this reason is left out of the collision comparison" is limited to the validator's comparisons: two fields of one entity are compared by `internal/parse` before the validator runs, and a leading digit does not exempt them | Integration of PR #92 into `integration/step7` (issue #83's helpers meeting issues #70, #73, #75). Measured after the merge: `TestDerivedNames_EqualWhatTheTemplatesRender/full` failed with `model: schema-derived identifiers contains [jsonbNumberFits jsonbRefusal jsonbUnit], which nothing predicts`, and the `name_near_misses` golden was stale. The helpers are unexported and every schema-derived name is capitalised (or starts with a digit and is rejected), so none can collide today; the test is green because the validator states them, not because they are excluded, and an entity whose Go name is one of them is refused under exactly the condition that declares it (hand-built IR in `names_test.go`, since `parse` cannot produce one; no json member, a readonly or immutable one, or no create/update endpoint: legal). `name_near_misses` gains entities `jsonbRefusal` (with a json field), `jsonbUnit` and `jsonbNumberFits`, whose Go names are the capitalised neighbours, so the compile tier builds the case. Review of #92 also found `leading_digit_not_a_collision` did not pin the exclusion of an enum type or constant built on a rejected entity: `leading_digit_enum_not_a_collision` (`_1x` and `__1x`, each with an enum field) fails when only the entity's own declaration is skipped. And the §5.6 sentence was false for field/field pairs, which `checkFieldCollisions` reports regardless of a leading digit (`TestBuildEntity_LeadingDigitFieldsStillCollide`). |
+| 2026-12-12 | §3.1.1 | A `decimal` default, or a number inside a `json` default, whose mantissa is zero but whose exponent has more than seven digits (`0e99999999`, `[0e99999999]`) stays **refused**, and is now listed among the rows stricter than Postgres. The exponent's width is judged before the mantissa is looked at, so the validator keeps one bound on what it parses; a zero is not special-cased. A `float` `0e99999999` is accepted, as `strconv` and Postgres both read it as zero. | Issue #86, measured against PostgreSQL 17.12: `'0e99999999'::numeric` and `'[0e99999999]'::jsonb` are accepted (`0e1073741823` is the last stored, `0e1073741824` is `22003`), while `0e-16384` is `22003` and stays refused for the same reason as `1e-16384`. The decision is the conservative one (refuse rather than interpret): nobody writes a zero with an eight-digit exponent, and accepting it would mean reading the mantissa of a number whose exponent is too wide to parse. Pinned by the `0e99999999` rows of `internal/validate/defaults_corpus_test.go`, marked `stricter` with their reason; the database test fails if Postgres ever stops accepting them. (The generated `Validate` for a `json` member, §13 2026-12-12 #83, is exact on this, which is why the two rules differ here.) |
+| 2026-12-12 | §3.1.1 | `default: null` (and `~`, `Null`, `NULL`, or nothing after `default:`) on a `json` field is **refused**, like on every other type, and that reverses what the code did before the 2026-12-12 row above: the literal `null` of a `json` default was kept as written and reached the column as the JSON null. The way to write it now is the quoted scalar, `default: "null"` or `default: 'null'`, which is the JSON null on a `json` field (the decoded text `null` is valid JSON, and a json default is JSON text) and the four-character text on `string` and `text`. The diagnostics of a refused `default:` now say what to write: the null hint names that quoted form and, for `json`, that it is the JSON null; a block scalar is told to write the value on the same line as `default:` (quoting with `\n` only for text that spans lines), which fits every type, not only text; a date, timestamp or uuid default spelled exactly `now` or `uuid` is told that the quotes make it text and to write it without them, instead of being told to write `default: now` / `default: uuid`, which is what it had written. | Issue #94, measured on `integration/step7` at `dd622ee`: `{ type: json, default: null }`, accepted before #84, was refused with a hint about "the text", a behaviour change nobody had recorded; `x: { type: timestamp, default: 'now' }` was told "use `default: now` for the time of the insert", and a block scalar on an `int` was told to "write the text as a quoted scalar". The conservative choice (refuse rather than interpret): a bare YAML null is not a value, and quoting is already how every other default says its text. What the quoted `null` means on `json` is checked against Postgres, not argued: `internal/validate/defaults_json_null_test.go` applies the DDL for both quote styles and reads back `jsonb_typeof(c) = 'null'` with `c IS NOT NULL`. Pinned by `internal/parse/testdata/default_null_json.diag`, `default_block_folded_strip.diag` (an `int`), `default_block_literal.diag`, and `internal/validate/testdata/default_timestamp_quoted_now.diag`, `default_date_quoted_now.diag`, `default_uuid_quoted_uuid.diag`; the hints of a default that did not write the keyword are unchanged and still pinned by `default_timestamp_no_offset.diag`, `default_date_invalid.diag` and `default_uuid_malformed.diag`. |
+| 2026-12-12 | §3.3 | When the primary key whose type may not be a sort key (the 2026-12-12 row above) is a `belongsTo`, the diagnostic names **the primary key the type comes from**, entity and field, and no longer tells the author to give the `belongsTo` a sortable type: `primary key "a" is a belongsTo; its type "float" comes from primary key "id" of entity "a" and may not be a sort key`, with the hint's first fix reading ``a belongsTo has no type to give: give the primary key `id` of entity `a` a sortable type``. Through a chain of `belongsTo` primary keys it names the last, plain, one — the only field with a `type:` to change. Verdict, position and the other two fixes (an explicit `sort:`, no `list`) are unchanged; the conservative side was kept where two were open: nothing is newly accepted, and a `sort:` the author wrote on such a field is still reported where it was written. | Issue #103, reproduced on `integration/step7` before the change: `a: {id: {type: float, pk: true}}`, `b: {a: {type: belongsTo, target: a, pk: true}}` with `list` printed `primary key "a" has type "float"` and `give `a` a sortable type`. `internal/parse` resolves a `belongsTo` key's `Type` from the target's, so the message named a type the author never wrote and sent them to a field with no `type:` to change; the `create` rule already treats this case apart (`pk_belongs_to_create.diag`: `not a belongsTo`). Fixtures `pk_belongs_to_{float,json}_default_sort` and `pk_belongs_to_chain_decimal_default_sort` pin the exact text, `pk_belongs_to_float_no_list_ok` the acceptance without `list`. |
+| 2026-12-12 | §3.1.1, §4 | A tag the YAML library cannot build a node for is refused by the parser as a tag, with the caret under the whole tag: `` `default` must not carry a tag (`!!str`) ``, with the hint of the tag diagnostic of a `default:`. Those are a tag with no value (`default: !!str }`, `default: !!null` followed by the next key), a verbatim tag in a flow mapping (`!<tag:yaml.org,2002:str>`, which the library's scanner cuts at its first comma), and a tag written against a closing bracket (`default: !!str}`, `max: !!int}`, `default: !custom}`, `values: [draft, !!str]`, `sort: [-id, !!str]`: the scanner either fails on the `}` or lets the `]` run on into the tag, and the sequence then has no end). Where the library fails, the key the tag sits on is named (`` `max` ``, `` `target` ``), and a tag on a sequence entry or anywhere else is `a value must not carry a tag (`!!str`)`. **What is not the same everywhere:** the field's name is **not** in these messages, as it is in the message for a tag the library does build on a `default:` (`` field `x` `default` must not carry a tag ``), because the library fails before there is a node to read it from and the parser stops at its first syntax error; and a tag the library does build **off** a `default:` is not worded as a tag at all, it is read by the check of the key it sits on (`max: !!int 3` says `` field `x` `max` must be an integer, found a value of an unexpected type ``, while `max: !!int` says `` `max` must not carry a tag (`!!int`) ``). Making these one sentence is not done. Detection is structural, never textual, in one of three shapes of the error token: it follows a tag token, comments aside; it is an Invalid token starting with `!` whose position, counted back by the width of its text, lands on a `!` in the source; or it is the `[` of a flow sequence with no end, and a tag after it has a `]` inside. The library's own wording is not read. An anchor or an alias is underlined with its name (`&c`, `*c`), not its sigil alone; the diagnostic's wording is unchanged. Decision taken as the more conservative one: refuse rather than interpret, and refuse the tag even where the library's error might have another cause (`!!map x`, or an unrelated unterminated `[` earlier in the file than a tag written against a `]`), since every tag is refused anyway. | Issue #95 and its review, measured on `integration/step7` at `dd622ee` and `b3dfc51`: `x: { type: string, default: !!str }`, `default: !!null` and `default: !<tag:yaml.org,2002:str> abc` each gave `unexpected scalar value type` at 5:40, 5:41 and 5:48, the caret on or after the closing brace, no hint, no lapigo wording, while `default: !!str abc` gave the positioned, hinted diagnostic of 2026-12-12 (#84). The same text appeared on `max: !!null`, `target: !!str`, `required: !!str`, `type: !!null` and on a sequence entry `- !!str` (reproduced, the fixtures `tag_*` and `default_tag_*` of `internal/parse/testdata` pin the ones `parse` can reach), and in block context when the next key follows the tag (`unexpected scalar value`, caret on the next key). Block context verbatim tags with a value already parsed (`default_tag_verbatim_block`). The review found the same family written without a space before a bracket, which the first version missed because the error token does not follow a tag there: `default: !!str}` gave `found invalid tag character '}'` with a two-column caret past the end of the line, `values: [draft, !!str]` inside a flow mapping gave `` a value must not carry a tag (`!!str]`) `` with the caret on the `]`, and `sort: [-id, !!str]` gave `sequence end token ']' not found` on the `[`; fixtures `*_flow_close`, `tag_empty_flow_seq_*` pin each. Anchor and alias carets were one column wide (`default_anchor.diag`), unlike the tag's. An anchor with no value (`default: &c }`) fails in the library too, with its own raw text; not covered here. |
+| 2026-12-12 | §5.6 | Two entities with one Go name (`abc` and `Abc`) get **one** diagnostic, the identifier collision: the case-only file-name comparison skips a pair whose Go names are equal, the way `reportDeclCollisions` skips two declarations built on one entity Go name. A name refused for its leading underscore (`_x_test`) is told that alone (one diagnostic per name), and the rename its hint leads to (`x_test`) is refused for its `_test` suffix in a second round; the hint is not extended to rules the name does not yet break. `validateSynthesizedSortKey` quotes the key with a constant `-`: a synthesized sort is always descending. | Issues #98 and #102. #98, reproduced on `integration/step7` before the change (fixture `file_name_case_only_same_go_name`): `abc` with `Abc` printed `entity "Abc" and entity "abc" both produce Go identifier "Abc"` and, on the same span, `entity "abc" is written to file "abc.go", which differs only in case from file "Abc.go"`; renaming either entity fixes both, so the second restates the first. The two-round `_x_test` case takes the conservative side of an open choice: rejection is unchanged, and a hint that predicts the next rule would have to guess at a name the author is about to change; the second round is pinned by the `file_name_leading_underscore_then_test` fixture rather than left implicit. #102: `sign` was computed from `SortSpec.Desc`, which `internal/parse` sets whenever it synthesizes the sort, so its `""` branch was unreachable (an equivalent mutant, nothing to test). The `HasSuffix(last, "test")` mutant and the two leading-digit skips are now killed by `TestGoToolchainFileIssue` (`speed_contest`, `a_latest`), the `contest` word of the `go/build` corpus, and `TestValidate_OneDiagnosticPerName`, which does not read a `.diag` and so survives `make golden`. |
+| 2026-12-12 | §5.6 | The sentence of the 2026-12-12 row for #78 (§5.6, names with a leading digit) that says a rejected name "is left out of the collision comparison" is limited to **the validator's** comparison. Two fields of one entity are compared by `internal/parse` before the validator runs, and a leading digit does not exempt them: `_1x` and `__1x` as fields of one entity are still reported as a collision. The #78 row is restored to the text it had when #78 landed, and this row carries the change | Issue #110 (point 4), from the review of #92: the narrowing was first made by editing the 2026-12-12 row for #78 in place, which turned a change log into a document that says something different from what it recorded on the day. Measured by `TestBuildEntity_LeadingDigitFieldsStillCollide`: two fields `_1x` and `__1x` get Go name `1x` and are reported by `parse`, whatever the validator then does with the name. The 2026-12-12 row for the conditional `jsonb*` names (#92's integration) states the same limit in its cause; this row is the dated change that row refers to. |
+| 2026-12-12 | §5.6, §6.9.4 | The validator rejects a filter of an entity that has `list` whose Go name is a member `<E>ListQuery` has of its own, `Limit` or `After`, at the `filters:` entry, with a hint naming both members and what they are. A filter whose wire name is reserved for pagination (§6.9.4) is reported once, for that, and an entity with no `list` has no query type and no check. The two members are a table in `internal/validate` (`ListQueryFixedMembers`), held to the template's rendered query type by `TestListQueryFixedMembers_EqualWhatTheTemplateRenders`. `Generate`'s own refusal stays, as a second line of defence for a caller that does not validate, and is held to the same table | Issue #115, reproduced on `integration/step7` before the change by the fixture `filter_list_member_limit_underscore` (validated clean, no diagnostic; `Generate` alone refused it, `gen: entity "thing": filter "limit_" would be ThingListQuery's member Limit, which is the page size`, with no line, column or hint). The wire-name rule compares `limit` and `after` literally, so `limit_`, `Limit` and any other spelling that collapses to those Go names passed it. Conservative side of an open choice: rejecting, never renaming the member (§5.6), and keeping `Generate`'s refusal rather than relying on the validator having run. |
+| 2026-12-12 | §5.6 | The `store` package has a row in the fixed-name table, **entirely conditional** (every name is declared only when some entity needs it: `store.go` for any entity; `sql.go`, `write.go`, `list.go`, `cursor.go`, `uuid.go` and the strict cursor wire types under the conditions the templates give), and a schema-derived namespace the validator compares (`<E>Store`, `scan<E>` for an entity with an endpoint, `<E>ListQuery` and the five cursor names for one that lists). The sentence "`store` has fixed names but no row" and the claim that the validator "cannot see `store` identifiers at all" are replaced. Nothing is rejected that was accepted before: the comparison never fires for an identifier the grammar admits. The store's per-entity files are not compared (they are `<entity>_<concern>.go`; no fixed file holds an underscore), which `TestDerivedNames_EqualWhatTheTemplatesRender` pins structurally | Task 11 of the step 7 plan (#70's class applied to the store). Computed, not argued: `TestStoreDerivedNames_NeverCollide` derives the store's names for every join of up to three hostile words (60,879 Go names, including the words every fixed name is made of, 487,032 store names) through the validator's own derivation and finds no name produced twice, nor equal to any of the 19 fixed identifiers; the two pairs the plan named as examples (`x` with `encode_x`, `scan_foo_bar` with `foo_bar_cursor`) and `article` with `new_article` are accepted and their generated code compiles (`store_names_near_misses_ok`, `TestGenerate_StoreNamesNeverCollide`). The checker is shown refusing: with a `New<E>Store` constructor form, which B.2 of the plan rejected for this class, entities `article` and `new_article` both produce `NewArticleStore`. The guard in `validateStoreNames` is shown refusing on a hand-built IR with the lower-case Go name the parser cannot make (`scanY` against `YStore`'s scanner). No pair is rejected, so no `.diag` fixture exists for a store collision. |
+| 2026-12-12 | §6.9.4, §6.2 | `List` refuses, before it sends anything and with `ErrInvalidQuery`, every filter value Postgres would refuse **or be sent as another value**: a string, text or enum filter that is not valid UTF-8 or holds a NUL (`filter title is not valid UTF-8`, `filter title contains a NUL byte`); a timestamp outside 4714-11-24 BC to 294276-12-31 or a date outside 4714-11-24 BC to 5874897-12-31, judged on the instant (the zone a caller wrote it in does not matter); a decimal with a scale above 16383 or more than 131072 digits before the decimal point (`NaN` and the infinities are numerics and stay accepted). §6.9.4's table gains the `string` / `text` row and the bounds of `timestamp` / `date` / `decimal`, and a paragraph says the store is the second line and what a request carrying such a value gets: `400 bad_request`. An undeclared enum value is **not** added to what the store refuses: Postgres holds it (the column is text with a CHECK on writes, and a filter is a comparison), the handler's parser already refuses it (§6.9.4), and refusing it in the store would be a rule the issue did not ask for. The read path does **not** map SQLSTATE class `22` to `ErrInvalidQuery` the way the write path maps it to `ErrInvalidValue`: a class `22` error after the statement was sent would also be a forged cursor value or a stored value, and calling that a bad query hides it | Issue #116, found reviewing #108: `?name=%FF` is reachable and answered `22021`, a year-300000 timestamp `22008`, a decimal of scale 16384 `22P03`, each a bare driver error, a 500 once step 8 maps it. Measured against PostgreSQL 17 and pgx v5.10.0 by `testdata/drivers/store_filters/store/list_test.go.txt` (`TestProbeList_PostgresRefusesTheSameValues`, the SQLSTATE and message of each; `TestProbeList_PgxWrapsTheValuesPostgresIsNeverShown`, the values that come back as another: a timestamp of year -1000000000 and a date of year 1000000000 are wrapped into range with no error, `10^131072` comes back as `0` and `10^262144` as `1`; and a decimal of scale 1000000000 had not finished encoding after a minute, a denial of service by a number the caller chose). The accepted bounds are measured by `TestProbeList_AcceptsTheLastValuePostgresHolds`, which stores the last value of each range and finds its row with a filter on it. |
+| 2026-12-12 | §6.3, §6.5, §6.7 | `Create` and `Update` call `Validate()` on the input again once `BeforeCreate` / `BeforeUpdate` has returned without an error, in the same transaction and before any statement of their own; a failure rolls the transaction back and is returned **unwrapped**, as the `*model.ValidationError` (422 `validation_failed`, the same `fields`, §6.7), never as a driver error or a 500. This is the first of the two options issue #96 offered (the store validates again) and not the second (a hook's output is its author's responsibility and a database error is a 500 by design), and it also covers a mandatory member a hook sets to null (`23502`). `Validate` consequently checks the **value** of a `readonly` member (length, enum membership, NUL, `jsonb`, explicit null against a `NOT NULL` column) which only a hook can set, and never its presence; `jsonbRefusal` and its helpers are declared when a `json` member has any member on an input type the entity has, `readonly` ones included. The conservative side was taken where two were open: refuse more, in the transaction, rather than leave a class of write to the database. A direct caller of the store that skips `Validate` now gets a `*model.ValidationError` for a missing mandatory member where it got `23502`. `mapWriteError` is unchanged and still maps what `Validate` does not look at (a `decimal` or a time out of range, class 22) | Issue #96, measured against `integration/step7`: with no re-validation, a `BeforeCreate` that sets `Title` past its `max:`, a NUL in `Body`, `Metadata` to `1e1073741824` or to a lone `\ud800` escape, or `Slug` (readonly) to a NUL returned `invalid value: ... (SQLSTATE 22001 / 22021 / 22003 / 22P02)` wrapping `ErrInvalidValue`, and one that set `Title` or `CreatedAt` to null returned the raw `23502` (a 500); the drivers `TestArticleCreate_HookInvalidatesInput` and `TestArticleUpdate_HookInvalidatesInput` assert the exact `*model.ValidationError` for each, and fail on all of them with the call removed |
+| 2026-12-12 | §3.1, §6.2, §6.3 | (a) A `belongsTo` whose target's primary key is an `enum` is **rejected by the validator**, at the `target:` value (`relation "category" of entity "article" targets "kind", whose primary key "name" is an enum`), whether the target's key is itself that enum or a `belongsTo` that resolves to one. The alternative issue #114 offered, generating the foreign key, was not taken: the enum's Go type is declared once, in `model`, by the field that owns the values, and a foreign key would need the same type, its membership check in `Validate`, its cursor member and its `Optional` without declaring it, in every generated package that names it; none of that is specified, tested or needed by a phase 1 schema, and the schema can declare the column as a plain `type: enum` field with the same values. Rejecting is the conservative choice and is reversible: accepting the combination later rejects nothing that is valid today. An enum primary key itself stays legal on an entity without `create` (§3.2), and the names check no longer reports a foreign key to one as an enum type colliding with another on the empty identifier. `Generate` also refuses such a schema with an exact error, for a caller that skipped the validator. (b) Every generated package outside `model` names an enum primary key `model.<Type>`: `BeforeDelete` in `hooks` takes `id model.<Entity><Field>` (it took the bare name). | #114, measured against `integration/step7`: for `kinded` keyed by `kind: {type: enum}` the build failed with `internal/gen/hooks/kinded.go:21:50: undefined: KindedKind` (golden `testdata/store_enum_keys`, compile tier `TestGenerate_OutputCompiles`; the Postgres drivers `TestKindedGet_ByEnumKey`, `TestKindedUpdate_ByEnumKey`, `TestKindedDelete_ByEnumKeyHandsTheHookTheKey` and `TestKindedList_PagesByEnumKey` now Get, Update, Delete and List by the key); for `kref` with `k: {type: belongsTo, target: kind, pk: true}` onto an enum key, `Generate` failed with `rendered output is not valid Go: internal/gen/model/kref.go:18:13: expected type, found newline` (`TestGenerate_RefusesAForeignKeyToAnEnumKey` asserts the new error; `belongs_to_enum_key`, `belongs_to_enum_key_create` and `belongs_to_enum_key_chain` `.diag` fixtures assert the diagnostic, `belongs_to_string_key_ok` that another key type is untouched) |
+| 2026-12-12 | §6.2, §5.6 | The store's API is stated, where §6.2 gave `List`'s shape only. `<E>Store` is a struct with exported fields and **no constructor**: `DB`, and `Hooks` (a `hooks.<E>Hooks`; nil means the no-op implementation) on an entity that declares a write endpoint. `DB` is an interface over `Begin`, `Query` and `QueryRow`, which a `*pgxpool.Pool`, a `*pgx.Conn` and a `pgx.Tx` all satisfy, so generated code imports no pool. The methods: `Get(ctx, id) (*model.E, error)`; `List(ctx, <E>ListQuery) ([]model.E, *string, error)`, whose query has one pointer member per declared filter (nil is no filter, in declaration order), `Limit` (0 is 20, outside 1 to 100 is `ErrInvalidQuery`) and `After` (the opaque cursor, which the store decodes before it sends anything, an unreadable one wrapping `ErrInvalidCursor`), and whose `*string` is nil on the last page; `Create(ctx, *model.ECreateInput) (*model.E, error)`; `Update(ctx, id, *model.EUpdateInput[, ifMatch]) (*model.E, error)`; `Delete(ctx, id[, ifMatch]) (*model.E, error)`. `ifMatch` is a pointer to the version column's Go type (`*int32` or `*int64`), exists on a versioned entity only, and nil means `If-Match: *`. A nil `DB` or a nil input is a returned error, never a nil-pointer panic. §5.6's `store` rows are completed to say what each file declares and when: `DB`, `ErrNotFound`, `queryTimeout`, `sqlBuilder` with `lit`, `bind` and `query`, `ErrConflict`, `ErrVersionConflict`, `ErrInvalidValue`, `mapWriteError`, `DefaultLimit`, `MaxLimit`, `ErrInvalidQuery`, `newUUID`, and per entity `<E>Store.conn` and `<E>Store.hooksOrNoop`, each with its condition; `scan<E>` is declared only when the entity has at least one endpoint, where the table said always | Step 7 (issue #28). A `New<E>Store` constructor would add a prefix-form name, a new instance of #70's collision class: entities `article` and `new_article` both derive `NewArticleStore`, which `TestStoreDerivedNames_CheckerSeesAConstructorForm` shows the validator's checker refusing. The cursor decoders are unexported, so `httpapi` (step 8) cannot decode `after` itself and the store has to. Accepting an interface keeps `pgxpool`, and the `puddle` module it pulls in, out of generated code (§2.3, CLAUDE.md decision 3). With a `pgx.Tx` as `DB`, `Begin` opens a savepoint, so a write releases it before the outer transaction commits and `AfterXCommitted` runs before the data is durable; the generated `DB` comment says so, and that a `*pgx.Conn` is not safe for concurrent use. `scan<E>` for an entity with `endpoints: []` would be a declaration nothing calls. Pinned by `TestStoreConcernDeclarations_ExactSets` and `TestStoreFixedNames_EqualWhatTheTemplatesRender`, and by the drivers `TestArticleStore_NilDB`, `TestArticleCreate_NilInput`, `TestHooksOrNoop_NilIsNoop` and `TestArticleList_Limits` |
+| 2026-12-12 | §6.6, §6.9.3 | A `PATCH` in which no member is present once `BeforeUpdate` has returned does not write: the store locks the row with `SELECT … FOR UPDATE` under the same primary-key and version predicate, returns it, leaves the version where it is (the ETag does not move), and runs `AfterUpdate` and `AfterUpdateCommitted` on it. A hook that fills an empty patch makes it a real one, because the columns are chosen after `BeforeUpdate`. When a statement matches no row, the answer follows the predicate: with no version predicate (an unversioned entity, or `If-Match: *`) it is `ErrNotFound`, `404`; with one it is `ErrVersionConflict`, `409`, for `DELETE` as for `PATCH`, so §6.9.3's `404` for an absent row on delete holds when there is no predicate and a versioned delete answers `409`. Two updates that carry the same `If-Match` leave exactly one winner | §6.6 was silent on both. Measured on PostgreSQL 17.12: `UPDATE t SET WHERE id = 1` is `ERROR: syntax error at or near "where"`, so an empty patch on an unversioned entity was a 500, and on a versioned one the unconditional `version = version + 1` made it a write that changes nothing and moves the ETag. Returning the row without a statement would let an empty patch confirm a stale `If-Match`; `TestArticleUpdate_EmptyPatchStaleIfMatch` asserts `article update: version conflict` and that only `BeforeUpdate` ran. Also `TestArticleUpdate_EmptyPatchKeepsVersion`, `_EmptyPatchWithoutIfMatch`, `_EmptyPatchMissingRow`, `_HookFillsAnEmptyPatch`, `TestUserUpdate_EmptyPatchHasNoVersionPredicate`, `TestArticleDelete_StaleIfMatch`, `TestArticleDelete_Missing`, and, with the loser held on the row's lock until the winner commits, `TestArticleUpdate_ConcurrentSameVersion` and `_ConcurrentSameVersionRace` |
+| 2026-12-12 | §6.7 | On the write path, a database error whose SQLSTATE is in class `22` (data exception) is wrapped with `ErrInvalidValue` by `mapWriteError`, which `httpapi` answers `422 validation_failed` with no `fields`; `23505` and `23503` stay `ErrConflict`, `409 conflict`. A `*hooks.Error` is returned untouched even when it wraps a driver error (a hook that returns a `409` of its own is not recoloured), and every other code (`23502`, `23514`, a non-driver error) is returned as it came, a `500`. The table of §6.7 gains the row. The read path does not do this (see the `ErrInvalidQuery` row above) | A NUL in text (`22021`), a `numeric` out of range (`22003`), a string over its `varchar` (`22001`) reach Postgres from what a client sent and were bare driver errors, so 500s. `Validate` naming the field stays the first line (§6.5); this is the net behind it, and it also catches a value a hook or a statement of its own produced. Asserted against the server by `TestMapWriteError_AgainstTheDatabase` (`23505`, `23503`, `22021` and `22003` classified, `23502` left alone) and, class by class, by `TestMapWriteError_Classes` (including `02000`, which is not class 22) |
+| 2026-12-12 | §6.8, §6.4 | The 5 s bound of §6.8 is applied by the store (`queryTimeout`), once per public method, around the whole call: for a write, the whole transaction, `BeforeX` and `AfterX` included. The caller's own context may be shorter, never longer. `AfterXCommitted` runs after the commit with the **caller's** context, not the bounded one, under `recover`: a panic is logged with `log/slog` (`slog.ErrorContext`, message `after <op> committed hook panicked`, attributes `entity` and `panic`) and the method returns its result as though the hook had returned. `Create` and `Update` hand the hook a copy of the row, with every pointer member rebuilt, so that nothing it writes reaches what the method returns | "On every query" includes a direct call of the store (§6.2's escape hatch 3), which no handler sees, so the bound cannot live in `httpapi`. `AfterXCommitted` returns nothing, so a panic is the one way it can fail, and it happens after the commit: if it propagated, `net/http` would drop the connection and a client that saw a failure would retry a create that had committed. Asserted by `TestArticleCreate_CommittedHookPanicIsRecovered`, `TestArticleUpdate_CommittedHookPanicIsRecovered`, `TestArticleDelete_CommittedHookPanicIsRecovered`, `TestArticleUpdate_CommittedHookContext`, `TestArticleCreate_CommittedHookCannotChangeTheResult` and `TestArticleUpdate_CommittedHookWritingThroughAPointerCannotChangeTheResult`, and by `_TimeoutApplied` for `Get`, `List`, `Create` and `Update` |
+| 2026-12-12 | §7.3 | The text of a statement whose shape depends on the request (which filters are present, which columns a write sets) is assembled at run time by the generated `sqlBuilder`, from literal fragments the generator emits (identifiers from the IR, double-quoted as the DDL quotes them) and `$n` placeholders, in declaration order; the text is a deterministic function of the combination, so pgx's statement cache prepares one statement per combination actually used. `sqlBuilder.lit` takes only a string constant and `sqlBuilder.bind` only a value, which travels as an argument. `internal/sqlsafety` rejects any call of a method named `lit` whose argument is not a string literal or a concatenation of literals (`builder-lit-non-literal`); `Get` and `Delete` use constant statements. §7.3's "one prepared statement per filter combination actually used" is read as that | One constant per combination costs 2^(N+1) strings per entity for N filters, twice that with and without a cursor, and §6.5 already makes `UPDATE`'s column list depend on `Present()` and `INSERT`'s omit the columns a `default:` fills, so the statement cannot be a constant anyway. The identifier stays whitelisted from the IR and the value stays a parameter (CLAUDE.md, rules for generated code). `TestArticleList_SQLTextDoesNotDependOnValues` asserts the text is the same for two different values of one combination; `TestGenerate_NoSQLInterpolation_RefusesNonLiteralBuilderFragment` shows the check refusing a generated store whose `lit` was handed a variable, and `TestCheckSource_BuilderLitNonLiteral` lists the shapes it refuses (`b.lit(x)`, `b.lit("a" + x)`, `b.lit(q.Column)`, `b.lit(1)`, a call) |
+| 2026-12-12 | §7.5 | Rule 2's mechanism in pgx v5 is a codec, not a connection setting: `ScanLocation` is a field of `pgtype.TimestamptzCodec` (and of `TimestampCodec`), set by registering that codec in each connection's type map, which step 9's `AfterConnect` does. Independently of it the store normalises every `time.Time` it scans to UTC (`scan<E>`), a timestamp or date primary key included, and binds every `time.Time` it sends (a column value, a key, a filter, a cursor value) in UTC, so rule 2 holds inside the store whatever `main.go` does, and a `date` is the UTC calendar date of the instant sent, as for a filter (§6.9.4). `Create` and `Update` return the row `RETURNING` gave back, never the input, so the value a caller sees is the microsecond one the database holds | §7.5 said "Set `ScanLocation: time.UTC`" as if it were a connection field. Measured against pgx v5.10.0: it appears only on the two codecs (`pgtype/timestamptz.go`, `pgtype/timestamp.go`), and `pgtype/date.go` encodes a `date` from `Year()`, `Month()` and `Day()` of the value **in its own zone**, so `2026-01-02T23:30:00-05:00` and the filter §6.9.4 normalises to UTC would name two different days. A default connection scans `timestamptz` into `time.Local`: `TestStoreCursor_StableAcrossTZ` runs `TestArticleCursor_PrintForTZ` in a process under `TZ=UTC` and in one under `TZ=Europe/Paris`, through a connection with no codec configured, checks the driver saw the offset it asked for (0 and 7200 seconds), and requires both to print one literal cursor. `TestArticleList_MicrosecondNeighbours` and `TestArticleCursor_FromScannedValue` hold rule 1 (rows a microsecond apart, a value sent with 999 more nanoseconds than the database keeps) |
+| 2026-12-12 | §8.1 | The performance assertion has thresholds, for a page of `limit` rows asked as `limit+1`: page 1 reads at most `2*(limit+1)+8` buffers; page 10 000 reads at most `2*(page 1 buffers)+8`; and rows removed by a filter or an index recheck, summed over every node and multiplied by its loops, are 0 on the unfiltered shape. On a filtered shape (an equality column) they are at most one page under a custom plan, and under a generic plan at most twice page 1's plus one page, since the planner may then choose the sort index with a filter, whose cost does not depend on depth. Both plan modes are measured, the generic one through `PREPARE` and `EXECUTE` under `force_generic_plan`, because `EXPLAIN` with bound parameters always plans custom. The test must fail on three broken statements the driver also measures, an OR-chain predicate, dropped sort indexes and a mixed-direction `ORDER BY`, each for the assertion meant to catch it | Issue #32: §8.1 says "a small constant factor" and "approximately zero" and gives no number, and a ratio alone is not enough. Measured on 500 000 rows, PostgreSQL 17: with no sort index page 1 and page 10 000 both read 7 770 buffers, a ratio of 1.0, so the ratio passes a table scan; the OR-chain reads 202 284 buffers at depth against 24 on page 1, and a mixed-direction `ORDER BY` an `Incremental Sort` that reads 267. The three assertions cover each other and the three negative controls are what show it: `TestCheckInvariance` and `TestCheckInvariance_RulesAreNamed` pin each threshold and the rule that fires, `TestParseExplain` and `TestParseExplain_Rejects` pin the reading of a plan (a plan without buffer counts is an error, never a zero), and `TestStoreList_BufferInvariance` runs the perf driver that seeds the rows and prints the plans |
+| 2026-12-12 | §6.1 | `store` names its per-entity files `<entity>_<concern>.go`, the concern being `store`, `list`, `create`, `update` or `delete`, and its fixed files (`store.go`, `sql.go`, `write.go`, `list.go`, `uuid.go`, `cursor.go`) carry no underscore. The last underscore-separated segment of a per-entity file is therefore always a concern and never a GOOS, a GOARCH or `test`, whatever the entity is called, and a fixed file's name cannot equal a per-entity file's. `<entity>_store.go` exists for every entity; the others exist when the entity declares the endpoint (`list`, `create`, `update`, `delete`). `model` and `hooks` keep `<entity>.go`, where the validator rejects the names that would be misread (§5.6, issue #73) | `go/build` reads the last `_` segment of a file name as a build constraint or a test marker: a store file `note_windows.go` would have been left out of a Linux build, and `item_test.go` compiled as a test, silently, the error showing up in the packages that use the declarations. A fixed `cursor.go` would also have claimed the path of an entity named `cursor`, and `Generate` would have failed on a schema the validator accepted (`two output files claim the path`, as `model/validate.go` did for an entity `validate`). `TestStoreFilePaths_NoBuildConstraintSuffix` plans entities named `note_windows`, `item_test`, `blob_arm64`, `cursor`, `store`, `list` and `uuid`, among others, and asks `go/build`'s own `MatchFile` whether each path is built on linux/amd64 and is not a test file |

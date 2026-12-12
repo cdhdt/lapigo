@@ -1,0 +1,4 @@
+lapigo.yaml:5:35: default "2026-02-30" is not a valid date for field "due"
+   5 |       due: { type: date, default: 2026-02-30 }
+     |                                   ^^^^^^^^^^
+   a date default is written YYYY-MM-DD, names a real day, and has a year from 0001 to 9999, e.g. `2026-12-12`; use `default: now` for the day of the insert

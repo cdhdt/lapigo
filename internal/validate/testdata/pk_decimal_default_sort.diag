@@ -1,0 +1,5 @@
+lapigo.yaml:4:7: primary key "id" has type "decimal", which may not be a sort key
+   4 |       id:    { type: decimal, pk: true }
+     |       ^^
+   decimal values are not safely comparable through a JSON-encoded cursor (spec §3.3 rule 4); with no `sort:` written, `list` pages by the primary key, `-id` (spec §3.3)
+   give `id` a sortable type, declare an explicit `sort:` that ends in another unique field, or list `endpoints:` without `list`

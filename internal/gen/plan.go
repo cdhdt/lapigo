@@ -69,6 +69,10 @@ type fileData struct {
 	Package string
 	Imports []string
 	Entity  *ir.Entity
+	// JSONB is set on model/validate.go only, and only when some entity has a
+	// json member that Validate checks: it carries what the template needs to
+	// declare jsonbRefusal (issue #83). Nil everywhere else.
+	JSONB *jsonbHelper
 }
 
 // plan computes the complete set of output files for s, in a deterministic
@@ -96,7 +100,11 @@ func plan(s *ir.Schema, modulePath string) ([]OutputFile, error) {
 		return nil, fmt.Errorf("gen: plan called on a nil schema")
 	}
 
-	files := []OutputFile{planModelOptionalFile()}
+	if err := checkEnumTypesDeclared(s); err != nil {
+		return nil, err
+	}
+
+	files := []OutputFile{planModelOptionalFile(), planModelValidateFile(s)}
 	for _, e := range s.Entities {
 		f, err := planModelFile(e)
 		if err != nil {
@@ -111,7 +119,35 @@ func plan(s *ir.Schema, modulePath string) ([]OutputFile, error) {
 	}
 	files = append(files, hooksFiles...)
 
+	// store last, after the packages it imports: the plan's order is the
+	// order the generated tree reads in, and model comes before the hooks
+	// that name its types and the store that fills them (spec §6.1).
+	storeFiles, err := planStoreFiles(s, modulePath)
+	if err != nil {
+		return nil, err
+	}
+	files = append(files, storeFiles...)
+
 	return files, nil
+}
+
+// checkEnumTypesDeclared refuses a schema with an enum-typed field that
+// declares no enum type: a belongsTo onto an enum primary key, whose foreign
+// key takes the target's Type and has no EnumGoType of its own (issue #114).
+// internal/validate rejects that schema with a positioned diagnostic; this is
+// for a caller that reaches Generate without it, who would otherwise get a
+// struct field with a name and no type, reported by the formatter as a syntax
+// error in a file nobody wrote.
+func checkEnumTypesDeclared(s *ir.Schema) error {
+	for _, e := range s.Entities {
+		for _, f := range e.Fields {
+			if f.Type == ir.FieldTypeEnum && f.EnumGoType == "" {
+				return fmt.Errorf("gen: entity %q, field %q: a foreign key to an enum primary key has no Go type (issue #114); "+
+					"internal/validate rejects it, so run the validator before Generate", e.Name, f.Name.Value)
+			}
+		}
+	}
+	return nil
 }
 
 // planModelOptionalFile builds the OutputFile for model's one fixed
@@ -133,6 +169,40 @@ func planModelOptionalFile() OutputFile {
 		Data: fileData{
 			Package: packageModel,
 			Imports: imports,
+		},
+	}
+}
+
+// planModelValidateFile builds the OutputFile for model's other fixed
+// declaration, ValidationError (spec §6.5, §5.6's model fixed row; issue
+// #28). It needs no Entity: Error() returns a bare literal. The per-entity
+// Validate methods, which do import unicode/utf8 for their length check,
+// live in the entity files and get it from modelImports.
+//
+// Always emitted, the same reasoning as planModelOptionalFile's: gating it
+// on HasCreate()/HasUpdate() across every entity would be a second,
+// drifting copy of the condition each per-entity Validate method already
+// applies on its own, and an unreferenced package-level type costs a
+// generated project nothing.
+//
+// One thing in it depends on the schema: jsonbRefusal, the function every
+// json member's Validate check calls (issue #83), and the imports it needs.
+// An unexported function nothing calls is a staticcheck finding in the
+// project that receives it, so it is declared exactly when jsonbHelperFor
+// finds a json member to call it; for a schema without one the file is
+// ValidationError alone, with no imports.
+func planModelValidateFile(s *ir.Schema) OutputFile {
+	jsonb := jsonbHelperFor(s)
+	imports := jsonb.imports()
+	return OutputFile{
+		Path:     genRoot + "/" + packageModel + "/validate.go",
+		Package:  packageModel,
+		Imports:  imports,
+		Template: "model/validate.go",
+		Data: fileData{
+			Package: packageModel,
+			Imports: imports,
+			JSONB:   jsonb,
 		},
 	}
 }
@@ -175,6 +245,10 @@ func planModelFile(e *ir.Entity) (OutputFile, error) {
 // needs is a function of FieldType alone -- importsForFieldType already
 // answers for both call sites without change.
 //
+// The import set also covers Validate: unicode/utf8 is in it exactly when the
+// file contains a length check (usesRuneCount), and strings when it contains a
+// NUL search (usesStrings). A json member's checks live in model/validate.go.
+//
 // It walks Fields, not Relations. A belongsTo produces both an ir.Field --
 // the foreign key scalar, whose Type is rewritten to the target primary
 // key's during resolution -- and an ir.Relation carrying the association
@@ -192,6 +266,19 @@ func modelImports(e *ir.Entity) ([]string, error) {
 		for _, p := range paths {
 			seen[p] = true
 		}
+	}
+
+	// unicode/utf8 and strings are not a field type's import: they belong to
+	// Validate's length check and NUL search (validate.go), so each is added
+	// by asking whether this file has the check that uses it, never by looking
+	// at a field's type -- a string field with no `max:`, or any field on an
+	// entity with no create or update, needs some of them or none, and a
+	// surplus import is a file that does not compile.
+	if usesRuneCount(e) {
+		seen["unicode/utf8"] = true
+	}
+	if usesStrings(e) {
+		seen["strings"] = true
 	}
 
 	out := make([]string, 0, len(seen))

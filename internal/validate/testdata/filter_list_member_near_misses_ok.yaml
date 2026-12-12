@@ -1,0 +1,10 @@
+entities:
+  thing:
+    fields:
+      id:        { type: uuid, pk: true }
+      limits:    { type: int }
+      after_id:  { type: int }
+      page_size: { type: int }
+    sort: [-id]
+    filters: [limits, after_id, page_size]
+    endpoints: [list]

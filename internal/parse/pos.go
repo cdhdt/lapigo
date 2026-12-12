@@ -4,6 +4,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/goccy/go-yaml/ast"
 	"github.com/goccy/go-yaml/token"
 
 	"github.com/cdhdt/lapigo/internal/source"
@@ -104,4 +105,28 @@ func implicitNullSpan(tok *token.Token) (start, end source.Pos) {
 func atOf(value string, tok *token.Token) source.At[string] {
 	start, end := spanOf(tok)
 	return source.NewAt(value, start, end)
+}
+
+// nodeSpan returns the span a diagnostic about n underlines: n's own token,
+// except for an anchor or an alias, whose token is the bare `&` or `*` and
+// which are underlined with their name (`&c`, `*c`), the way a tag is
+// underlined with its whole text (issue #95). The name is written against
+// the sigil, so it is on the same line; if goccy ever says otherwise the
+// span stays the sigil's.
+func nodeSpan(n ast.Node) (start, end source.Pos) {
+	start, end = spanOf(n.GetToken())
+	var name ast.Node
+	switch v := n.(type) {
+	case *ast.AnchorNode:
+		name = v.Name
+	case *ast.AliasNode:
+		name = v.Value
+	}
+	if name == nil {
+		return start, end
+	}
+	if _, nameEnd := spanOf(name.GetToken()); nameEnd.Line == start.Line && nameEnd.Column > end.Column {
+		end = nameEnd
+	}
+	return start, end
 }

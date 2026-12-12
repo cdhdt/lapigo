@@ -36,15 +36,22 @@ func TestPlan_Full(t *testing.T) {
 			Template: "model/optional.go",
 		},
 		{
+			// Declares jsonbRefusal, because article has a json member.
+			Path:     "internal/gen/model/validate.go",
+			Package:  "model",
+			Imports:  []string{"encoding/json", "strconv", "strings", "unicode/utf8"},
+			Template: "model/validate.go",
+		},
+		{
 			Path:     "internal/gen/model/article.go",
 			Package:  "model",
-			Imports:  []string{"encoding/json", "github.com/jackc/pgx/v5/pgtype", "time"},
+			Imports:  []string{"encoding/json", "github.com/jackc/pgx/v5/pgtype", "strings", "time", "unicode/utf8"},
 			Template: "model/entity.go",
 		},
 		{
 			Path:     "internal/gen/model/user.go",
 			Package:  "model",
-			Imports:  []string{"github.com/jackc/pgx/v5/pgtype"},
+			Imports:  []string{"github.com/jackc/pgx/v5/pgtype", "strings"},
 			Template: "model/entity.go",
 		},
 		{
@@ -65,10 +72,60 @@ func TestPlan_Full(t *testing.T) {
 			Imports:  hooksImports,
 			Template: "hooks/entity.go",
 		},
+		{
+			// One file for every listing entity's cursor codec, so its
+			// import set is the union of what their sort keys need:
+			// article sorts on a timestamp and a uuid, user on a uuid
+			// (spec §7.4). TestPlan_StoreCursorFile is what pins the
+			// per-fixture variation of that set.
+			Path:    "internal/gen/store/cursor.go",
+			Package: "store",
+			Imports: []string{
+				"bytes",
+				"encoding/base64",
+				"encoding/json",
+				"errors",
+				modelImportPath(testModulePath),
+				"fmt",
+				pgtypeImport,
+				"io",
+				"strings",
+				"time",
+			},
+			Template: "store/cursor.go",
+		},
+	}
+	// The rest of the store package: stubs for now, at their final paths. A
+	// file's import set is its concern's to state (wantStoreImports), so
+	// filling a template in edits that concern's test file and not this one.
+	for _, sf := range []struct{ file, template string }{
+		{"store.go", "store/store.go"},
+		{"sql.go", "store/sql.go"},
+		{"write.go", "store/write.go"},
+		{"list.go", "store/list.go"},
+		{"uuid.go", "store/uuid.go"},
+		{"article_store.go", "store/entity_store.go"},
+		{"article_list.go", "store/entity_list.go"},
+		{"article_create.go", "store/entity_create.go"},
+		{"article_update.go", "store/entity_update.go"},
+		{"article_delete.go", "store/entity_delete.go"},
+		{"user_store.go", "store/entity_store.go"},
+		{"user_list.go", "store/entity_list.go"},
+		{"user_create.go", "store/entity_create.go"},
+		{"user_update.go", "store/entity_update.go"},
+		{"user_delete.go", "store/entity_delete.go"},
+	} {
+		path := "internal/gen/store/" + sf.file
+		want = append(want, OutputFile{
+			Path:     path,
+			Package:  "store",
+			Imports:  wantStoreImports(t, path, testModulePath),
+			Template: sf.template,
+		})
 	}
 
 	if len(files) != len(want) {
-		t.Fatalf("plan returned %d files, want %d: %v", len(files), len(want), files)
+		t.Fatalf("plan returned %d files, want %d (%v): %v", len(files), len(want), want, files)
 	}
 	for i, got := range files {
 		w := want[i]
@@ -104,11 +161,28 @@ func TestPlan_OrderFollowsTheSortedEntities(t *testing.T) {
 	}
 	want := []string{
 		"internal/gen/model/optional.go",
+		"internal/gen/model/validate.go",
 		"internal/gen/model/article.go",
 		"internal/gen/model/user.go",
 		"internal/gen/hooks/error.go",
 		"internal/gen/hooks/article.go",
 		"internal/gen/hooks/user.go",
+		"internal/gen/store/cursor.go",
+		"internal/gen/store/store.go",
+		"internal/gen/store/sql.go",
+		"internal/gen/store/write.go",
+		"internal/gen/store/list.go",
+		"internal/gen/store/uuid.go",
+		"internal/gen/store/article_store.go",
+		"internal/gen/store/article_list.go",
+		"internal/gen/store/article_create.go",
+		"internal/gen/store/article_update.go",
+		"internal/gen/store/article_delete.go",
+		"internal/gen/store/user_store.go",
+		"internal/gen/store/user_list.go",
+		"internal/gen/store/user_create.go",
+		"internal/gen/store/user_update.go",
+		"internal/gen/store/user_delete.go",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("plan order = %v, want %v", got, want)
@@ -265,5 +339,163 @@ func TestModelImports_UnknownFieldTypeNamesTheField(t *testing.T) {
 	const want = `gen: entity "thing", field "weird": no import rule for FieldType(99)`
 	if err.Error() != want {
 		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+}
+
+// TestModelImports_UTF8OnlyWhenAMaxIsChecked pins the one conditional import
+// of the model package: unicode/utf8 is in a file's import set exactly when
+// one of that file's Validate methods emits utf8.RuneCountInString, and not
+// otherwise. The set is authoritative (spec §5.2, §13: goimports runs in
+// FormatOnly), so a surplus entry is "imported and not used" and a missing one
+// is "undefined: utf8" -- both a generated file that does not compile.
+//
+// The cases are the four ways the answer differs: a max on a member that
+// create/update validates; a max that no validated member carries (the field
+// is readonly, so its member is hidden and never checked); a max on an entity
+// that has neither create nor update, so there is no Validate at all; and no
+// max anywhere. Since issue #67 every validated string also imports strings
+// (its NUL check), so the expected sets say so; the "strings" and "bytes"
+// conditions have a test of their own, TestModelImports_NULCheckImports.
+func TestModelImports_UTF8OnlyWhenAMaxIsChecked(t *testing.T) {
+	max := 5
+	str := func(name, goName string, mod func(*ir.Field)) *ir.Field {
+		f := &ir.Field{Name: at(name), GoName: goName, Column: name, Type: ir.FieldTypeString, Max: &max}
+		if mod != nil {
+			mod(f)
+		}
+		return f
+	}
+	id := &ir.Field{Name: at("id"), GoName: "ID", Column: "id", Type: ir.FieldTypeUUID, PK: true}
+
+	cases := []struct {
+		name string
+		e    *ir.Entity
+		want []string
+	}{
+		{
+			name: "a max on a validated member of create",
+			e: &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, str("title", "Title", nil)},
+				Endpoints: []ir.Endpoint{{Kind: ir.EndpointCreate}}},
+			want: []string{"github.com/jackc/pgx/v5/pgtype", "strings", "unicode/utf8"},
+		},
+		{
+			name: "a max on a validated member of update only",
+			e: &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, str("title", "Title", nil)},
+				Endpoints: []ir.Endpoint{{Kind: ir.EndpointUpdate}}},
+			want: []string{"github.com/jackc/pgx/v5/pgtype", "strings", "unicode/utf8"},
+		},
+		{
+			name: "a max on a readonly member: its input member is hidden, but a hook can set it and the store validates after the hook",
+			e: &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, str("title", "Title", func(f *ir.Field) { f.ReadOnly = true })},
+				Endpoints: []ir.Endpoint{{Kind: ir.EndpointCreate}, {Kind: ir.EndpointUpdate}}},
+			want: []string{"github.com/jackc/pgx/v5/pgtype", "strings", "unicode/utf8"},
+		},
+		{
+			name: "a max on an entity with neither create nor update, so no Validate",
+			e: &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, str("title", "Title", nil)},
+				Endpoints: []ir.Endpoint{{Kind: ir.EndpointList}}},
+			want: []string{"github.com/jackc/pgx/v5/pgtype"},
+		},
+		{
+			name: "no max anywhere: the string is still checked for a NUL (strings), but never measured (no utf8)",
+			e: &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, str("title", "Title", func(f *ir.Field) { f.Max = nil })},
+				Endpoints: []ir.Endpoint{{Kind: ir.EndpointCreate}, {Kind: ir.EndpointUpdate}}},
+			want: []string{"github.com/jackc/pgx/v5/pgtype", "strings"},
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := modelImports(c.e)
+			if err != nil {
+				t.Fatalf("modelImports: %v", err)
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("modelImports = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// TestModelImports_NULCheckImports pins the import issue #67's NUL check
+// adds to the model package, exactly when the rendered file uses it: strings,
+// for strings.Contains on a string or text member -- and only for those. A
+// json member's check is a call to jsonbRefusal, declared in model/validate.go
+// with its own imports (issue #83), so it adds nothing to the entity file.
+//
+// The set is authoritative (spec §5.2, §13: goimports runs in FormatOnly), so
+// a surplus entry is "imported and not used" and a missing one is
+// "undefined: strings": a generated file that does not compile. The cases
+// are the ways the answer differs, in both directions: a type that is never
+// NUL-checked (int, enum, uuid) must add nothing; a member on an entity with
+// no create or update is never validated and must add nothing; a hidden
+// (readonly) member is validated like any other, because a hook can set it and
+// the store validates again after the hook (spec §6.5, §13); and a json member
+// adds nothing but the encoding/json its own Go type already needs.
+func TestModelImports_NULCheckImports(t *testing.T) {
+	id := &ir.Field{Name: at("id"), GoName: "ID", Column: "id", Type: ir.FieldTypeUUID, PK: true}
+	field := func(typ ir.FieldType, mod func(*ir.Field)) *ir.Field {
+		f := &ir.Field{Name: at("x"), GoName: "X", Column: "x", Type: typ}
+		if typ == ir.FieldTypeEnum {
+			f.EnumGoType = "WX"
+			f.EnumValues = []ir.EnumValue{{Name: at("a"), GoName: "A"}}
+		}
+		if mod != nil {
+			mod(f)
+		}
+		return f
+	}
+	readonly := func(f *ir.Field) { f.ReadOnly = true }
+	entity := func(f *ir.Field, kinds ...ir.EndpointKind) *ir.Entity {
+		e := &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, f}}
+		for _, k := range kinds {
+			e.Endpoints = append(e.Endpoints, ir.Endpoint{Kind: k})
+		}
+		return e
+	}
+	const pgtype = "github.com/jackc/pgx/v5/pgtype"
+
+	cases := []struct {
+		name string
+		e    *ir.Entity
+		want []string
+	}{
+		{"a string on create", entity(field(ir.FieldTypeString, nil), ir.EndpointCreate),
+			[]string{pgtype, "strings"}},
+		{"a text on update only", entity(field(ir.FieldTypeText, nil), ir.EndpointUpdate),
+			[]string{pgtype, "strings"}},
+		{"a readonly text: a hook can set it and the store validates after the hook", entity(field(ir.FieldTypeText, readonly), ir.EndpointCreate, ir.EndpointUpdate),
+			[]string{pgtype, "strings"}},
+		{"a text on an entity with neither create nor update", entity(field(ir.FieldTypeText, nil), ir.EndpointList, ir.EndpointGet),
+			[]string{pgtype}},
+		{"an int, which has no NUL to carry", entity(field(ir.FieldTypeInt, nil), ir.EndpointCreate, ir.EndpointUpdate),
+			[]string{pgtype}},
+		{"an enum, whose values exclude a NUL at parse time", entity(field(ir.FieldTypeEnum, nil), ir.EndpointCreate, ir.EndpointUpdate),
+			[]string{pgtype}},
+		{"a json on create", entity(field(ir.FieldTypeJSON, nil), ir.EndpointCreate),
+			[]string{"encoding/json", pgtype}},
+		{"a json on update only", entity(field(ir.FieldTypeJSON, nil), ir.EndpointUpdate),
+			[]string{"encoding/json", pgtype}},
+		{"a required json on create: the Mandatory branch carries the check", entity(field(ir.FieldTypeJSON, func(f *ir.Field) { f.Nullable = false }), ir.EndpointCreate),
+			[]string{"encoding/json", pgtype}},
+		{"a required json with a default on update: the NullCheck branch carries the check", entity(field(ir.FieldTypeJSON, func(f *ir.Field) {
+			f.Nullable = false
+			f.Default = &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: "{}"}
+		}), ir.EndpointUpdate),
+			[]string{"encoding/json", pgtype}},
+		{"a readonly json: its type needs encoding/json, and its validation needs nothing more", entity(field(ir.FieldTypeJSON, readonly), ir.EndpointCreate, ir.EndpointUpdate),
+			[]string{"encoding/json", pgtype}},
+		{"a json on an entity with neither create nor update", entity(field(ir.FieldTypeJSON, nil), ir.EndpointList),
+			[]string{"encoding/json", pgtype}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := modelImports(c.e)
+			if err != nil {
+				t.Fatalf("modelImports: %v", err)
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("modelImports = %q, want %q", got, c.want)
+			}
+		})
 	}
 }

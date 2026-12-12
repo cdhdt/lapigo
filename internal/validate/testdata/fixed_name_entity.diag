@@ -1,0 +1,4 @@
+lapigo.yaml:2:3: entity "validation_error" produces Go identifier "ValidationError", which collides with the fixed declaration "ValidationError" of the generated model package
+   2 |   validation_error:
+     |   ^^^^^^^^^^^^^^^^
+   rename it so its Go identifier is not one of the model package's fixed names: Optional, ValidationError (spec §5.6)

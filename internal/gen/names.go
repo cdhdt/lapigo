@@ -36,22 +36,30 @@ import (
 //     one entry in the table -- the one whose entity name lands at the end.
 //     Nothing here matches on suffixes; every name is built from its parts.
 //
-// What this does NOT yet check, and when it will: internal/validate's
+// The containment check this file used to leave open: internal/validate's
 // reservedMethodNames is deliberately a superset of what is emitted (spec
-// §5.6), so the remaining half of the link is the containment
-// "every method name emitted here is reserved there". Today it is still
-// vacuously true, and step 6 (hooks) does not change that: reservedMethodNames
-// is scoped to methods on the model, CreateInput and UpdateInput types --
-// the structs that carry an entity's fields as Go struct fields, per its own
-// doc comment -- and a hook lives on <Entity>Hooks and Noop<Entity>Hooks,
-// neither of which carries a field. §6.3's BeforeCreate has no collision
-// surface with a schema field named "before_create": they are methods on
-// different types in a different package. Step 7's Validate is the first
-// method this file will predict on a covered receiver (CreateInput,
-// UpdateInput), and is therefore the step that must add the containment
-// check and the first one at which it could fail; nothing here can assert it
-// earlier without recreating, in this package, the very list it would be
-// checking.
+// §5.6), and the remaining half of the link is "every method name emitted
+// here on a covered receiver is reserved there". It stayed vacuously true
+// through step 6 (hooks) -- reservedMethodNames is scoped to methods on the
+// model, CreateInput and UpdateInput types, the structs that carry an
+// entity's fields as Go struct fields, per its own doc comment, and a hook
+// lives on <Entity>Hooks and Noop<Entity>Hooks, neither of which carries a
+// field -- but step 7's Validate (issue #28) is the first method this file
+// predicts on a covered receiver, so it is the step that closes it:
+// TestDeclarationSet_MethodsOnCoveredReceiversAreReserved (names_test.go)
+// checks every "<GoName|GoName+CreateInput|GoName+UpdateInput>.Method" entry
+// declarationSet produces against internal/validate.IsReservedMethodName,
+// the minimal membership query exported for exactly this, so this package
+// never carries a second copy of validate's own list.
+
+// The fixed declarations are linked the other way round. internal/validate
+// rejects a schema-derived name that takes one (spec §5.6, "reject, never
+// mangle"), from a table it keeps itself, and names_test.go renders the
+// schema with no entities -- whose output is, by construction, exactly what
+// does not vary with the schema -- and asserts that table equals it
+// (TestFixedNames_MatchWhatAnEmptySchemaRenders). declarationSet's own fixed
+// rows above are a second, independent statement of the same set, compared
+// to the rendered output by TestDeclarationSet_MatchesRenderedOutput.
 
 // declarationSet returns, per generated package, every top-level declaration
 // the templates emit for s -- types, functions, variables, constants and
@@ -72,16 +80,16 @@ func declarationSet(s *ir.Schema) map[string][]string {
 		return byPackage
 	}
 
-	// model, as rendered by templates/model_entity.tmpl and
-	// templates/model_optional.tmpl: the fixed Optional[T] and its six
-	// methods (spec §6.5, §5.6's model fixed row), always present; the
-	// entity struct and, per enum field, a generated type plus one constant
-	// per declared member; and, gated on HasCreate()/HasUpdate(), the
-	// ECreateInput/EUpdateInput struct TYPES that spec §6.3's hook
-	// signatures require to exist (spec §10's amended step 6 row -- see
-	// input.go's own doc comment). Their Validate methods are not here:
-	// Validate is step 7's (issue #28) and stays in pendingDeclarations,
-	// below, until that commit.
+	// model, as rendered by templates/model_entity.tmpl,
+	// templates/model_optional.tmpl and templates/model_validate.tmpl: the
+	// fixed Optional[T] and its six methods (spec §6.5, §5.6's model fixed
+	// row), the fixed ValidationError and its Error method (spec §6.5, §6.7;
+	// issue #28), always present; the entity struct and, per enum field, a
+	// generated type plus one constant per declared member; and, gated on
+	// HasCreate()/HasUpdate(), the ECreateInput/EUpdateInput struct types
+	// (spec §10's amended step 6 row) plus their Validate methods -- the row
+	// step 7 (issue #28) moves out of pendingDeclarations below, now that
+	// model_entity.tmpl actually renders them.
 	model := []string{
 		"Optional",
 		"Optional.Present",
@@ -90,6 +98,20 @@ func declarationSet(s *ir.Schema) map[string][]string {
 		"Optional.Set",
 		"Optional.SetNull",
 		"Optional.UnmarshalJSON",
+		"ValidationError",
+		"ValidationError.Error",
+	}
+	// jsonbRefusal and its two helpers (issue #83), declared in
+	// model/validate.go only when some entity has a json member Validate
+	// checks. They are unexported, so no schema-derived name -- every one of
+	// them starts with an upper-case letter or a digit
+	// (TestGoNameShape_HoldsForEveryIdentifier) -- can take one. They are not
+	// in internal/validate's unconditional fixed identifiers, which are what
+	// an empty schema renders, but in its conditional ones
+	// (validate.ConditionalFixedIdents), and the same condition,
+	// jsonbHelperFor, is held to validate's by TestJSONBHelperFor.
+	if jsonbHelperFor(s) != nil {
+		model = append(model, "jsonbNumberFits", "jsonbRefusal", "jsonbUnit")
 	}
 	for _, e := range s.Entities {
 		g := e.GoName
@@ -101,10 +123,10 @@ func declarationSet(s *ir.Schema) map[string][]string {
 			}
 		}
 		if e.HasCreate() {
-			model = append(model, g+"CreateInput")
+			model = append(model, g+"CreateInput", g+"CreateInput.Validate")
 		}
 		if e.HasUpdate() {
-			model = append(model, g+"UpdateInput")
+			model = append(model, g+"UpdateInput", g+"UpdateInput.Validate")
 		}
 	}
 	byPackage[packageModel] = sorted(model)
@@ -119,7 +141,7 @@ func declarationSet(s *ir.Schema) map[string][]string {
 	hooks := []string{"Error", "Error.Error", "NewValidationError"}
 	for _, e := range s.Entities {
 		g := e.GoName
-		if !e.HasCreate() && !e.HasUpdate() && !e.HasDelete() {
+		if !e.HasWrite() {
 			continue
 		}
 		noop := "Noop" + g + "Hooks"
@@ -133,6 +155,14 @@ func declarationSet(s *ir.Schema) map[string][]string {
 		}
 	}
 	byPackage[packageHooks] = sorted(hooks)
+
+	// store: the cursor codec's declarations (templates/store_cursor.tmpl,
+	// spec §7.4) and each concern's own, as store.go adds them up. Set only
+	// when there is something to compare, as the cursor's rows were: a schema
+	// whose store emits no declaration has no store row to be equal to.
+	if store := storeDeclarations(s); len(store) != 0 {
+		byPackage[packageStore] = sorted(store)
+	}
 
 	return byPackage
 }
@@ -153,63 +183,44 @@ func declarationSet(s *ir.Schema) map[string][]string {
 //
 // What this list deliberately does NOT enumerate: the method sets of the
 // fixed per-package types the spec names without naming their methods --
-// store's cursor encoder, decoder and decode-error type (spec §7.4), and
-// httpapi's router constructor and request-id middleware (spec §6.2, §6.9.6).
-// Their identifiers are not stated anywhere yet, so predicting them here
-// would be inventing a contract rather than recording one; they enter the
-// table with the commit that names them.
+// httpapi's router constructor and request-id middleware (spec §6.2,
+// §6.9.6). Their identifiers are not stated anywhere yet, so predicting them
+// here would be inventing a contract rather than recording one; they enter
+// the table with the commit that names them. Store's cursor codec was the
+// other entry of that list until issue #28 named its identifiers, which is
+// the move this mechanism exists to force: they are in declarationSet now,
+// gated on `list` exactly as the template gates them.
 func pendingDeclarations(s *ir.Schema) map[string][]string {
 	byPackage := map[string][]string{}
 	if s == nil {
 		return byPackage
 	}
 
-	// model's remaining rows: the two input types' Validate methods (spec
-	// §5.6, §6.5). The types themselves, and the fixed Optional[T], are in
-	// declarationSet now -- step 6 needed them to exist for hooks to
-	// type-check (spec §10's amended step 6 row) -- but Validate is step
-	// 7's (issue #28), the method that actually enforces §6.5's "Question
-	// 2", and nothing about hooks needs it.
-	var model []string
-	// store's fixed row is the cursor codec, whose identifiers spec §7.4
-	// does not name; see the doc comment.
-	var store []string
+	// model has no remaining rows: the two input types' Validate methods
+	// (spec §5.6, §6.5) moved into declarationSet with issue #28 -- the only
+	// row this table predicted for model, now that model_entity.tmpl actually
+	// renders them.
+	//
+	// store's rows are the concerns' own (store.go): the cursor codec of
+	// spec §7.4 moved into declarationSet with issue #28, and everything else
+	// is pending until the concern that owns it writes its template.
+	//
 	// httpapi's fixed row: respondError is the one identifier spec §6.7
 	// names outright.
 	httpapi := []string{"respondError"}
 
-	for _, e := range s.Entities {
-		g := e.GoName
-
-		if e.HasCreate() {
-			model = append(model, g+"CreateInput.Validate")
-		}
-		if e.HasUpdate() {
-			model = append(model, g+"UpdateInput.Validate")
-		}
-
-		store = append(store, g+"Store", "scan"+g)
-		if e.HasList() {
-			store = append(store, g+"ListQuery", g+"Store.List")
-		}
-		if e.HasGet() {
-			store = append(store, g+"Store.Get")
-		}
-		if e.HasCreate() {
-			store = append(store, g+"Store.Create")
-		}
-		if e.HasUpdate() {
-			store = append(store, g+"Store.Update")
-		}
-		if e.HasDelete() {
-			store = append(store, g+"Store.Delete")
-		}
-	}
-
-	byPackage[packageModel] = sorted(model)
-	byPackage[packageStore] = sorted(store)
+	byPackage[packageStore] = sorted(storePendingDeclarations(s))
 	byPackage[packageHTTPAPI] = sorted(httpapi)
 	return byPackage
+}
+
+// storeTypeIdents returns the three package-level names spec §5.6 gives the
+// store type's own rows for an entity whose Go name is g: <E>Store, scan<E>
+// and <E>ListQuery. One function, read by pendingDeclarations and by the
+// collision tests, so that the families those tests check a fixed name
+// against are the ones the table predicts.
+func storeTypeIdents(g string) (storeType, scan, listQuery string) {
+	return g + "Store", "scan" + g, g + "ListQuery"
 }
 
 // writeOperationsOf returns the write operations e generates hooks for, in a

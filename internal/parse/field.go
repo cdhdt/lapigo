@@ -6,6 +6,7 @@ import (
 	"unicode"
 
 	"github.com/goccy/go-yaml/ast"
+	"github.com/goccy/go-yaml/token"
 
 	"github.com/cdhdt/lapigo/internal/ir"
 	"github.com/cdhdt/lapigo/internal/source"
@@ -294,25 +295,65 @@ func (r *resolver) buildEnumValues(n ast.Node, fieldName string) []ir.EnumValue 
 }
 
 // buildDefault resolves a `default:` value into an *ir.DefaultValue: the
-// two reserved keywords (spec §3.2) or a literal, carried as the scalar's
-// raw textual form.
+// two reserved keywords (spec §3.2) or a literal.
+//
+// A string's literal is the node's value -- the text after quotes and escapes
+// are decoded -- and every other accepted scalar (a number, a boolean)
+// carries its text as written, which is what the validator's number grammar
+// is stated against (§3.1.1: `0x10`, `1_000` and `+5` are refused as integers
+// *because* they are read as written).
+//
+// `now` and `uuid` are keywords only when written bare (§13, 2026-12-12,
+// issue #84). Quoted, in either style, they are the text they spell, so an
+// enum may have a member called `now` and default to it. A bare `now` and a
+// quoted `"now"` are the same ast.StringNode with the same Value; the quote
+// is only visible on the token's type.
+//
+// What is not accepted is refused, not interpreted (§13, same row): a block
+// scalar (`|`, `>-`), a tag (`!!str`), an anchor, an alias, and a YAML null
+// (`~`, `null`, `Null`, `NULL`, or nothing after `default:`). In each the
+// source token is not a value -- it is `|`, `!!str`, `&`, `*` or `~` -- and
+// reading the token was the defect: `default: |` stored the default `|`,
+// which Postgres accepts for a varchar(3). A null has no text to read at all;
+// a field with no default is written by leaving `default:` out, and the text
+// `null` by quoting it.
+//
+// A tag with no value (`default: !!str }`) and a verbatim tag in a flow
+// mapping never get here: goccy fails on them before there is a node, and
+// Parse words the same refusal from the syntax error (tagDiagnostic, issue
+// #95), without the field's name, which only a node could supply.
 func (r *resolver) buildDefault(n ast.Node, fieldName string) *ir.DefaultValue {
-	s, ok := n.(*ast.StringNode)
-	if ok {
-		switch s.Value {
-		case "now":
-			return &ir.DefaultValue{Kind: ir.DefaultNow}
-		case "uuid":
-			return &ir.DefaultValue{Kind: ir.DefaultUUID}
-		default:
-			return &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: s.Value}
+	start, end := spanOf(n.GetToken())
+	span := source.NewSpan(start, end)
+	switch v := n.(type) {
+	case *ast.StringNode:
+		if v.Token != nil && v.Token.Type == token.StringType {
+			switch v.Value {
+			case "now":
+				return &ir.DefaultValue{Kind: ir.DefaultNow, Span: span}
+			case "uuid":
+				return &ir.DefaultValue{Kind: ir.DefaultUUID, Span: span}
+			}
 		}
-	}
-	if _, ok := n.(ast.ScalarNode); !ok {
+		return &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: v.Value, Span: span}
+	case *ast.IntegerNode, *ast.FloatNode, *ast.BoolNode, *ast.InfinityNode, *ast.NanNode:
+		return &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: n.GetToken().Value, Span: span}
+	case *ast.NullNode:
+		r.addNode(n, "remove `default:` if the field has no default; to default to the text `null`, quote it, e.g. `default: \"null\"` (on a `json` field that is the JSON null)",
+			"%s `default` must not be null", fieldContext(fieldName))
+		return nil
+	case *ast.LiteralNode:
+		r.addNode(n, "write the value on the same line as `default:`; for text with a line break, quote it and use \\n, e.g. `default: \"first line\\nsecond line\"`",
+			"%s `default` must not be a block scalar", fieldContext(fieldName))
+		return nil
+	case *ast.TagNode:
+		r.addNode(n, tagDefaultHint,
+			"%s `default` must not carry a tag (`%s`)", fieldContext(fieldName), v.Start.Value)
+		return nil
+	default:
 		r.addNode(n, "", "%s `default` must be a scalar, found %s", fieldContext(fieldName), nodeTypeName(n))
 		return nil
 	}
-	return &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: n.GetToken().Value}
 }
 
 func fieldContext(name string) string {

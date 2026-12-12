@@ -23,9 +23,33 @@ test:
 test-race:
 	$(GO) test -count=1 -race $(PKGS)
 
+# A package that regenerates goldens declares its own `update` flag
+# (`flag.Bool("update", ...)` in a _test.go file). `go test -update` hands the
+# flag to every package it runs, and a package without the declaration dies with
+# "flag provided but not defined: -update" before running a test. So `golden`
+# runs only the packages whose test files declare it.
+#
+# That set is computed, not listed: go list names the test files of the module
+# (so .claude/worktrees and testdata are never walked), grep keeps those that
+# declare the flag, and the directory of each is the package to run. A new
+# package gets picked up the day its golden test is written, without anyone
+# editing this file. The one convention to follow: declare the flag with the
+# literal `flag.Bool("update", ...)`. Any other spelling is invisible here, and
+# the empty-set check below does not catch a package that is merely absent.
+#
+# `=` and not `:=`, so the go list and grep only run when `golden` does.
+GOLDEN_TEST_FILES = $(shell $(GO) list -f '{{$$d := .Dir}}{{range .TestGoFiles}}{{$$d}}/{{.}} {{end}}{{range .XTestGoFiles}}{{$$d}}/{{.}} {{end}}' $(PKGS))
+GOLDEN_FLAG       = flag\.Bool("update"
+GOLDEN_PKGS       = $(sort $(patsubst %/,%,$(dir $(shell grep -l '$(GOLDEN_FLAG)' $(GOLDEN_TEST_FILES)))))
+
 # Regenerate golden files, then review the diff before committing.
 golden:
-	$(GO) test $(PKGS) -run 'Golden' -update
+	@pkgs="$(GOLDEN_PKGS)"; \
+	if [ -z "$$pkgs" ]; then \
+		echo 'golden: no package declares flag.Bool("update", ...) in a _test.go file' >&2; exit 1; \
+	fi; \
+	echo "golden: $$pkgs"; \
+	$(GO) test -count=1 $$pkgs -run 'Golden' -update
 
 fmt:
 	$(GO) run golang.org/x/tools/cmd/goimports@latest -w .

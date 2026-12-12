@@ -3,6 +3,7 @@
 package model
 
 import (
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -36,6 +37,38 @@ type EventCreateInput struct {
 	OccurredAt Optional[time.Time] `json:"occurred_at"`
 }
 
+// Validate reports whether in satisfies spec §6.5's "Question 2"
+// (mandatory members), §3.1's `max:` and enum-membership checks, §6.6's rule
+// that an explicit null is rejected against a member whose column does not
+// accept one, and the refusal of what Postgres cannot store: a NUL character
+// in a string or text member (SQLSTATE 22021) and a json document that jsonb
+// refuses (22021, 22P05, 22P02, 22003). A handler runs it before a transaction
+// is opened (spec §6.5's fixed handler order: decode, Validate, open the
+// transaction, BeforeX), so by the time BeforeCreate runs, every mandatory
+// member is Present() and not IsNull(). The store runs it again once
+// BeforeCreate has returned, in the transaction: a hook may have set any
+// member, a readonly one included, which is why those are checked here too
+// (spec §6.5, §13).
+func (in *EventCreateInput) Validate() error {
+	fields := map[string]string{}
+
+	if !in.Name.Present() || in.Name.IsNull() {
+		fields["name"] = "required"
+	} else if v, ok := in.Name.Get(); ok {
+		if strings.Contains(v, "\x00") {
+			fields["name"] = "must not contain a NUL character"
+		}
+	}
+
+	if !in.OccurredAt.Present() || in.OccurredAt.IsNull() {
+		fields["occurred_at"] = "required"
+	}
+	if len(fields) != 0 {
+		return &ValidationError{Fields: fields}
+	}
+	return nil
+}
+
 // EventUpdateInput is the generated request body for Event's update
 // endpoint (spec §6.5, §6.6). Absent means unchanged; Optional[T]'s IsNull is
 // what distinguishes that from an explicit null, which PATCH semantics
@@ -43,4 +76,35 @@ type EventCreateInput struct {
 type EventUpdateInput struct {
 	Name       Optional[string]    `json:"name"`
 	OccurredAt Optional[time.Time] `json:"occurred_at"`
+}
+
+// Validate reports whether in satisfies spec §6.5's "Question 2"
+// (mandatory members), §3.1's `max:` and enum-membership checks, §6.6's rule
+// that an explicit null is rejected against a member whose column does not
+// accept one, and the refusal of what Postgres cannot store: a NUL character
+// in a string or text member (SQLSTATE 22021) and a json document that jsonb
+// refuses (22021, 22P05, 22P02, 22003). An absent member means "unchanged" (spec §6.6) and is
+// never an error here, mandatory or not; only an explicit null against a
+// mandatory member, or against one whose column is NOT NULL, is rejected. The
+// store runs it again once BeforeUpdate has returned, in the transaction: a
+// hook may have set any member, a readonly one included, which is why those
+// are checked here too (spec §6.5, §13).
+func (in *EventUpdateInput) Validate() error {
+	fields := map[string]string{}
+
+	if in.Name.IsNull() {
+		fields["name"] = "required"
+	} else if v, ok := in.Name.Get(); ok {
+		if strings.Contains(v, "\x00") {
+			fields["name"] = "must not contain a NUL character"
+		}
+	}
+
+	if in.OccurredAt.IsNull() {
+		fields["occurred_at"] = "required"
+	}
+	if len(fields) != 0 {
+		return &ValidationError{Fields: fields}
+	}
+	return nil
 }

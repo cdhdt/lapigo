@@ -1,0 +1,115 @@
+package store
+
+// This file is not Go source in this repository: it is the delete driver
+// TestGeneratedStore_Postgres copies, as delete_test.go, into the store
+// package of the `store_shapes` fixture's generated module, with __MODULE__
+// replaced by that module's path. What the `full` fixture's delete driver does
+// not reach: a version column that is a bigint, so If-Match is an *int64 and a
+// value beyond 32 bits must survive being bound.
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+	"time"
+
+	"__MODULE__/internal/gen/model"
+)
+
+const (
+	delTaskID  = "77777777-7777-4777-8777-777777777777"
+	delTaskRef = "88888888-8888-4888-8888-888888888888"
+
+	deleteTaskSQL          = `DELETE FROM "tasks" WHERE "id" = $1 RETURNING "id", "priority", "due_on", "state", "owner", "ref", "note", "rev"`
+	deleteTaskVersionedSQL = `DELETE FROM "tasks" WHERE "id" = $1 AND "rev" = $2 RETURNING "id", "priority", "due_on", "state", "owner", "ref", "note", "rev"`
+)
+
+func TestTaskDelete_BigintVersion(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+	id := mustUUID(t, delTaskID)
+
+	insert := func() {
+		t.Helper()
+		if _, err := c.Exec(ctx, `INSERT INTO tasks (id, priority, due_on, state, owner, ref, note, rev)
+			VALUES ($1, 2, '2026-12-24', 'done', 'ada', $2, 'remember', 9000000000)`, delTaskID, delTaskRef); err != nil {
+			t.Fatalf("inserting the task: %v", err)
+		}
+	}
+	remaining := func() int {
+		t.Helper()
+		var n int
+		if err := c.QueryRow(ctx, `SELECT count(*) FROM tasks WHERE id = $1`, delTaskID).Scan(&n); err != nil {
+			t.Fatalf("counting: %v", err)
+		}
+		return n
+	}
+
+	// A version that fits in 32 bits is not the 9 000 000 000 the row has.
+	insert()
+	rec := &recordingDB{Inner: c}
+	stale := int64(9)
+	_, err := (&TaskStore{DB: rec}).Delete(ctx, id, &stale)
+	if !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("Delete with a stale If-Match = %v, want ErrVersionConflict", err)
+	}
+	if want := "task delete: version conflict"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	if remaining() != 1 {
+		t.Error("the row was deleted by a stale If-Match")
+	}
+
+	// The whole 64-bit value matches: it is bound as an int64, not narrowed.
+	rec = &recordingDB{Inner: c}
+	current := int64(9000000000)
+	got, err := (&TaskStore{DB: rec}).Delete(ctx, id, &current)
+	if err != nil {
+		t.Fatalf("Delete with the current If-Match: %v", err)
+	}
+	want := &model.Task{
+		ID:       id,
+		Priority: 2,
+		DueOn:    time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC),
+		State:    model.TaskStateDone,
+		Owner:    "ada",
+		Ref:      mustUUID(t, delTaskRef),
+		Note:     ptr("remember"),
+		Rev:      9000000000,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Delete returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+	assertDeleteQueries(t, "versioned", rec.Queries, []recordedQuery{{SQL: deleteTaskVersionedSQL, Args: []any{id, int64(9000000000)}}})
+	if remaining() != 0 {
+		t.Error("the row survived a delete with the current If-Match")
+	}
+
+	// Without an If-Match, the short statement, and 404 for a row that is gone.
+	rec = &recordingDB{Inner: c}
+	_, err = (&TaskStore{DB: rec}).Delete(ctx, id, nil)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Delete of a deleted row = %v, want ErrNotFound", err)
+	}
+	assertDeleteQueries(t, "unversioned", rec.Queries, []recordedQuery{{SQL: deleteTaskSQL, Args: []any{id}}})
+}
+
+// assertDeleteQueries compares the statements and arguments seen to want,
+// whole.
+func assertDeleteQueries(t *testing.T, what string, got, want []recordedQuery) {
+	t.Helper()
+
+	if len(got) != len(want) {
+		t.Fatalf("%s: %d statements were sent, want %d: %v", what, len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i].SQL != want[i].SQL {
+			t.Errorf("%s: statement %d =\n%s\nwant\n%s", what, i, got[i].SQL, want[i].SQL)
+		}
+		if !reflect.DeepEqual(got[i].Args, want[i].Args) {
+			t.Errorf("%s: statement %d arguments = %#v, want %#v", what, i, got[i].Args, want[i].Args)
+		}
+	}
+}

@@ -1,0 +1,45 @@
+# store_shapes is the store package's corpus fixture for what full.yaml does
+# not reach (step 7 plan, task 0):
+#
+#   - an ASCENDING sort of three keys of three types (int, date, uuid), so a
+#     keyset predicate that ignored the direction, or that mishandled a key
+#     type's comparison, would still pass on every other fixture;
+#   - a `version:` field of type bigint (full's is int32), so the ETag and the
+#     If-Match parameter are exercised with the wide type;
+#   - an `immutable` field, which PATCH must refuse to write;
+#   - a non-primary-key `default: uuid` field, which the store mints in Go
+#     (spec §3.2) exactly as it mints the key (issue #69);
+#   - a NULLABLE `default: uuid` field (`stamp.token`): the store mints it only
+#     when nobody set it, and an explicit null must stay a NULL. `task.ref` is
+#     required, so Validate refuses a null there before the minting code is
+#     reached and cannot tell a store that mints over a null from one that does
+#     not;
+#   - a first entity, `task`, whose five endpoints are all present;
+#   - `kinded`, a get-only entity whose primary key is an ENUM. The validator
+#     accepts any key type on an entity without `create` (pk.go), and Get names
+#     its key parameter's type in package store, where a model enum has to be
+#     written model.<Type>: the only fixture that has one.
+entities:
+  task:
+    fields:
+      id:       { type: uuid, pk: true }
+      priority: { type: int, required: true }
+      due_on:   { type: date, required: true }
+      state:    { type: enum, values: [todo, done], required: true, default: todo }
+      owner:    { type: string, required: true, immutable: true, max: 40 }
+      ref:      { type: uuid, required: true, default: uuid }
+      note:     { type: text }
+      rev:      { type: bigint, required: true, version: true }
+    sort: [priority, due_on, id]
+    filters: [state, owner]
+    endpoints: [list, get, create, update, delete]
+  kinded:
+    fields:
+      kind:  { type: enum, values: [a, b], pk: true }
+      label: { type: string }
+    endpoints: [get]
+  stamp:
+    fields:
+      id:    { type: uuid, pk: true }
+      token: { type: uuid, default: uuid }
+    endpoints: [create]

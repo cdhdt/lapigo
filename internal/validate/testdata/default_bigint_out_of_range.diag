@@ -1,0 +1,4 @@
+lapigo.yaml:5:39: default "9223372036854775808" is out of range for bigint field "quota"
+   5 |       quota: { type: bigint, default: 9223372036854775808 }
+     |                                       ^^^^^^^^^^^^^^^^^^^
+   bigint holds 64-bit integers, from -9223372036854775808 to 9223372036854775807

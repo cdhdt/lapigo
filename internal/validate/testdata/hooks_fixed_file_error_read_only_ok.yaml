@@ -1,0 +1,7 @@
+# hooks/error.go is the package's fixed file. An entity with no write
+# operation has no file in hooks, so `error` is free to be one (spec §5.6).
+entities:
+  error:
+    endpoints: [list, get]
+    fields:
+      id: { type: uuid, pk: true }

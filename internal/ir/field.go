@@ -112,7 +112,7 @@ func (f *Field) PgType() string {
 }
 
 // IsSortEligible reports why f may not appear as a sort key, per spec §3.3
-// rules 3 and 4, or returns the empty string if it may. It does not check
+// rules 3 and 4 (rule 4 covers decimal, json and, since issue #72, float), or returns the empty string if it may. It does not check
 // uniqueness: that constraint applies to the last key of a SortSpec, not to
 // every field the spec touches, and is therefore the validator's concern,
 // not a single field's.
@@ -125,8 +125,10 @@ func (f *Field) IsSortEligible() string {
 	}
 	switch f.Type {
 	case FieldTypeUUID, FieldTypeString, FieldTypeText, FieldTypeInt, FieldTypeBigint,
-		FieldTypeFloat, FieldTypeBool, FieldTypeTimestamp, FieldTypeDate, FieldTypeEnum:
+		FieldTypeBool, FieldTypeTimestamp, FieldTypeDate, FieldTypeEnum:
 		return ""
+	case FieldTypeFloat:
+		return "field type is float: double precision holds NaN and Infinity, which a JSON-encoded cursor cannot carry, so a page ending on such a row could not be continued"
 	case FieldTypeDecimal:
 		return "field type is decimal: pgtype.Numeric marshals to a bare JSON number, which a generic decoder routes through float64, defeating the exactness the type exists for"
 	case FieldTypeJSON:
@@ -178,7 +180,12 @@ func (k DefaultKind) String() string {
 // DefaultValue is a field's `default:` clause. A field carrying one is
 // excluded from create input (spec §6.5): the caller cannot set a value the
 // database or the generator will supply.
+//
+// Span is the extent of the value written after `default:` -- the keyword
+// `now` or `uuid`, or the literal, quotes included -- so a diagnostic about a
+// default blames the value rather than the field that carries it (issue #68).
 type DefaultValue struct {
 	Kind    DefaultKind
-	Literal string // populated only when Kind == DefaultLiteral
+	Literal string      // populated only when Kind == DefaultLiteral
+	Span    source.Span // the written value; zero only on a DefaultValue built by hand
 }
