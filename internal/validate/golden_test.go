@@ -145,6 +145,11 @@ var goldenCases = []string{
 	"default_date_invalid",
 	"default_timestamp_no_offset",
 	"default_uuid_malformed",
+	// Issue #94: a quoted `now` or `uuid` is text; the hint must not tell the
+	// author to write what they wrote.
+	"default_timestamp_quoted_now",
+	"default_date_quoted_now",
+	"default_uuid_quoted_uuid",
 	"default_json_invalid",
 	"default_json_lone_surrogate",
 	"default_nul",

@@ -1,0 +1,4 @@
+lapigo.yaml:5:33: default "now" is not a valid date for field "x"
+   5 |       x: { type: date, default: "now" }
+     |                                 ^^^^^
+   a date default is written YYYY-MM-DD, names a real day, and has a year from 0001 to 9999, e.g. `2026-12-12`; `now` in quotes is text, so for the day of the insert write it without quotes

@@ -1,0 +1,4 @@
+lapigo.yaml:5:38: default "now" is not a valid timestamp for field "x"
+   5 |       x: { type: timestamp, default: 'now' }
+     |                                      ^^^^^
+   a timestamp default is RFC 3339 with an explicit offset, a year from 0001 to 9999 and at most six fractional digits, e.g. `2026-12-12T10:00:00Z`; `now` in quotes is text, so for the time of the insert write it without quotes
