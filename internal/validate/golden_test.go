@@ -627,6 +627,18 @@ func TestValidate_NoOrphanFixtures(t *testing.T) {
 	}
 }
 
+// warningOnlyGoldenCases lists the goldenCases fixtures whose diagnostics are
+// warnings alone, by design (spec §3.3 rule 5: a mutable sort key warns and
+// does not block generation). Every other entry of goldenCases must render at
+// least one error: see TestValidate_Golden.
+var warningOnlyGoldenCases = map[string]bool{
+	"sort_key_mutable_warning":               true,
+	"version_sort_key_mutable_warning":       true,
+	"sort_key_readonly_exempt_default_warns": true,
+}
+
+// TestValidate_Golden compares Validate's rendering of every goldenCases
+// fixture to its .diag file, and holds each fixture to refusing something.
 func TestValidate_Golden(t *testing.T) {
 	for _, name := range goldenCases {
 		t.Run(name, func(t *testing.T) {
@@ -643,6 +655,19 @@ func TestValidate_Golden(t *testing.T) {
 
 			diags := Validate(schema, f.Name)
 			got := diags.Render(f)
+
+			// A fixture in goldenCases is a schema Validate must refuse. The
+			// .diag comparison below cannot say so: `-update` writes whatever
+			// Validate produced, and a rule that stopped firing leaves an
+			// empty (or warning-only) .diag that then matches itself. Issue
+			// #140: with the call to validateFilterListQueryMembers removed,
+			// the three filter_list_member_* fixtures regenerated to empty
+			// files and the whole test stayed green.
+			if wantsOnlyWarnings := warningOnlyGoldenCases[name]; !wantsOnlyWarnings && !diags.HasErrors() {
+				t.Errorf("fixture %s.yaml renders no error-severity diagnostic, so it proves no rule refuses anything:\n%q", name, got)
+			} else if wantsOnlyWarnings && diags.HasErrors() {
+				t.Errorf("fixture %s.yaml is listed in warningOnlyGoldenCases but renders an error:\n%s", name, got)
+			}
 
 			diagPath := filepath.Join("testdata", name+".diag")
 			if *update {
