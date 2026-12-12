@@ -1,0 +1,14 @@
+lapigo.yaml:8:37: relation "k" of entity "mid" targets "kind", whose primary key "k" is an enum
+    8 |       k: { type: belongsTo, target: kind, pk: true }
+      |                                     ^^^^
+   phase 1 generates no foreign key to an enum primary key (issue #114, spec §13): give "kind" a uuid, string, int or bigint primary key, or declare "k" as a plain `type: enum` field with the same values
+
+lapigo.yaml:12:37: relation "m" of entity "mid2" targets "mid", whose primary key "k" is an enum
+   12 |       m: { type: belongsTo, target: mid, pk: true }
+      |                                     ^^^
+   phase 1 generates no foreign key to an enum primary key (issue #114, spec §13): the primary key "k" of "mid" is a relation onto "kind", which owns the enum: give "kind" a uuid, string, int or bigint primary key, or declare "m" as a plain `type: enum` field with the same values
+
+lapigo.yaml:17:40: relation "mid2" of entity "leaf" targets "mid2", whose primary key "m" is an enum
+   17 |       mid2: { type: belongsTo, target: mid2 }
+      |                                        ^^^^
+   phase 1 generates no foreign key to an enum primary key (issue #114, spec §13): the primary key "m" of "mid2" is a relation onto "mid", whose key takes its type, through relation keys, from "kind", which owns the enum: give "kind" a uuid, string, int or bigint primary key, or declare "mid2" as a plain `type: enum` field with the same values

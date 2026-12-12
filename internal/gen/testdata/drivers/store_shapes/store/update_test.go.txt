@@ -113,8 +113,11 @@ func TestTaskUpdate_BigintStaleIfMatch(t *testing.T) {
 	in := &model.TaskUpdateInput{}
 	in.Priority.Set(7)
 
-	// The same number truncated to 32 bits: a store that narrowed the version
-	// would take this for the row's.
+	// One less than the row's version: a stale If-Match at the width the
+	// column has, which does not fit in 32 bits. It is not the row's version
+	// truncated to 32 bits (that would be 410065408); a store that narrowed
+	// the version is caught by TestTaskUpdate_BigintVersion, whose right
+	// If-Match, 9000000000, would then not match.
 	_, err := (&TaskStore{DB: testConn(t)}).Update(context.Background(), mustUUID(t, updTaskID), in, ptr(int64(9000000000-1)))
 	if !errors.Is(err, ErrVersionConflict) || err.Error() != "task update: version conflict" {
 		t.Errorf("Update error = %v, want %q wrapping ErrVersionConflict", err, "task update: version conflict")

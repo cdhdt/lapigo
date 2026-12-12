@@ -293,11 +293,12 @@ type {{$e.Idents.Decoded}} struct {
 // row (rule 1): the driver has already quantised them to the microsecond
 // timestamptz stores, so they compare exactly the way the keyset predicate
 // needs, which a time reconstructed from a formatted string does not. They
-// are normalised to UTC before serialising (rule 2) -- the other half of
-// that rule is not here and cannot be: pgx scans timestamptz into time.Local
-// unless the pool's connection config sets ScanLocation: time.UTC, which
-// cmd/api/main.go does where the pool is built, and both halves are needed
-// for two hosts in different zones to mint the same bytes for one instant.
+// are normalised to UTC before serialising (rule 2), whatever zone they were
+// scanned in: pgx scans timestamptz into time.Local unless a
+// pgtype.TimestamptzCodec with ScanLocation: time.UTC is registered in the
+// connection's type map (cmd/api/main.go does it, in the pool's AfterConnect),
+// and the store's scan function normalises what it scans in any case, so two
+// hosts in different zones mint the same bytes for one instant.
 // Rule 3 needs no code at all: nothing in this file ever compares cursor
 // strings, only the values they decode to.
 {{- end}}

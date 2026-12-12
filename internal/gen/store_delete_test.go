@@ -4,6 +4,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/cdhdt/lapigo/internal/ir"
 )
 
 // wantDeleteImports is the exact import set the plan must carry for each store
@@ -15,9 +17,25 @@ import (
 // the row it returns. pgx: ErrNoRows. pgtype: the key. log/slog: the report of
 // a panicking after-commit hook. The hooks package is NOT among them: the file
 // calls hooks through s.hooksOrNoop() and never names the interface.
+//
+// The copy the committed hook is given adds math/big for a decimal member and
+// slices for a json one: article and ledger have both
+// (TestStoreDeleteData_CopiesAndImports pins the shapes).
 func wantDeleteImports(path, modulePath string) []string {
 	if !strings.HasSuffix(path, "_delete.go") {
 		return nil
+	}
+	if strings.HasSuffix(path, "/store/article_delete.go") || strings.HasSuffix(path, "/store/ledger_delete.go") {
+		return []string{
+			"context", "errors",
+			modulePath + "/internal/gen/model",
+			"fmt",
+			"github.com/jackc/pgx/v5",
+			"github.com/jackc/pgx/v5/pgtype",
+			"log/slog",
+			"math/big",
+			"slices",
+		}
 	}
 	return []string{
 		"context", "errors",
@@ -317,4 +335,100 @@ func TestStoreDelete_RenderedKeyNotNormalisedForOtherTypes(t *testing.T) {
 			t.Errorf("a uuid-keyed Delete converts its key: %q", line)
 		}
 	}
+}
+
+// TestStoreDelete_CommittedHookCopyForRequiredMembers pins, whole, the copy
+// Delete hands AfterDeleteCommitted for the store_copies fixture's ledger: a
+// required json (a byte slice) and a required decimal (a *big.Int), which the
+// model holds by value and which a plain assignment still shares with the row
+// Delete returns, and a nullable enum, rebuilt as a string is. It is the copy
+// of Create and Update, and the hook is handed it and not the returned row.
+func TestStoreDelete_CommittedHookCopyForRequiredMembers(t *testing.T) {
+	files, err := Generate(loadFixture(t, "store_copies"), testModulePath)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	lines := strings.Split(string(files["internal/gen/store/ledger_delete.go"]), "\n")
+	start, end := -1, -1
+	for i, line := range lines {
+		if line == "\tcommitted := row" {
+			start = i
+		}
+		if start >= 0 && i > start && line == "\t}()" {
+			end = i
+			break
+		}
+	}
+	if start < 0 || end < 0 {
+		t.Fatalf("the committed hook's copy was not found in:\n%s", files["internal/gen/store/ledger_delete.go"])
+	}
+	got := strings.Join(lines[start:end+1], "\n")
+	want := "\tcommitted := row\n" +
+		"\tcommitted.Payload = slices.Clone(row.Payload)\n" +
+		"\tif row.Amount.Int != nil {\n" +
+		"\t\tcommitted.Amount.Int = new(big.Int).Set(row.Amount.Int)\n" +
+		"\t}\n" +
+		"\tif row.Kind != nil {\n" +
+		"\t\tv := *row.Kind\n" +
+		"\t\tcommitted.Kind = &v\n" +
+		"\t}\n" +
+		"\tfunc() {\n" +
+		"\t\tdefer func() {\n" +
+		"\t\t\tif r := recover(); r != nil {\n" +
+		"\t\t\t\tslog.ErrorContext(ctx, \"after delete committed hook panicked\", \"entity\", \"ledger\", \"panic\", r)\n" +
+		"\t\t\t}\n" +
+		"\t\t}()\n" +
+		"\t\th.AfterDeleteCommitted(ctx, &committed)\n" +
+		"\t}()"
+	if got != want {
+		t.Errorf("the committed hook's copy in ledger_delete.go is\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestStoreDeleteData_CopiesAndImports: Delete's copy is Create's and Update's
+// (committedCopies), and so are the imports it brings: math/big for a decimal
+// member, slices for a json one, neither for an entity with no nullable member.
+func TestStoreDeleteData_CopiesAndImports(t *testing.T) {
+	ledger := deleteDataOf(t, loadFixture(t, "store_copies"), "ledger")
+	wantCopies := []storeCreateCopy{
+		{GoName: "Payload", JSON: true},
+		{GoName: "Amount", Numeric: true},
+		{GoName: "Kind", Pointer: true},
+	}
+	if !reflect.DeepEqual(ledger.Copies, wantCopies) {
+		t.Errorf("ledger's copies =\n%#v\nwant\n%#v", ledger.Copies, wantCopies)
+	}
+	wantImports := []string{"context", "errors", testModulePath + "/internal/gen/model", "fmt", "github.com/jackc/pgx/v5", "github.com/jackc/pgx/v5/pgtype", "log/slog", "math/big", "slices"}
+	if !reflect.DeepEqual(ledger.Imports, wantImports) {
+		t.Errorf("ledger's imports = %v, want %v", ledger.Imports, wantImports)
+	}
+
+	user := deleteDataOf(t, loadFixture(t, "full"), "user")
+	if user.Copies != nil {
+		t.Errorf("user's copies = %#v, want none: it has no nullable member", user.Copies)
+	}
+	wantPlain := []string{"context", "errors", testModulePath + "/internal/gen/model", "fmt", "github.com/jackc/pgx/v5", "github.com/jackc/pgx/v5/pgtype", "log/slog"}
+	if !reflect.DeepEqual(user.Imports, wantPlain) {
+		t.Errorf("user's imports = %v, want %v", user.Imports, wantPlain)
+	}
+}
+
+// deleteDataOf plans the delete file of the entity called name in schema and
+// returns its data.
+func deleteDataOf(t *testing.T, schema *ir.Schema, name string) storeDeleteEntityData {
+	t.Helper()
+
+	e := schema.Lookup(name)
+	if e == nil {
+		t.Fatalf("the schema declares no entity %q", name)
+	}
+	files, err := planStoreDeleteEntity(e, testModulePath)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("planStoreDeleteEntity(%s) = %d files, %v", name, len(files), err)
+	}
+	data, ok := files[0].Data.(storeDeleteEntityData)
+	if !ok {
+		t.Fatalf("the data of %s is a %T, want storeDeleteEntityData", files[0].Path, files[0].Data)
+	}
+	return data
 }

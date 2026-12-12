@@ -1,0 +1,86 @@
+package store
+
+// This file is not Go source in this repository: it is the delete driver
+// TestGeneratedStore_Postgres copies, as delete_test.go, into the store
+// package of the `store_copies` fixture's generated module, with __MODULE__
+// replaced by that module's path.
+//
+// It is create_test.go's and update_test.go's twin, for AfterDeleteCommitted:
+// the `full` fixture's driver covers the nullable json and decimal members,
+// whose model type is a pointer; this one covers a json and a decimal member
+// that are REQUIRED, so that the model holds them by value, and a nullable
+// enum. The committed hook's copy has to be independent of the returned row
+// for those too.
+//
+// Every identifier it declares starts with `del` or `delete`, so that the
+// drivers beside it cannot collide with it.
+
+import (
+	"context"
+	"encoding/json"
+	"math/big"
+	"reflect"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODULE__/internal/gen/hooks"
+	"__MODULE__/internal/gen/model"
+)
+
+const delLedgerID = "22222222-2222-4222-8222-222222222222"
+
+// deleteHooks is a LedgerHooks whose AfterDeleteCommitted is a function the
+// test supplies; every other hook is the embedded no-op.
+type deleteHooks struct {
+	hooks.NoopLedgerHooks
+	committed func(ctx context.Context, a *model.Ledger)
+}
+
+func (h *deleteHooks) AfterDeleteCommitted(ctx context.Context, a *model.Ledger) {
+	if h.committed != nil {
+		h.committed(ctx, a)
+	}
+}
+
+// TestLedgerDelete_CommittedHookCannotChangeTheResult: the hook writes into the
+// slice behind the required json member, into the *big.Int and the exponent of
+// the required decimal, and through the pointer of the nullable enum. The row
+// Delete returns is untouched: it is the row as it was.
+func TestLedgerDelete_CommittedHookCannotChangeTheResult(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+	if _, err := c.Exec(ctx, `INSERT INTO ledgers (id, payload, amount, kind) VALUES ($1, '{"k":[1,2]}', 12.34, 'debit')`, delLedgerID); err != nil {
+		t.Fatalf("seeding the ledger: %v", err)
+	}
+	id := mustUUID(t, delLedgerID)
+
+	var seen string
+	h := &deleteHooks{committed: func(_ context.Context, a *model.Ledger) {
+		// The hook is given the row: what it reads is what was deleted.
+		seen = asJSON(a)
+
+		a.Payload[2] = 'X'
+		a.Amount.Int.SetInt64(1)
+		a.Amount.Exp = 7
+		*a.Kind = model.LedgerKindCredit
+	}}
+	got, err := (&LedgerStore{DB: c, Hooks: h}).Delete(ctx, id)
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	want := &model.Ledger{
+		ID:      id,
+		Payload: json.RawMessage(`{"k": [1, 2]}`),
+		Amount:  pgtype.Numeric{Int: big.NewInt(1234), Exp: -2, Valid: true},
+		Kind:    ptr(model.LedgerKindDebit),
+	}
+	if seen != asJSON(want) {
+		t.Errorf("the hook was given\n%s\nwant\n%s", seen, asJSON(want))
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Delete returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+}

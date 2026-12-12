@@ -1,6 +1,6 @@
 # store_copies is the store package's corpus fixture for the shapes of a model
-# member that the copy handed to AfterCreateCommitted and AfterUpdateCommitted
-# must rebuild and that `full` cannot tell from their absence (step 7 plan,
+# member that the copy handed to AfterCreateCommitted, AfterUpdateCommitted and
+# AfterDeleteCommitted must rebuild and that `full` cannot tell from their absence (step 7 plan,
 # task 5, review fix):
 #
 #   - a REQUIRED json member and a REQUIRED decimal member. In `full` both are
@@ -11,9 +11,11 @@
 #   - an optional enum, the one nullable member whose model type is not a
 #     builtin, a time or a uuid.
 #
-# `ledger` creates and updates: the committed hooks are what the drivers are
-# about (AfterCreateCommitted since task 5, AfterUpdateCommitted since the review
-# of task 6, whose copy was shallow while Create's was deep).
+# `ledger` creates, updates and deletes: the committed hooks are what the
+# drivers are about (AfterCreateCommitted since task 5, AfterUpdateCommitted
+# since the review of task 6, whose copy was shallow while Create's was deep,
+# AfterDeleteCommitted since the reviews that closed step 7, which found Delete
+# handing its hook the row it returns).
 entities:
   ledger:
     fields:
@@ -21,4 +23,4 @@ entities:
       payload: { type: json, required: true }
       amount:  { type: decimal, required: true }
       kind:    { type: enum, values: [credit, debit] }
-    endpoints: [create, update]
+    endpoints: [create, update, delete]

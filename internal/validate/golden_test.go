@@ -90,6 +90,12 @@ var goldenCases = []string{
 	"belongs_to_enum_key",
 	"belongs_to_enum_key_create",
 	"belongs_to_enum_key_chain",
+	// Three levels: kind <- mid <- mid2 <- leaf. The hint of leaf.mid2 must
+	// say that mid2's key is a relation onto mid (the next hop), not onto
+	// kind (the end of the chain), and still name kind as the owner to fix.
+	// It also kills an enumKeyOwner that stops after one hop, which no
+	// two-level fixture can.
+	"belongs_to_enum_key_chain3",
 
 	// Spec §13, 2026-12-12 (plan decision D.11, issue #29): a primary key
 	// travels in the path of `get`, `update` and `delete` (§6.9.1) and §6.9.4

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
+	"slices"
 
 	"example.com/lapigotest/internal/gen/model"
 	"github.com/jackc/pgx/v5"
@@ -16,11 +18,14 @@ import (
 // Delete removes the row whose key is id and returns it as it was.
 //
 // It runs in one transaction: the hooks' BeforeDelete, the statement, then
-// AfterDelete, which is handed the deleted row, and an error from either hook
-// takes the delete back. AfterDeleteCommitted runs once the transaction has
-// committed, under the caller's own context and not the store's timeout, and a
-// panic in it is logged and does not change the result: the row is gone, and a
-// caller that saw an error would retry.
+// AfterDelete, which is handed the deleted row (the one Delete returns), and
+// an error from either hook takes the delete back. AfterDeleteCommitted runs
+// once the transaction has committed, under the caller's own context and not
+// the store's timeout, and is handed a deep copy of the row, as
+// AfterCreateCommitted and AfterUpdateCommitted are: nothing it writes,
+// through a pointer member included, reaches what Delete returns. A panic in
+// it is logged and does not change the result: the row is gone, and a caller
+// that saw an error would retry.
 //
 // ifMatch is the version the caller read. When it is not nil the row is
 // deleted only if it still has that version; nil deletes whatever version the
@@ -77,13 +82,60 @@ func (s *ArticleStore) Delete(ctx context.Context, id pgtype.UUID, ifMatch *int3
 		return nil, fmt.Errorf("article delete: %w", mapWriteError(err))
 	}
 
+	// The row is gone and nothing a hook does from here can bring it back, so
+	// a panic is logged and not returned: the caller would retry a delete that
+	// happened. The hook gets a copy, so that nothing it does reaches what the
+	// caller receives. The assignment copies every member that is a plain
+	// value; a member that is a pointer, or owns memory behind one, is rebuilt
+	// below, so the hook has none of the caller's memory to write to.
+	committed := row
+	if row.Body != nil {
+		v := *row.Body
+		committed.Body = &v
+	}
+	if row.Summary != nil {
+		v := *row.Summary
+		committed.Summary = &v
+	}
+	if row.Slug != nil {
+		v := *row.Slug
+		committed.Slug = &v
+	}
+	if row.Rank != nil {
+		v := *row.Rank
+		committed.Rank = &v
+	}
+	if row.Score != nil {
+		v := *row.Score
+		committed.Score = &v
+	}
+	if row.Price != nil {
+		v := *row.Price
+		if v.Int != nil {
+			v.Int = new(big.Int).Set(v.Int)
+		}
+		committed.Price = &v
+	}
+	if row.DueOn != nil {
+		v := *row.DueOn
+		committed.DueOn = &v
+	}
+	if row.Metadata != nil {
+		v := *row.Metadata
+		v = slices.Clone(v)
+		committed.Metadata = &v
+	}
+	if row.AuthorID != nil {
+		v := *row.AuthorID
+		committed.AuthorID = &v
+	}
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
 				slog.ErrorContext(ctx, "after delete committed hook panicked", "entity", "article", "panic", r)
 			}
 		}()
-		h.AfterDeleteCommitted(ctx, &row)
+		h.AfterDeleteCommitted(ctx, &committed)
 	}()
 	return &row, nil
 }

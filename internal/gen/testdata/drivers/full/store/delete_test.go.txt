@@ -13,9 +13,11 @@ package store
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"reflect"
 	"sync"
 	"testing"
@@ -316,6 +318,8 @@ type deleteSpy struct {
 
 	beforeErr, afterErr error
 	committedPanic      any
+	// committedTamper, when set, runs on the row AfterDeleteCommitted is given.
+	committedTamper func(*model.Article)
 }
 
 func (h *deleteSpy) BeforeDelete(ctx context.Context, tx pgx.Tx, id pgtype.UUID) error {
@@ -341,6 +345,9 @@ func (h *deleteSpy) AfterDeleteCommitted(ctx context.Context, a *model.Article) 
 	h.committedCtx, h.committedRow = ctx, a
 	if h.other != nil {
 		_ = h.other.QueryRow(context.Background(), `SELECT count(*) FROM articles WHERE id = $1`, a.ID).Scan(&h.committedSaw)
+	}
+	if h.committedTamper != nil {
+		h.committedTamper(a)
 	}
 	if h.committedPanic != nil {
 		panic(h.committedPanic)
@@ -383,8 +390,18 @@ func TestArticleDelete_HookOrder(t *testing.T) {
 	if h.afterSaw != 0 {
 		t.Errorf("AfterDelete saw %d rows, want 0: it runs after the DELETE, in the same transaction", h.afterSaw)
 	}
-	if h.afterRow != got || h.committedRow != got {
-		t.Errorf("the hooks were given rows %p and %p, want the returned row %p", h.afterRow, h.committedRow, got)
+	// AfterDelete is handed the row Delete returns, as AfterCreate and
+	// AfterUpdate are; AfterDeleteCommitted a copy of it, as
+	// AfterCreateCommitted and AfterUpdateCommitted are
+	// (TestArticleDelete_CommittedHookCannotChangeTheResult covers how deep
+	// the copy goes).
+	if h.afterRow != got {
+		t.Errorf("AfterDelete was given row %p, want the returned row %p", h.afterRow, got)
+	}
+	if h.committedRow == got {
+		t.Errorf("AfterDeleteCommitted was given the returned row %p, want a copy of it", got)
+	} else if !reflect.DeepEqual(h.committedRow, got) {
+		t.Errorf("AfterDeleteCommitted was given\n%s\nwant a copy of the returned row\n%s", asJSON(h.committedRow), asJSON(got))
 	}
 	if got.Title != "Doomed" || got.Version != 5 {
 		t.Errorf("the deleted row is %s, want the row as it was", asJSON(got))
@@ -402,6 +419,84 @@ func TestArticleDelete_HookOrder(t *testing.T) {
 	}
 	if v := h.committedCtx.Value(deleteCtxKey{}); v != "caller" {
 		t.Errorf("AfterDeleteCommitted's context carries %v, want the caller's value", v)
+	}
+}
+
+// TestArticleDelete_CommittedHookCannotChangeTheResult: the hook is handed a
+// copy of the deleted row, so nothing it does reaches what the caller receives
+// (spec §6.4), as for Create and Update. The copy has to be deep: every
+// nullable member of the model is a pointer, and a json or decimal member owns
+// memory behind that pointer (a byte slice, a *big.Int). The hook writes
+// through every one of them, and through the plain values too; what Delete
+// returns must still be the row as it was.
+func TestArticleDelete_CommittedHookCannotChangeTheResult(t *testing.T) {
+	requireNonUTCLocal(t)
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, delAuthorID); err != nil {
+		t.Fatalf("inserting the author: %v", err)
+	}
+	if _, err := c.Exec(ctx, `INSERT INTO articles
+		(id, title, body, summary, status, slug, views, rank, score, price, featured, lang, visibility,
+		 created_at, due_on, metadata, author_id, version)
+		VALUES ($1, 'Full', 'original', 'Short', 'published', 'full-slug', 7, 9000000000, 2.5, 19.99, true, 'fr', 'private',
+		 '2026-09-11 12:34:56.789012+00', '2026-01-03', '{"k":[1,2]}', $2, 3)`, delArticleID, delAuthorID); err != nil {
+		t.Fatalf("inserting the article: %v", err)
+	}
+
+	var seen string
+	h := &deleteSpy{}
+	h.committedTamper = func(a *model.Article) {
+		// The hook is given the row: what it reads is what was deleted.
+		seen = asJSON(a)
+
+		a.Title = "tampered"
+		a.Status = model.ArticleStatusDraft
+		a.Views = 0
+		a.Version = 99
+		*a.Body = "tampered"
+		*a.Summary = "tampered"
+		*a.Slug = "tampered"
+		*a.Rank = 1
+		*a.Score = 1
+		a.Price.Int.SetInt64(1)
+		a.Price.Exp = 7
+		*a.DueOn = time.Time{}
+		(*a.Metadata)[2] = 'X'
+		a.AuthorID.Bytes[0] ^= 0xff
+	}
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Delete(ctx, mustUUID(t, delArticleID), nil)
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	want := &model.Article{
+		ID:         mustUUID(t, delArticleID),
+		Title:      "Full",
+		Body:       ptr("original"),
+		Summary:    ptr("Short"),
+		Status:     model.ArticleStatusPublished,
+		Slug:       ptr("full-slug"),
+		Views:      7,
+		Rank:       ptr(int64(9000000000)),
+		Score:      ptr(2.5),
+		Price:      &pgtype.Numeric{Int: big.NewInt(1999), Exp: -2, Valid: true},
+		Featured:   true,
+		Lang:       "fr",
+		Visibility: model.ArticleVisibilityPrivate,
+		CreatedAt:  time.Date(2026, 9, 11, 12, 34, 56, 789012000, time.UTC),
+		DueOn:      ptr(time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)),
+		Metadata:   ptr(json.RawMessage(`{"k": [1, 2]}`)),
+		AuthorID:   ptr(mustUUID(t, delAuthorID)),
+		Version:    3,
+	}
+	if seen != asJSON(want) {
+		t.Errorf("the hook was given\n%s\nwant\n%s", seen, asJSON(want))
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Delete returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
 	}
 }
 
