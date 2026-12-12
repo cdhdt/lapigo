@@ -26,6 +26,7 @@ package store
 import (
 	"context"
 	"errors"
+	"math"
 	"math/big"
 	"strings"
 	"testing"
@@ -118,6 +119,18 @@ var probeRefusals = []struct {
 	{"a decimal of 147456 digits at the deepest scale", ProbeListQuery{Price: ptr(probeNumeric(probePow10(147455), -16383))},
 		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
 	{"a decimal too wide to count digits of", ProbeListQuery{Price: ptr(probeNumeric(probePow10(200000), 0))},
+		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
+	// pgx's encoder knows two infinities, Infinity (1) and NegativeInfinity
+	// (-1), and writes any other InfinityModifier as the finite number its Int
+	// and Exp hold. The guard follows it: such a value is judged as the number
+	// it will be sent as.
+	{"a decimal of 10^131072 under an InfinityModifier pgx does not know", ProbeListQuery{Price: &pgtype.Numeric{InfinityModifier: 2, Int: probePow10(131072), Valid: true}},
+		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
+	{"a decimal of 10^131072 under a negative InfinityModifier pgx does not know", ProbeListQuery{Price: &pgtype.Numeric{InfinityModifier: -2, Int: probePow10(131072), Valid: true}},
+		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
+	// The digits and the exponent are added in 64 bits: in 32, the 1 + MaxInt32
+	// below wraps negative and slips under the bound.
+	{"a decimal of one digit and the largest exponent", ProbeListQuery{Price: ptr(probeNumeric(big.NewInt(1), math.MaxInt32))},
 		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
 
 	// A filter that is not set to a value at all binds NULL, `col = NULL`
@@ -247,6 +260,10 @@ func TestProbeList_PgxWrapsTheValuesPostgresIsNeverShown(t *testing.T) {
 		{"a decimal of 10^131072", probeNumeric(big.NewInt(1), 131072), "0"},
 		{"a decimal of 10^262144, which comes back as 1", probeNumeric(big.NewInt(1), 262144), "1"},
 		{"a decimal of 10^200000", probeNumeric(probePow10(200000), 0), "0"},
+		// Not an infinity to pgx, so a finite number to Postgres, and the same
+		// one that wraps.
+		{"a decimal of 10^131072 under an InfinityModifier pgx does not know", pgtype.Numeric{InfinityModifier: 2, Int: probePow10(131072), Valid: true}, "0"},
+		{"a decimal of 10^131072 under a negative InfinityModifier pgx does not know", pgtype.Numeric{InfinityModifier: -2, Int: probePow10(131072), Valid: true}, "0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out string
@@ -308,6 +325,8 @@ var probeAccepted = []struct {
 	// pgx writes NaN and the infinities without reading the mantissa or the
 	// exponent, so what those members hold is not a reason to refuse.
 	{"NaN with a scale numeric could not hold", "price", `'NaN'::numeric`, ProbeListQuery{Price: ptr(pgtype.Numeric{NaN: true, Exp: -1000000000, Valid: true})}},
+	{"Infinity with a mantissa numeric could not hold", "price", `'Infinity'::numeric`,
+		ProbeListQuery{Price: ptr(pgtype.Numeric{InfinityModifier: pgtype.Infinity, Int: probePow10(200000), Valid: true})}},
 	{"-Infinity with a mantissa numeric could not hold", "price", `'-Infinity'::numeric`,
 		ProbeListQuery{Price: ptr(pgtype.Numeric{InfinityModifier: pgtype.NegativeInfinity, Int: probePow10(200000), Valid: true})}},
 }
