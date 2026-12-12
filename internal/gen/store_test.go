@@ -360,7 +360,12 @@ func TestStoreFilePaths_NoBuildConstraintSuffix(t *testing.T) {
 	for _, name := range names {
 		fmt.Fprintf(&b, "  %s:%s", name, entity)
 	}
-	schema := loadSchemaFromYAML(t, b.String())
+	// Not validated: the validator now rejects note_windows, item_test and
+	// blob_arm64 outright (issue #73), because the model and hooks packages
+	// name their files after the entity alone. What this test pins is that the
+	// store's naming does not depend on that rejection, so it plans the names
+	// the validator refuses as well.
+	schema := parseUnvalidated(t, b.String())
 
 	files, err := planStoreFiles(schema, testModulePath)
 	if err != nil {

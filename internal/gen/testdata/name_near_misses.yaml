@@ -1,0 +1,49 @@
+# name_near_misses is the compile tier's proof that what internal/validate
+# accepts next to the names it rejects (issues #70, #73, #75) really builds.
+# Every entity here is a neighbour of a rejected schema:
+#
+#   article + article_create_input   ArticleCreateInput would be declared
+#                                    twice if article declared create; it
+#                                    declares neither create nor update.
+#   article + noop_article           NoopArticleHooks would be declared twice
+#                                    if article had a write operation; it has
+#                                    none, so it has no hooks.
+#   error                            hooks/error.go is the hooks package's
+#                                    fixed file; an entity with no write
+#                                    operation has no file there.
+#   test, linux, amd64               the whole name is a test or platform word
+#                                    with no underscore: an ordinary file.
+#   load_tests                       ends in "tests", not "test".
+entities:
+  article:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  article_create_input:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, create]
+  noop_article:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, create]
+  error:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, get]
+  test:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [create]
+  linux:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [create]
+  amd64:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [create]
+  load_tests:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [create]

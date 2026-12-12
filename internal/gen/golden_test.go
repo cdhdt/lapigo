@@ -57,6 +57,14 @@ var goldenCases = []string{
 	// field and a non-primary-key `default: uuid`. See the fixture's own
 	// header for why each is there.
 	"store_shapes",
+
+	// name_near_misses holds the legal neighbours of the names internal/validate
+	// rejects for colliding or for being a file the Go toolchain skips (issues
+	// #70, #73, #75). It is here so that the compile tier builds them: a
+	// validator that rejected too little is caught by the tests in
+	// name_collisions_test.go, one that rejected too much is not -- this
+	// fixture is what fails then.
+	"name_near_misses",
 }
 
 // TestGolden_NoOrphanFixtures fails on a testdata/*.yaml that no case runs.

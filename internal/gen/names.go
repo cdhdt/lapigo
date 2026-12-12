@@ -129,7 +129,7 @@ func declarationSet(s *ir.Schema) map[string][]string {
 	hooks := []string{"Error", "Error.Error", "NewValidationError"}
 	for _, e := range s.Entities {
 		g := e.GoName
-		if !e.HasCreate() && !e.HasUpdate() && !e.HasDelete() {
+		if !e.HasWrite() {
 			continue
 		}
 		noop := "Noop" + g + "Hooks"

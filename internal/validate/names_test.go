@@ -177,6 +177,10 @@ func TestFixedNames_EveryFixedEntryIsRejected(t *testing.T) {
 		idents, files := FixedDeclarations(pkg)
 
 		for _, ident := range idents {
+			if pkg == "hooks" {
+				// Unreachable by construction: TestFixedNames_HooksIdentsAreUnreachable.
+				continue
+			}
 			t.Run(pkg+"/ident/"+ident, func(t *testing.T) {
 				var diags diag.Diagnostics
 				// An entity name that is not a fixed file's, so only the
@@ -240,14 +244,42 @@ func TestFixedDeclarations_ReturnsACopy(t *testing.T) {
 	}
 }
 
+// TestFixedNames_HooksIdentsAreUnreachable pins why the hooks row's
+// identifiers are not rejected by TestFixedNames_EveryFixedEntryIsRejected: a
+// schema-derived hooks identifier is `<E>Hooks` or `Noop<E>Hooks`, so it ends
+// in "Hooks", and neither fixed identifier does. The rule is still in place
+// (derivedFor compares them), and this is the premise that makes it
+// unreachable for now -- when a derived form stops ending in "Hooks", or a
+// fixed identifier starts to, this fails and the row's identifiers need a
+// rejection case of their own.
+func TestFixedNames_HooksIdentsAreUnreachable(t *testing.T) {
+	idents, _ := FixedDeclarations("hooks")
+	for _, d := range hooksPackageDecls(entitySchema("x", "X")) {
+		if !strings.HasSuffix(d.goName, "Hooks") {
+			t.Errorf("hooks derives %q, which does not end in \"Hooks\": the premise of this test is gone", d.goName)
+		}
+	}
+	for _, ident := range idents {
+		if strings.HasSuffix(ident, "Hooks") {
+			t.Errorf("hooks' fixed identifier %q ends in \"Hooks\", so a schema can produce it: "+
+				"TestFixedNames_EveryFixedEntryIsRejected must cover it", ident)
+		}
+	}
+}
+
 // entitySchema is a one-entity schema whose entity is written as name, with
-// Go name goName and its name span at line 2, column 3 (the position every
-// fixture in testdata/ gives its first entity).
+// Go name goName, every endpoint (so that it has every derived declaration
+// and file: input types, hooks) and its name span at line 2, column 3 (the
+// position every fixture in testdata/ gives its first entity).
 func entitySchema(name, goName string) *ir.Schema {
 	start := source.Pos{Line: 2, Column: 3}
 	end := source.Pos{Line: 2, Column: 3 + len(name)}
 	return &ir.Schema{Entities: []*ir.Entity{{
 		Name: name, GoName: goName,
 		NameSpan: source.Span{Start: start, End: end},
+		Endpoints: []ir.Endpoint{
+			{Kind: ir.EndpointList}, {Kind: ir.EndpointGet}, {Kind: ir.EndpointCreate},
+			{Kind: ir.EndpointUpdate}, {Kind: ir.EndpointDelete},
+		},
 	}}}
 }

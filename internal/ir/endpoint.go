@@ -115,6 +115,14 @@ func (e *Entity) HasUpdate() bool { return e.hasEndpoint(EndpointUpdate) }
 // generated at all.
 func (e *Entity) HasDelete() bool { return e.hasEndpoint(EndpointDelete) }
 
+// HasWrite reports whether e declares at least one of create, update and
+// delete. It gates whether the hooks package has anything for e at all (spec
+// §5.6): an entity with no write operation has no hook interface, no no-op
+// implementation and no file there. It is one method so that the generator
+// and internal/validate, which must agree on that condition to the letter,
+// read the same definition.
+func (e *Entity) HasWrite() bool { return e.HasCreate() || e.HasUpdate() || e.HasDelete() }
+
 // hasEndpoint reports whether e.Endpoints contains kind. Endpoints is a
 // small, unsorted slice (spec §2.2), so a linear scan is simpler than
 // maintaining a parallel set that could drift out of sync with it.

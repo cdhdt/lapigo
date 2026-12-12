@@ -2,6 +2,7 @@ package validate
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/cdhdt/lapigo/internal/diag"
@@ -39,16 +40,26 @@ type fixedPackage struct {
 // fixed declaration or file added to a template without a row here, or a row
 // here that nothing renders.
 //
-// Only model has a row. store and httpapi add theirs with the commit that
-// gives them fixed declarations (spec §5.6, §10); hooks' fixed set (Error,
-// NewValidationError, error.go) is not checked against schema-derived names
-// yet. A new row needs no further wiring in the test: it iterates
-// FixedPackageNames.
+// model and hooks have a row. store and httpapi add theirs with the commit
+// that gives them fixed declarations (spec §5.6, §10). A new row needs no
+// further wiring in the test: it iterates FixedPackageNames.
 var fixedPackages = []fixedPackage{
 	{
 		name:   "model",
 		idents: []string{"Optional", "ValidationError"},
 		files:  []string{"optional.go", "validate.go"},
+	},
+	{
+		// No schema-derived identifier can equal one of these (hooks'
+		// derived names all end in "Hooks", and neither does "Error" or
+		// "NewValidationError"), which TestFixedNames_HooksIdentsAreUnreachable
+		// asserts, so the row's identifiers are there for internal/gen's
+		// equality test and for the day a derived form changes. Its file is
+		// reachable: an entity `error` with a write operation is written to
+		// hooks/error.go.
+		name:   "hooks",
+		idents: []string{"Error", "NewValidationError"},
+		files:  []string{"error.go"},
 	},
 }
 
@@ -97,12 +108,87 @@ type packageFile struct {
 func modelPackageFiles(schema *ir.Schema) []packageFile {
 	files := make([]packageFile, 0, len(schema.Entities))
 	for _, e := range schema.Entities {
-		files = append(files, packageFile{
-			name: e.Name + ".go", kind: "entity", label: e.Name,
-			pos: e.NameSpan.Start, end: e.NameSpan.End,
-		})
+		files = append(files, entityFile(e))
 	}
 	return files
+}
+
+// hooksPackageFiles returns one packageFile per entity that has hooks: the
+// hooks package writes `<Entity.Name>.go` for an entity with a write
+// operation and nothing for one without (internal/gen's planHooksFiles, which
+// reads the same ir.Entity.HasWrite). internal/gen's
+// TestDerivedNames_EqualWhatTheTemplatesRender compares this list to the
+// rendered file set.
+func hooksPackageFiles(schema *ir.Schema) []packageFile {
+	var files []packageFile
+	for _, e := range schema.Entities {
+		if e.HasWrite() {
+			files = append(files, entityFile(e))
+		}
+	}
+	return files
+}
+
+// entityFile is the file `<name>.go` the model and hooks packages write for e.
+func entityFile(e *ir.Entity) packageFile {
+	return packageFile{
+		name: e.Name + ".go", kind: "entity", label: e.Name,
+		pos: e.NameSpan.Start, end: e.NameSpan.End,
+	}
+}
+
+// validateEntityFileNames reports the two ways an entity's own file name can
+// be wrong whatever else the schema holds (spec §5.6): the name is one the Go
+// toolchain does not build as an ordinary source file
+// (goToolchainFileIssue), or it differs only in case from another entity's.
+//
+// Only the model package's files are compared. Every entity has one there,
+// and hooks writes `<entity>.go` under the same names for the subset that has
+// hooks, so a pair or a name that is wrong in hooks is wrong in model, and
+// reporting it once, at the entity, is the diagnostic that names the fix.
+// internal/gen's TestDerivedNames_EqualWhatTheTemplatesRender pins that the
+// hooks file names are a subset of model's, which is the premise.
+//
+// An entity whose Go name begins with a digit is skipped: it is rejected for
+// that already (validateLeadingDigits), and a name that has to change anyway
+// is not blamed a second time for a property of the spelling it is about to
+// lose. Same convention as the collision comparison's.
+func validateEntityFileNames(schema *ir.Schema, file string, diags *diag.Diagnostics) {
+	// Keyed by the lower-cased name: identifiers are ASCII (internal/parse's
+	// identifier grammar), so ToLower is the same fold the filesystems use.
+	seen := make(map[string]packageFile, len(schema.Entities))
+	for _, e := range schema.Entities {
+		if beginsWithDigit(e.GoName) {
+			continue
+		}
+		f := entityFile(e)
+		if issue := goToolchainFileIssue(f.name); issue != nil {
+			diags.Add(diag.Diagnostic{
+				Severity:  diag.Error,
+				File:      file,
+				Pos:       f.pos,
+				EndColumn: f.end.Column,
+				Message:   fmt.Sprintf("%s %q is written to file %q, which the Go toolchain %s", f.kind, f.label, f.name, issue.effect),
+				Hint:      issue.hint,
+			})
+		}
+		key := strings.ToLower(f.name)
+		prior, ok := seen[key]
+		if !ok {
+			seen[key] = f
+			continue
+		}
+		diags.Add(diag.Diagnostic{
+			Severity:  diag.Error,
+			File:      file,
+			Pos:       f.pos,
+			EndColumn: f.end.Column,
+			Message: fmt.Sprintf("%s %q is written to file %q, which differs only in case from file %q of %s %q in the generated model package",
+				f.kind, f.label, f.name, prior.name, prior.kind, prior.label),
+			Hint: "rename one of them so their file names differ by more than case: " +
+				"the Go toolchain refuses two files whose names differ only in case, on every filesystem (spec §5.6)",
+		})
+	}
 }
 
 // validateFixedNames reports spec §5.6's collisions against each package's
@@ -111,9 +197,10 @@ func modelPackageFiles(schema *ir.Schema) []packageFile {
 // filesystems the output may land on compare them (case-insensitively; an
 // identifier is case-sensitive, a path is not on macOS or Windows).
 //
-// Only model is checked, with the declarations and files schemaPackageDecls
-// and modelPackageFiles say model receives from the schema. A package added
-// to fixedPackages needs its own case in derivedFor; one without it would be
+// Every package with a row is checked, with the declarations and files
+// schemaPackageDecls / modelPackageFiles and hooksPackageDecls /
+// hooksPackageFiles say it receives from the schema. A package added to
+// fixedPackages needs its own case in derivedFor; one without it would be
 // silently unchecked, so TestFixedNames_EveryRegisteredPackageIsChecked turns
 // that silence into a failure.
 func validateFixedNames(schema *ir.Schema, file string, diags *diag.Diagnostics) {
@@ -132,9 +219,38 @@ func derivedFor(pkg string, schema *ir.Schema) (decls []packageDecl, files []pac
 	switch pkg {
 	case "model":
 		return schemaPackageDecls(schema), modelPackageFiles(schema), true
+	case "hooks":
+		return hooksPackageDecls(schema), hooksPackageFiles(schema), true
 	default:
 		return nil, nil, false
 	}
+}
+
+// DerivedNames returns the identifiers and file base names the generator
+// derives from schema for pkg, which is what validate compares to each other
+// and to the fixed set: the model or hooks package's schema-derived
+// package-level declarations (not their methods) and per-entity files, sorted,
+// and false for a package with no accessor.
+//
+// Exported, like FixedDeclarations, for internal/gen: the claim that this
+// package derives the same names the templates emit, under the same
+// conditions, is one only a package that can render them can check, and
+// TestDerivedNames_EqualWhatTheTemplatesRender does, in both directions, over
+// the fixture matrix.
+func DerivedNames(pkg string, schema *ir.Schema) (idents, files []string, ok bool) {
+	decls, fs, ok := derivedFor(pkg, schema)
+	if !ok {
+		return nil, nil, false
+	}
+	for _, d := range decls {
+		idents = append(idents, d.goName)
+	}
+	for _, f := range fs {
+		files = append(files, f.name)
+	}
+	sort.Strings(idents)
+	sort.Strings(files)
+	return idents, files, true
 }
 
 // checkFixedNames compares one package's derived declarations and files to
