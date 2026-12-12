@@ -1,0 +1,818 @@
+package store
+
+// This file is not Go source in this repository: it is the delete driver
+// TestGeneratedStore_Postgres copies, as delete_test.go, into the store
+// package of the `full` fixture's generated module, with __MODULE__ replaced
+// by that module's path. It exercises Delete: the statement it sends, the row
+// it returns, the If-Match predicate, the 404/409 split, the hooks and the
+// transaction they run in.
+//
+// Every name here starts with "del" or "Delete": the drivers of a fixture are
+// compiled together into one package.
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODULE__/internal/gen/hooks"
+	"__MODULE__/internal/gen/model"
+)
+
+const (
+	delArticleID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	delAuthorID  = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	delMissingID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+
+	// The two statements Delete sends, written out in full: the columns are
+	// the migration's, quoted, in declaration order; the key is $1 and, when
+	// the caller gave an If-Match, the version is $2.
+	deleteArticleSQL          = `DELETE FROM "articles" WHERE "id" = $1 RETURNING "id", "title", "body", "summary", "status", "slug", "views", "rank", "score", "price", "featured", "lang", "visibility", "created_at", "due_on", "metadata", "author_id", "version"`
+	deleteArticleVersionedSQL = `DELETE FROM "articles" WHERE "id" = $1 AND "version" = $2 RETURNING "id", "title", "body", "summary", "status", "slug", "views", "rank", "score", "price", "featured", "lang", "visibility", "created_at", "due_on", "metadata", "author_id", "version"`
+	deleteUserSQL             = `DELETE FROM "users" WHERE "id" = $1 RETURNING "id", "email", "handle"`
+)
+
+// delInsertArticle inserts a minimal article of the given version.
+func delInsertArticle(t *testing.T, c *pgx.Conn, id string, version int32) {
+	t.Helper()
+
+	if _, err := c.Exec(context.Background(), `INSERT INTO articles (id, title, status, views, featured, created_at, version)
+		VALUES ($1, 'Doomed', 'draft', 0, false, '2026-01-02 03:04:05+00', $2)`, id, version); err != nil {
+		t.Fatalf("inserting the article: %v", err)
+	}
+}
+
+// delCount returns how many rows of table have this key.
+func delCount(t *testing.T, c *pgx.Conn, table, id string) int {
+	t.Helper()
+
+	var n int
+	// table is one of this file's own string literals, never an input.
+	if err := c.QueryRow(context.Background(), `SELECT count(*) FROM `+table+` WHERE id = $1`, id).Scan(&n); err != nil {
+		t.Fatalf("counting %s: %v", table, err)
+	}
+	return n
+}
+
+// The statement is a constant of the generator: one text without an If-Match,
+// one with, and the arguments are the key and the version, in that order.
+func TestArticleDelete_SQLText(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+	id := mustUUID(t, delArticleID)
+
+	delInsertArticle(t, c, delArticleID, 1)
+	rec := &recordingDB{Inner: c}
+	if _, err := (&ArticleStore{DB: rec}).Delete(ctx, id, nil); err != nil {
+		t.Fatalf("Delete without If-Match: %v", err)
+	}
+	want := []recordedQuery{{SQL: deleteArticleSQL, Args: []any{id}}}
+	assertDeleteQueries(t, "without If-Match", rec.Queries, want)
+
+	delInsertArticle(t, c, delArticleID, 4)
+	rec = &recordingDB{Inner: c}
+	version := int32(4)
+	if _, err := (&ArticleStore{DB: rec}).Delete(ctx, id, &version); err != nil {
+		t.Fatalf("Delete with If-Match: %v", err)
+	}
+	want = []recordedQuery{{SQL: deleteArticleVersionedSQL, Args: []any{id, int32(4)}}}
+	assertDeleteQueries(t, "with If-Match", rec.Queries, want)
+}
+
+// A user has no version: its Delete takes no If-Match and sends the shorter
+// statement.
+func TestUserDelete_SQLText(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, delAuthorID); err != nil {
+		t.Fatalf("inserting the user: %v", err)
+	}
+	rec := &recordingDB{Inner: c}
+	id := mustUUID(t, delAuthorID)
+	if _, err := (&UserStore{DB: rec}).Delete(ctx, id); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	assertDeleteQueries(t, "user", rec.Queries, []recordedQuery{{SQL: deleteUserSQL, Args: []any{id}}})
+}
+
+// assertDeleteQueries compares the statements and arguments seen to want, whole.
+func assertDeleteQueries(t *testing.T, what string, got, want []recordedQuery) {
+	t.Helper()
+
+	if len(got) != len(want) {
+		t.Fatalf("%s: %d statements were sent, want %d: %v", what, len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i].SQL != want[i].SQL {
+			t.Errorf("%s: statement %d =\n%s\nwant\n%s", what, i, got[i].SQL, want[i].SQL)
+		}
+		if !reflect.DeepEqual(got[i].Args, want[i].Args) {
+			t.Errorf("%s: statement %d arguments = %#v, want %#v", what, i, got[i].Args, want[i].Args)
+		}
+	}
+}
+
+// Delete returns the row as it was, all of it, scanned like a Get does, and
+// the row is gone afterwards.
+func TestArticleDelete_ReturnsRow(t *testing.T) {
+	requireNonUTCLocal(t)
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, delAuthorID); err != nil {
+		t.Fatalf("inserting the author: %v", err)
+	}
+	if _, err := c.Exec(ctx, `INSERT INTO articles
+		(id, title, body, status, slug, views, featured, lang, visibility, created_at, due_on, author_id, version)
+		VALUES ($1, 'Hello', 'Body text', 'published', 'hello', 7, true, 'fr', 'private',
+		 '2026-09-11 12:34:56.789012+02', '2026-10-01', $2, 3)`, delArticleID, delAuthorID); err != nil {
+		t.Fatalf("inserting the article: %v", err)
+	}
+
+	got, err := (&ArticleStore{DB: c}).Delete(ctx, mustUUID(t, delArticleID), nil)
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	want := &model.Article{
+		ID:         mustUUID(t, delArticleID),
+		Title:      "Hello",
+		Body:       ptr("Body text"),
+		Status:     model.ArticleStatusPublished,
+		Slug:       ptr("hello"),
+		Views:      7,
+		Featured:   true,
+		Lang:       "fr",
+		Visibility: model.ArticleVisibilityPrivate,
+		CreatedAt:  time.Date(2026, 9, 11, 10, 34, 56, 789012000, time.UTC),
+		DueOn:      ptr(time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)),
+		AuthorID:   ptr(mustUUID(t, delAuthorID)),
+		Version:    3,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Delete returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+	if got.CreatedAt.Location() != time.UTC {
+		t.Errorf("CreatedAt is in %v, want UTC", got.CreatedAt.Location())
+	}
+	if n := delCount(t, c, "articles", delArticleID); n != 0 {
+		t.Errorf("%d rows with the deleted key remain, want 0", n)
+	}
+	if n := delCount(t, c, "users", delAuthorID); n != 1 {
+		t.Errorf("the author has %d rows, want 1: deleting an article must not touch its author", n)
+	}
+}
+
+// A stale If-Match deletes nothing and says 409; the row is untouched.
+func TestArticleDelete_StaleIfMatch(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+	delInsertArticle(t, c, delArticleID, 3)
+
+	stale := int32(2)
+	got, err := (&ArticleStore{DB: c}).Delete(ctx, mustUUID(t, delArticleID), &stale)
+	if got != nil {
+		t.Errorf("Delete returned the row %s alongside its error", asJSON(got))
+	}
+	if !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("Delete with a stale If-Match = %v, want ErrVersionConflict", err)
+	}
+	if want := "article delete: version conflict"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	if errors.Is(err, ErrNotFound) {
+		t.Error("a stale If-Match was also reported as ErrNotFound")
+	}
+	if n := delCount(t, c, "articles", delArticleID); n != 1 {
+		t.Errorf("%d rows remain after the refused delete, want 1", n)
+	}
+
+	// The current version is what the predicate wants: the same call now wins.
+	current := int32(3)
+	if _, err := (&ArticleStore{DB: c}).Delete(ctx, mustUUID(t, delArticleID), &current); err != nil {
+		t.Fatalf("Delete with the current If-Match: %v", err)
+	}
+	if n := delCount(t, c, "articles", delArticleID); n != 0 {
+		t.Errorf("%d rows remain after the accepted delete, want 0", n)
+	}
+}
+
+// Without a version predicate zero rows is 404; with one it is 409, whether
+// the row never existed or is gone (plan B.6, spec §6.6).
+func TestArticleDelete_Missing(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+	store := &ArticleStore{DB: c}
+	id := mustUUID(t, delMissingID)
+
+	_, err := store.Delete(ctx, id, nil)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Delete of a missing row without If-Match = %v, want ErrNotFound", err)
+	}
+	if want := "article delete: not found"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+
+	version := int32(1)
+	_, err = store.Delete(ctx, id, &version)
+	if !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("Delete of a missing row with If-Match = %v, want ErrVersionConflict", err)
+	}
+	if want := "article delete: version conflict"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+
+	_, err = (&UserStore{DB: c}).Delete(ctx, id)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Delete of a missing user = %v, want ErrNotFound", err)
+	}
+	if want := "user delete: not found"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+
+	// The key that is not valid binds NULL, and nothing equals NULL: a
+	// 404, never a delete of whatever row there is.
+	delInsertArticle(t, c, delArticleID, 1)
+	_, err = store.Delete(ctx, pgtype.UUID{}, nil)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Delete of the zero uuid = %v, want ErrNotFound", err)
+	}
+	if n := delCount(t, c, "articles", delArticleID); n != 1 {
+		t.Errorf("%d rows remain after deleting the zero uuid, want 1", n)
+	}
+}
+
+// A user an article still references cannot be deleted: the foreign key is
+// `restrict`, the store says conflict, and the user is still there.
+func TestUserDelete_RestrictedByForeignKey(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	ctx := context.Background()
+
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, delAuthorID); err != nil {
+		t.Fatalf("inserting the user: %v", err)
+	}
+	if _, err := c.Exec(ctx, `INSERT INTO articles (id, title, status, views, featured, created_at, author_id, version)
+		VALUES ($1, 'Written', 'draft', 0, false, '2026-01-02 03:04:05+00', $2, 1)`, delArticleID, delAuthorID); err != nil {
+		t.Fatalf("inserting the article: %v", err)
+	}
+
+	got, err := (&UserStore{DB: c}).Delete(ctx, mustUUID(t, delAuthorID))
+	if got != nil {
+		t.Errorf("Delete returned the row %s alongside its error", asJSON(got))
+	}
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("Delete of a referenced user = %v, want ErrConflict", err)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		t.Fatalf("the conflict does not carry the driver's error for the log: %v", err)
+	}
+	if pgErr.Code != "23503" || pgErr.ConstraintName != "articles_author_id_fkey" {
+		t.Errorf("driver error = (%s, %s), want (23503, articles_author_id_fkey)", pgErr.Code, pgErr.ConstraintName)
+	}
+	if want := "user delete: conflict: " + pgErr.Error(); err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	if n := delCount(t, c, "users", delAuthorID); n != 1 {
+		t.Errorf("the user has %d rows after the refused delete, want 1", n)
+	}
+}
+
+// deleteSpy records what a hook was given and in what order, and lets a test
+// make any of the three fail. It embeds the no-op implementation, which is how
+// a project writes one.
+type deleteSpy struct {
+	hooks.NoopArticleHooks
+
+	calls []string
+
+	beforeCtx    context.Context
+	beforeID     pgtype.UUID
+	beforeSaw    int // rows of the key visible in the transaction when BeforeDelete ran
+	afterCtx     context.Context
+	afterRow     *model.Article
+	afterSaw     int // the same, in AfterDelete
+	committedCtx context.Context
+	committedRow *model.Article
+	committedSaw int // the same, from a second connection, in AfterDeleteCommitted
+
+	other *pgx.Conn // a second connection, for the committed hook
+
+	beforeErr, afterErr error
+	committedPanic      any
+}
+
+func (h *deleteSpy) BeforeDelete(ctx context.Context, tx pgx.Tx, id pgtype.UUID) error {
+	h.calls = append(h.calls, "BeforeDelete")
+	h.beforeCtx, h.beforeID = ctx, id
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM articles WHERE id = $1`, id).Scan(&h.beforeSaw); err != nil {
+		return err
+	}
+	return h.beforeErr
+}
+
+func (h *deleteSpy) AfterDelete(ctx context.Context, tx pgx.Tx, a *model.Article) error {
+	h.calls = append(h.calls, "AfterDelete")
+	h.afterCtx, h.afterRow = ctx, a
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM articles WHERE id = $1`, a.ID).Scan(&h.afterSaw); err != nil {
+		return err
+	}
+	return h.afterErr
+}
+
+func (h *deleteSpy) AfterDeleteCommitted(ctx context.Context, a *model.Article) {
+	h.calls = append(h.calls, "AfterDeleteCommitted")
+	h.committedCtx, h.committedRow = ctx, a
+	if h.other != nil {
+		_ = h.other.QueryRow(context.Background(), `SELECT count(*) FROM articles WHERE id = $1`, a.ID).Scan(&h.committedSaw)
+	}
+	if h.committedPanic != nil {
+		panic(h.committedPanic)
+	}
+}
+
+type deleteCtxKey struct{}
+
+// The hooks run in the order of spec §6.3, each where it should: BeforeDelete
+// sees the row (it gets the key and nothing is deleted yet), AfterDelete sees
+// the row as deleted inside the transaction and is handed the deleted row, and
+// AfterDeleteCommitted sees the deletion from another connection, so it ran
+// after the commit. The first two run under the store's timeout; the last runs
+// under the caller's own context, which here has none.
+func TestArticleDelete_HookOrder(t *testing.T) {
+	c := testConn(t)
+	other := testConn(t)
+	resetTables(t, c)
+	delInsertArticle(t, c, delArticleID, 5)
+
+	h := &deleteSpy{other: other}
+	callerCtx := context.WithValue(context.Background(), deleteCtxKey{}, "caller")
+	id := mustUUID(t, delArticleID)
+	start := time.Now()
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Delete(callerCtx, id, nil)
+	end := time.Now()
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if want := []string{"BeforeDelete", "AfterDelete", "AfterDeleteCommitted"}; !reflect.DeepEqual(h.calls, want) {
+		t.Errorf("hooks ran %v, want %v", h.calls, want)
+	}
+	if h.beforeID != id {
+		t.Errorf("BeforeDelete got key %v, want %v", h.beforeID, id)
+	}
+	if h.beforeSaw != 1 {
+		t.Errorf("BeforeDelete saw %d rows, want 1: it runs before the DELETE", h.beforeSaw)
+	}
+	if h.afterSaw != 0 {
+		t.Errorf("AfterDelete saw %d rows, want 0: it runs after the DELETE, in the same transaction", h.afterSaw)
+	}
+	if h.afterRow != got || h.committedRow != got {
+		t.Errorf("the hooks were given rows %p and %p, want the returned row %p", h.afterRow, h.committedRow, got)
+	}
+	if got.Title != "Doomed" || got.Version != 5 {
+		t.Errorf("the deleted row is %s, want the row as it was", asJSON(got))
+	}
+	if h.committedSaw != 0 {
+		t.Errorf("another connection saw %d rows from AfterDeleteCommitted, want 0: it runs after the commit", h.committedSaw)
+	}
+
+	// The store's timeout covers the whole transaction (spec §6.8, plan B.8):
+	// both hooks that run inside it get the deadline, 5 s from the call.
+	assertDelDeadline(t, "BeforeDelete", ctxDeadline(h.beforeCtx), start, end)
+	assertDelDeadline(t, "AfterDelete", ctxDeadline(h.afterCtx), start, end)
+	if _, ok := h.committedCtx.Deadline(); ok {
+		t.Error("AfterDeleteCommitted ran under the store's deadline, want the caller's context, which has none")
+	}
+	if v := h.committedCtx.Value(deleteCtxKey{}); v != "caller" {
+		t.Errorf("AfterDeleteCommitted's context carries %v, want the caller's value", v)
+	}
+}
+
+// deleteSQLFailHook is a deleteSpy whose AfterDelete runs a statement the
+// database refuses (an article of an author that does not exist: 23503) inside
+// the transaction. It hands the error back, or, when swallow is set, drops it
+// and returns nil, which is what a hook that logs a failed statement and moves
+// on does.
+type deleteSQLFailHook struct {
+	deleteSpy
+	swallow bool
+}
+
+func (h *deleteSQLFailHook) AfterDelete(ctx context.Context, tx pgx.Tx, a *model.Article) error {
+	h.calls = append(h.calls, "AfterDelete")
+	_, err := tx.Exec(ctx, `INSERT INTO articles (id, title, status, views, featured, created_at, author_id, version)
+		VALUES ('dddddddd-dddd-4ddd-8ddd-dddddddddddd', 'Orphan', 'draft', 0, false, '2026-01-02 03:04:05+00', $1, 1)`, delMissingID)
+	if h.swallow {
+		return nil
+	}
+	return err
+}
+
+// An AfterDelete that swallows a failed statement returns nil, but the
+// transaction is aborted: Commit says so (pgx.ErrTxCommitRollback), Delete
+// reports it, the row is still there, and AfterDeleteCommitted does not run,
+// because nothing was committed. A Delete that ignored Commit's error would
+// report a delete that was rolled back and tell the webhooks and the cache
+// that a row still in the table is gone.
+func TestArticleDelete_AfterDeleteSwallowsSQLError_CommitFails(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	delInsertArticle(t, c, delArticleID, 1)
+
+	h := &deleteSQLFailHook{swallow: true}
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Delete(context.Background(), mustUUID(t, delArticleID), nil)
+	if got != nil {
+		t.Errorf("Delete returned the row %s alongside its error", asJSON(got))
+	}
+	if !errors.Is(err, pgx.ErrTxCommitRollback) {
+		t.Fatalf("Delete = %v, want an error wrapping pgx.ErrTxCommitRollback", err)
+	}
+	if want := "article delete: commit unexpectedly resulted in rollback"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	if n := delCount(t, c, "articles", delArticleID); n != 1 {
+		t.Errorf("%d rows remain, want 1: the delete was rolled back", n)
+	}
+	if want := []string{"BeforeDelete", "AfterDelete"}; !reflect.DeepEqual(h.calls, want) {
+		t.Errorf("hooks ran %v, want %v: AfterDeleteCommitted must not run for a delete that did not commit", h.calls, want)
+	}
+}
+
+// An AfterDelete that returns the database's refusal is mapped like any other
+// statement's: a foreign key violation is ErrConflict, with the driver's error
+// in the chain for the log, the delete is taken back, and
+// AfterDeleteCommitted does not run.
+func TestArticleDelete_AfterDeleteReturnsSQLError_IsConflict(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	delInsertArticle(t, c, delArticleID, 1)
+
+	h := &deleteSQLFailHook{}
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Delete(context.Background(), mustUUID(t, delArticleID), nil)
+	if got != nil {
+		t.Errorf("Delete returned the row %s alongside its error", asJSON(got))
+	}
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("Delete = %v, want ErrConflict", err)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		t.Fatalf("the conflict does not carry the driver's error for the log: %v", err)
+	}
+	if pgErr.Code != "23503" || pgErr.ConstraintName != "articles_author_id_fkey" {
+		t.Errorf("driver error = (%s, %s), want (23503, articles_author_id_fkey)", pgErr.Code, pgErr.ConstraintName)
+	}
+	if want := "article delete: conflict: " + pgErr.Error(); err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	if n := delCount(t, c, "articles", delArticleID); n != 1 {
+		t.Errorf("%d rows remain, want 1: the delete was taken back", n)
+	}
+	if want := []string{"BeforeDelete", "AfterDelete"}; !reflect.DeepEqual(h.calls, want) {
+		t.Errorf("hooks ran %v, want %v", h.calls, want)
+	}
+}
+
+// ctxDeadline returns the deadline of ctx, the zero time when it has none.
+func ctxDeadline(ctx context.Context) time.Time {
+	d, _ := ctx.Deadline()
+	return d
+}
+
+// assertDelDeadline fails unless d is the store's deadline for a call that
+// began at start and returned at end, whose caller's context had none: 5 s
+// after the call began. A zero d is a statement or hook that ran without the
+// store's timeout, under the caller's context.
+func assertDelDeadline(t *testing.T, what string, d, start, end time.Time) {
+	t.Helper()
+
+	if d.IsZero() {
+		t.Errorf("%s ran without a deadline: the store's timeout covers the whole transaction", what)
+		return
+	}
+	if d.Before(start.Add(queryTimeout)) || d.After(end.Add(queryTimeout)) {
+		t.Errorf("%s ran under the deadline %v, want %v after the call, which began in [%v, %v]", what, d, queryTimeout, start, end)
+	}
+}
+
+// delTxDB is a DB that tells the statements run through itself from those run
+// through the transaction it begins. Every driver's DB is a single *pgx.Conn,
+// and a statement sent on that connection while a transaction is open joins
+// it, so on a bare connection a Delete that forgot the transaction still
+// passes every test about its outcome. Here the two lists are what a pool
+// would make of the difference: a statement in Direct would be on another
+// connection, autocommitted, out of reach of a rollback.
+type delTxDB struct {
+	Inner  DB
+	Direct []recordedQuery // statements sent through the DB itself
+	InTx   []recordedQuery // statements sent through the transaction, in order
+}
+
+func (d *delTxDB) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := d.Inner.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &delTx{Tx: tx, db: d}, nil
+}
+
+func (d *delTxDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	d.Direct = append(d.Direct, recordedQuery{SQL: sql, Args: args, Deadline: ctxDeadline(ctx)})
+	return d.Inner.Query(ctx, sql, args...)
+}
+
+func (d *delTxDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	d.Direct = append(d.Direct, recordedQuery{SQL: sql, Args: args, Deadline: ctxDeadline(ctx)})
+	return d.Inner.QueryRow(ctx, sql, args...)
+}
+
+type delTx struct {
+	pgx.Tx
+	db *delTxDB
+}
+
+func (x *delTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	x.db.InTx = append(x.db.InTx, recordedQuery{SQL: sql, Args: args, Deadline: ctxDeadline(ctx)})
+	return x.Tx.Exec(ctx, sql, args...)
+}
+
+func (x *delTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	x.db.InTx = append(x.db.InTx, recordedQuery{SQL: sql, Args: args, Deadline: ctxDeadline(ctx)})
+	return x.Tx.Query(ctx, sql, args...)
+}
+
+func (x *delTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	x.db.InTx = append(x.db.InTx, recordedQuery{SQL: sql, Args: args, Deadline: ctxDeadline(ctx)})
+	return x.Tx.QueryRow(ctx, sql, args...)
+}
+
+// The DELETE is sent through the transaction the hooks run in, not through the
+// store's DB, and under the store's deadline: the three statements (the
+// hooks' two counts around it) are in the transaction, in order, each with the
+// 5 s deadline, and nothing went through the DB itself. Spec §6.4: a hook's
+// failure takes the DELETE back only if they share the transaction.
+func TestArticleDelete_StatementRunsInTheHooksTransaction(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	id := mustUUID(t, delArticleID)
+	const countSQL = `SELECT count(*) FROM articles WHERE id = $1`
+
+	cases := []struct {
+		name    string
+		ifMatch *int32
+		version int32
+		sql     string
+		args    []any
+	}{
+		{"without If-Match", nil, 1, deleteArticleSQL, []any{id}},
+		{"with If-Match", ptr(int32(4)), 4, deleteArticleVersionedSQL, []any{id, int32(4)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			delInsertArticle(t, c, delArticleID, tc.version)
+			db := &delTxDB{Inner: c}
+			start := time.Now()
+			_, err := (&ArticleStore{DB: db, Hooks: &deleteSpy{}}).Delete(context.Background(), id, tc.ifMatch)
+			end := time.Now()
+			if err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+
+			if len(db.Direct) != 0 {
+				t.Errorf("%d statements went through the DB itself, want 0 (they would autocommit on another connection of a pool): %v", len(db.Direct), db.Direct)
+			}
+			want := []recordedQuery{
+				{SQL: countSQL, Args: []any{id}},
+				{SQL: tc.sql, Args: tc.args},
+				{SQL: countSQL, Args: []any{id}},
+			}
+			assertDeleteQueries(t, "in the transaction", db.InTx, want)
+			for i, q := range db.InTx {
+				assertDelDeadline(t, fmt.Sprintf("statement %d", i), q.Deadline, start, end)
+			}
+		})
+	}
+}
+
+// The same for an entity with no version, whose statement is a different line
+// of the template.
+func TestUserDelete_StatementRunsInTheHooksTransaction(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	if _, err := c.Exec(context.Background(), `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, delAuthorID); err != nil {
+		t.Fatalf("inserting the user: %v", err)
+	}
+	id := mustUUID(t, delAuthorID)
+
+	db := &delTxDB{Inner: c}
+	start := time.Now()
+	_, err := (&UserStore{DB: db}).Delete(context.Background(), id)
+	end := time.Now()
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if len(db.Direct) != 0 {
+		t.Errorf("%d statements went through the DB itself, want 0: %v", len(db.Direct), db.Direct)
+	}
+	assertDeleteQueries(t, "in the transaction", db.InTx, []recordedQuery{{SQL: deleteUserSQL, Args: []any{id}}})
+	if len(db.InTx) == 1 {
+		assertDelDeadline(t, "the DELETE", db.InTx[0].Deadline, start, end)
+	}
+}
+
+// A hook that refuses stops the delete with its own error, untouched by the
+// store's mapping and still reachable with errors.As, and nothing is deleted.
+func TestArticleDelete_BeforeDeleteAborts(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	delInsertArticle(t, c, delArticleID, 1)
+
+	refusal := hooks.NewValidationError("archive it first", nil)
+	h := &deleteSpy{beforeErr: refusal}
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Delete(context.Background(), mustUUID(t, delArticleID), nil)
+	if got != nil {
+		t.Errorf("Delete returned the row %s alongside its error", asJSON(got))
+	}
+	var he *hooks.Error
+	if !errors.As(err, &he) || he != refusal {
+		t.Fatalf("Delete = %v, want an error that errors.As reaches the hook's *hooks.Error through", err)
+	}
+	if want := "article delete: validation_failed (422): archive it first"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	if errors.Is(err, ErrConflict) || errors.Is(err, ErrInvalidValue) || errors.Is(err, ErrNotFound) {
+		t.Errorf("the hook's own error was recoloured by the store: %v", err)
+	}
+	if want := []string{"BeforeDelete"}; !reflect.DeepEqual(h.calls, want) {
+		t.Errorf("hooks ran %v, want %v", h.calls, want)
+	}
+	if n := delCount(t, c, "articles", delArticleID); n != 1 {
+		t.Errorf("%d rows remain, want 1: a refused delete must leave the row", n)
+	}
+}
+
+// AfterDelete runs in the transaction: its failure takes the DELETE back, and
+// the committed hook, which is for what is durable, does not run.
+func TestArticleDelete_AfterDeleteFailureRollsBack(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	delInsertArticle(t, c, delArticleID, 1)
+
+	boom := errors.New("audit log is down")
+	h := &deleteSpy{afterErr: boom}
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Delete(context.Background(), mustUUID(t, delArticleID), nil)
+	if got != nil {
+		t.Errorf("Delete returned the row %s alongside its error", asJSON(got))
+	}
+	if !errors.Is(err, boom) {
+		t.Fatalf("Delete = %v, want an error wrapping the hook's", err)
+	}
+	if want := "article delete: audit log is down"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	if want := []string{"BeforeDelete", "AfterDelete"}; !reflect.DeepEqual(h.calls, want) {
+		t.Errorf("hooks ran %v, want %v", h.calls, want)
+	}
+	if n := delCount(t, c, "articles", delArticleID); n != 1 {
+		t.Errorf("%d rows remain, want 1: the DELETE must be rolled back with the hook's failure", n)
+	}
+}
+
+// A hook may run SQL of its own in the transaction. When that fails with a
+// SQLSTATE the store classifies, it is classified (here a foreign key
+// violation: conflict), and the whole transaction is rolled back.
+func TestArticleDelete_HookSQLErrorIsMapped(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	delInsertArticle(t, c, delArticleID, 1)
+
+	h := &deleteSQLHook{}
+	_, err := (&ArticleStore{DB: c, Hooks: h}).Delete(context.Background(), mustUUID(t, delArticleID), nil)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("Delete = %v, want ErrConflict from the hook's foreign key violation", err)
+	}
+	if n := delCount(t, c, "articles", delArticleID); n != 1 {
+		t.Errorf("%d rows remain, want 1", n)
+	}
+}
+
+// deleteSQLHook inserts an article whose author does not exist.
+type deleteSQLHook struct{ hooks.NoopArticleHooks }
+
+func (deleteSQLHook) BeforeDelete(ctx context.Context, tx pgx.Tx, _ pgtype.UUID) error {
+	_, err := tx.Exec(ctx, `INSERT INTO articles (id, title, status, views, featured, created_at, author_id, version)
+		VALUES ('dddddddd-dddd-4ddd-8ddd-dddddddddddd', 'Orphan', 'draft', 0, false, now(), $1, 1)`, delMissingID)
+	return err
+}
+
+// AfterDeleteCommitted is a notification after the fact: a panic in it is
+// logged and the delete, which is done, reports success. If it escaped, the
+// connection would be reset and a client would retry a delete that happened.
+func TestArticleDelete_CommittedHookPanicIsRecovered(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	delInsertArticle(t, c, delArticleID, 1)
+
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) == 0 && a.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return a
+		},
+	})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	h := &deleteSpy{committedPanic: "notifier exploded"}
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Delete(context.Background(), mustUUID(t, delArticleID), nil)
+	if err != nil {
+		t.Fatalf("Delete = %v, want success: the row is gone and the hook's panic is only logged", err)
+	}
+	if got == nil || got.Title != "Doomed" {
+		t.Errorf("Delete returned %s, want the deleted row", asJSON(got))
+	}
+	if n := delCount(t, c, "articles", delArticleID); n != 0 {
+		t.Errorf("%d rows remain, want 0", n)
+	}
+	const want = "level=ERROR msg=\"after delete committed hook panicked\" entity=article panic=\"notifier exploded\"\n"
+	if logs.String() != want {
+		t.Errorf("log output =\n%q\nwant\n%q", logs.String(), want)
+	}
+}
+
+// A store with no DB answers with an error, not a nil-pointer panic.
+func TestArticleDelete_NilDB(t *testing.T) {
+	_, err := (&ArticleStore{}).Delete(context.Background(), mustUUID(t, delArticleID), nil)
+	if err == nil {
+		t.Fatal("Delete on a store with no DB succeeded")
+	}
+	if want := "article store: nil DB"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	_, err = (*UserStore)(nil).Delete(context.Background(), mustUUID(t, delArticleID))
+	if err == nil {
+		t.Fatal("Delete on a nil store succeeded")
+	}
+	if want := "user store: nil DB"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+}
+
+// Two deletes of the same row at once: exactly one gets the row, the other
+// finds nothing. The statement is atomic, so there is no window in which both
+// win and no error but 404 for the loser.
+func TestArticleDelete_ConcurrentSameRow(t *testing.T) {
+	a, b := testConn(t), testConn(t)
+	resetTables(t, a)
+	delInsertArticle(t, a, delArticleID, 1)
+	id := mustUUID(t, delArticleID)
+
+	start := make(chan struct{})
+	errs := make([]error, 2)
+	rows := make([]*model.Article, 2)
+	var wg sync.WaitGroup
+	for i, conn := range []*pgx.Conn{a, b} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			rows[i], errs[i] = (&ArticleStore{DB: conn}).Delete(context.Background(), id, nil)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	wins, notFound := 0, 0
+	for i := range errs {
+		switch {
+		case errs[i] == nil && rows[i] != nil:
+			wins++
+		case errors.Is(errs[i], ErrNotFound) && rows[i] == nil:
+			notFound++
+		default:
+			t.Errorf("delete %d = (%v, %v), want the row or ErrNotFound", i, rows[i], errs[i])
+		}
+	}
+	if wins != 1 || notFound != 1 {
+		t.Errorf("%d deletes won and %d found nothing, want exactly 1 and 1", wins, notFound)
+	}
+}
