@@ -2,6 +2,7 @@ package gen
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -112,6 +113,26 @@ type storeCreateEntityData struct {
 
 	// Columns are the non-key columns, in declaration order.
 	Columns []storeCreateColumn
+
+	// Copies are the members of the model that the copy handed to
+	// AfterCreateCommitted must rebuild, in declaration order: each shares
+	// memory with the row Create returns unless it is copied.
+	Copies []storeCreateCopy
+}
+
+// storeCreateCopy is one member of the model whose copy is not made by the
+// assignment `committed := a`.
+type storeCreateCopy struct {
+	// GoName is the member of the model.
+	GoName string
+	// Pointer marks a nullable member: the model holds a pointer to it.
+	Pointer bool
+	// JSON marks a json member, a byte slice (json.RawMessage), pointed to or
+	// not.
+	JSON bool
+	// Numeric marks a decimal member, whose *big.Int is shared by a plain copy
+	// of the pgtype.Numeric, pointed to or not.
+	Numeric bool
 }
 
 // planStoreCreateEntity plans <entity>_create.go for an entity that declares
@@ -132,7 +153,19 @@ func planStoreCreateEntity(e *ir.Entity, modulePath string) ([]OutputFile, error
 	}
 
 	imports := []string{"context", "errors", "fmt", "log/slog", modelImportPath(modulePath)}
+	copies := committedCopies(e)
+	for _, c := range copies {
+		// The copy of a decimal names big.Int, the copy of a json member
+		// slices.Clone; an import nothing names is a compile error.
+		if c.Numeric {
+			imports = append(imports, "math/big")
+		}
+		if c.JSON {
+			imports = append(imports, "slices")
+		}
+	}
 	sort.Strings(imports)
+	imports = slices.Compact(imports)
 
 	data := storeCreateEntityData{
 		fileData:        fileData{Package: packageStore, Imports: imports, Entity: e},
@@ -144,6 +177,7 @@ func planStoreCreateEntity(e *ir.Entity, modulePath string) ([]OutputFile, error
 		ErrFormat:     goString(strings.ReplaceAll(e.Name, "%", "%%") + " create: %w"),
 		PanicMessage:  goString("after create committed hook panicked"),
 		EntityLiteral: goString(e.Name),
+		Copies:        copies,
 	}
 	data.StoreType, data.ScanFunc, _ = storeTypeIdents(e.GoName)
 
@@ -182,6 +216,30 @@ func planStoreCreateEntity(e *ir.Entity, modulePath string) ([]OutputFile, error
 		Template: "store/entity_create.go",
 		Data:     data,
 	}}, nil
+}
+
+// committedCopies lists, in declaration order, the members of e's model that
+// share memory with the row Create returns once `committed := a` has copied it.
+//
+// A nullable member is a pointer, and the copy points at what the original
+// does; a json member is a byte slice and a decimal a pgtype.Numeric whose
+// *big.Int is a pointer, nullable or not. Every other member is a value (a
+// string, a number, a bool, an enum, a time, a uuid array) that the assignment
+// already copies.
+func committedCopies(e *ir.Entity) []storeCreateCopy {
+	var out []storeCreateCopy
+	for _, f := range e.Fields {
+		c := storeCreateCopy{
+			GoName:  f.GoName,
+			Pointer: f.Nullable,
+			JSON:    f.Type == ir.FieldTypeJSON,
+			Numeric: f.Type == ir.FieldTypeDecimal,
+		}
+		if c.Pointer || c.JSON || c.Numeric {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // checkMintableKey reports an error unless e's primary key is a plain uuid

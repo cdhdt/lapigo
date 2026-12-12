@@ -17,9 +17,11 @@ import (
 // It runs, in this order, inside one transaction bounded by the store's
 // timeout: BeforeCreate, which may still change `in`; the INSERT; AfterCreate;
 // the commit. Only then does AfterCreateCommitted run, with the caller's own
-// context. A hook that fails, or a statement the database refuses, rolls the
-// whole transaction back and comes back wrapped, so errors.As reaches a
-// *hooks.Error and errors.Is reaches ErrConflict or ErrInvalidValue.
+// context and a deep copy of the row: nothing it writes, through a pointer
+// member included, reaches what Create returns. A hook that fails, or a
+// statement the database refuses, rolls the whole transaction back and comes
+// back wrapped, so errors.As reaches a *hooks.Error and errors.Is reaches
+// ErrConflict or ErrInvalidValue.
 //
 // The statement names the key, which Create mints, the version column when the
 // entity has one (it starts at 1), and every member of `in` that is present
@@ -106,7 +108,9 @@ func (s *UserStore) Create(ctx context.Context, in *model.UserCreateInput) (*mod
 	// The row is committed. The hook gets a copy, so that nothing it does
 	// reaches what the caller receives, and a panic in it is logged and
 	// swallowed: returning an error now would invite the caller to retry a
-	// create that happened.
+	// create that happened. The assignment copies every member that is a
+	// plain value; a member that is a pointer, or owns memory behind one, is
+	// rebuilt below, so the hook has none of the caller's memory to write to.
 	committed := a
 	func() {
 		defer func() {

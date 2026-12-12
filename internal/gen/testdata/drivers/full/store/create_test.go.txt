@@ -486,19 +486,97 @@ func TestArticleCreate_CommittedHookPanicIsRecovered(t *testing.T) {
 	}
 }
 
-// TestArticleCreate_CommittedHookCannotChangeTheResult: the hook is handed
-// the row, and a hook that edits it changes nothing the caller receives.
+// TestArticleCreate_CommittedHookCannotChangeTheResult: the hook is handed a
+// copy of the row, so nothing it does reaches what the caller receives. The
+// copy has to be deep: every nullable member of the model is a pointer, and a
+// json or decimal member owns memory behind that pointer (a byte slice, a
+// *big.Int). The hook here writes through every one of them, and through the
+// plain values too; what Create returns must still be what the database holds.
 func TestArticleCreate_CommittedHookCannotChangeTheResult(t *testing.T) {
+	requireNonUTCLocal(t)
 	c := testConn(t)
 	resetTables(t, c)
+	ctx := context.Background()
 
-	h := &createHooks{committed: func(_ context.Context, a *model.Article) { a.Title = "tampered" }}
-	got, err := (&ArticleStore{DB: c, Hooks: h}).Create(context.Background(), createMinimalArticle())
+	if _, err := c.Exec(ctx, `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, createAuthorID); err != nil {
+		t.Fatalf("inserting the author: %v", err)
+	}
+
+	var in model.ArticleCreateInput
+	in.Title.Set("Full")
+	in.Body.Set("original")
+	in.Summary.Set("Short")
+	in.Status.Set(model.ArticleStatusPublished)
+	in.Slug.Set("full-slug")
+	in.Views.Set(7)
+	in.Rank.Set(9000000000)
+	in.Score.Set(2.5)
+	in.Price.Set(pgtype.Numeric{Int: big.NewInt(1999), Exp: -2, Valid: true})
+	in.Featured.Set(true)
+	in.Lang.Set("fr")
+	in.Visibility.Set(model.ArticleVisibilityPrivate)
+	in.CreatedAt.Set(time.Date(2026, 9, 11, 12, 34, 56, 789012000, time.UTC))
+	in.DueOn.Set(time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC))
+	in.Metadata.Set(json.RawMessage(`{"k":[1,2]}`))
+	in.AuthorID.Set(mustUUID(t, createAuthorID))
+
+	var seen string
+	h := &createHooks{committed: func(_ context.Context, a *model.Article) {
+		// The hook is given the row: what it reads is what was stored.
+		seen = asJSON(a)
+
+		a.Title = "tampered"
+		a.Status = model.ArticleStatusDraft
+		a.Views = 0
+		a.Version = 99
+		*a.Body = "tampered"
+		*a.Summary = "tampered"
+		*a.Slug = "tampered"
+		*a.Rank = 1
+		*a.Score = 1
+		a.Price.Int.SetInt64(1)
+		a.Price.Exp = 7
+		*a.DueOn = time.Time{}
+		(*a.Metadata)[2] = 'X'
+		a.AuthorID.Bytes[0] ^= 0xff
+	}}
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Create(ctx, &in)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	if got.Title != "Hello" {
-		t.Errorf("Title = %q, want %q", got.Title, "Hello")
+
+	want := &model.Article{
+		ID:         got.ID,
+		Title:      "Full",
+		Body:       ptr("original"),
+		Summary:    ptr("Short"),
+		Status:     model.ArticleStatusPublished,
+		Slug:       ptr("full-slug"),
+		Views:      7,
+		Rank:       ptr(int64(9000000000)),
+		Score:      ptr(2.5),
+		Price:      &pgtype.Numeric{Int: big.NewInt(1999), Exp: -2, Valid: true},
+		Featured:   true,
+		Lang:       "fr",
+		Visibility: model.ArticleVisibilityPrivate,
+		CreatedAt:  time.Date(2026, 9, 11, 12, 34, 56, 789012000, time.UTC),
+		DueOn:      ptr(time.Date(2026, 1, 3, 0, 0, 0, 0, time.UTC)),
+		Metadata:   ptr(json.RawMessage(`{"k": [1, 2]}`)),
+		AuthorID:   ptr(mustUUID(t, createAuthorID)),
+		Version:    1,
+	}
+	if seen != asJSON(want) {
+		t.Errorf("the hook was given\n%s\nwant\n%s", seen, asJSON(want))
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("Create returned\n%s\nwant\n%s", asJSON(got), asJSON(want))
+	}
+	stored, err := (&ArticleStore{DB: c}).Get(ctx, got.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if !reflect.DeepEqual(stored, want) {
+		t.Errorf("the database holds\n%s\nwant\n%s", asJSON(stored), asJSON(want))
 	}
 }
 

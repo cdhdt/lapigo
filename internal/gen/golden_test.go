@@ -62,6 +62,11 @@ var goldenCases = []string{
 	// time column -- timestamp and date, nullable and not -- that the row
 	// scanner converts to UTC. See the fixture's own header.
 	"store_times",
+
+	// store_copies is the committed hook's copy corpus: a required json and a
+	// required decimal member, which the model holds by value and which still
+	// share memory, and an optional enum. See the fixture's own header.
+	"store_copies",
 }
 
 // TestGolden_NoOrphanFixtures fails on a testdata/*.yaml that no case runs.

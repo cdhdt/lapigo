@@ -17,14 +17,20 @@ import (
 //     panicked) and the model's two types. It names neither pgx nor pgtype nor
 //     hooks: what it takes from them (the transaction, the minted uuid, the
 //     hook interface) is inferred, never spelled, and an import that nothing
-//     names is a compile error.
+//     names is a compile error. The copy the committed hook is given adds
+//     math/big when the entity has a decimal member and slices when it has a
+//     json one.
 func wantCreateImports(path, modulePath string) []string {
 	switch {
 	case strings.HasSuffix(path, "/store/uuid.go"):
 		return []string{"crypto/rand", "fmt", "github.com/jackc/pgx/v5/pgtype"}
-	case strings.HasSuffix(path, "_create.go"):
+	case strings.HasSuffix(path, "/store/article_create.go"):
 		// In byte order, which is the order the plan carries: the module's
-		// path sorts between "errors" and "fmt".
+		// path sorts between "errors" and "fmt". article has a decimal and a
+		// json member, so the copy the committed hook is given names math/big
+		// and slices.
+		return []string{"context", "errors", modulePath + "/internal/gen/model", "fmt", "log/slog", "math/big", "slices"}
+	case strings.HasSuffix(path, "_create.go"):
 		return []string{"context", "errors", modulePath + "/internal/gen/model", "fmt", "log/slog"}
 	}
 	return nil
@@ -108,7 +114,7 @@ func TestStoreCreateData_Article(t *testing.T) {
 	want := storeCreateEntityData{
 		fileData: fileData{
 			Package: "store",
-			Imports: []string{"context", "errors", testModulePath + "/internal/gen/model", "fmt", "log/slog"},
+			Imports: []string{"context", "errors", testModulePath + "/internal/gen/model", "fmt", "log/slog", "math/big", "slices"},
 			Entity:  s.Lookup("article"),
 		},
 		GoName:          "Article",
@@ -140,6 +146,19 @@ func TestStoreCreateData_Article(t *testing.T) {
 			col("Metadata", "metadata"),
 			col("AuthorID", "author_id"),
 			col("Version", "version", "version"),
+		},
+		// Every nullable member is a pointer the committed hook's copy must
+		// not share; the decimal and the json own memory behind it.
+		Copies: []storeCreateCopy{
+			{GoName: "Body", Pointer: true},
+			{GoName: "Summary", Pointer: true},
+			{GoName: "Slug", Pointer: true},
+			{GoName: "Rank", Pointer: true},
+			{GoName: "Score", Pointer: true},
+			{GoName: "Price", Pointer: true, Numeric: true},
+			{GoName: "DueOn", Pointer: true},
+			{GoName: "Metadata", Pointer: true, JSON: true},
+			{GoName: "AuthorID", Pointer: true},
 		},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -247,5 +266,70 @@ func TestPlanStoreCreate_RefusesAKeyItCannotMint(t *testing.T) {
 	// The key it can mint is not refused.
 	if _, err := planStoreCreateEntity(thing(key(ir.FieldTypeUUID)), testModulePath); err != nil {
 		t.Errorf("a plain uuid key was refused: %v", err)
+	}
+}
+
+// TestStoreCreateData_CopiesNameEveryMemberThatSharesMemory pins which members
+// of the model the copy handed to AfterCreateCommitted has to rebuild, and how:
+// a nullable member of any type is a pointer; a json member, nullable or not,
+// is a byte slice; a decimal member, nullable or not, carries a *big.Int. A
+// plain value (a string, a number, a bool, an enum, a time, a uuid) that is not
+// nullable is copied by the assignment and appears nowhere. The imports follow:
+// math/big for a decimal, slices for a json member, and neither otherwise.
+func TestStoreCreateData_CopiesNameEveryMemberThatSharesMemory(t *testing.T) {
+	s := loadSchemaFromYAML(t, `
+entities:
+  thing:
+    fields:
+      id:         { type: uuid, pk: true }
+      label:      { type: string, required: true }
+      label_opt:  { type: string }
+      count:      { type: int, required: true }
+      count_opt:  { type: bigint }
+      ratio_opt:  { type: float }
+      flag_opt:   { type: bool }
+      kind:       { type: enum, values: [a, b], required: true }
+      kind_opt:   { type: enum, values: [a, b] }
+      at:         { type: timestamp, required: true }
+      on_opt:     { type: date }
+      raw:        { type: json, required: true }
+      raw_opt:    { type: json }
+      amount:     { type: decimal, required: true }
+      amount_opt: { type: decimal }
+      ref:        { type: uuid, required: true }
+      ref_opt:    { type: uuid }
+    endpoints: [create]
+`)
+	got := createDataOf(t, s, "thing")
+
+	want := []storeCreateCopy{
+		{GoName: "LabelOpt", Pointer: true},
+		{GoName: "CountOpt", Pointer: true},
+		{GoName: "RatioOpt", Pointer: true},
+		{GoName: "FlagOpt", Pointer: true},
+		{GoName: "KindOpt", Pointer: true},
+		{GoName: "OnOpt", Pointer: true},
+		{GoName: "Raw", JSON: true},
+		{GoName: "RawOpt", Pointer: true, JSON: true},
+		{GoName: "Amount", Numeric: true},
+		{GoName: "AmountOpt", Pointer: true, Numeric: true},
+		{GoName: "RefOpt", Pointer: true},
+	}
+	if !reflect.DeepEqual(got.Copies, want) {
+		t.Errorf("thing's copies =\n%#v\nwant\n%#v", got.Copies, want)
+	}
+	wantImports := []string{"context", "errors", testModulePath + "/internal/gen/model", "fmt", "log/slog", "math/big", "slices"}
+	if !reflect.DeepEqual(got.Imports, wantImports) {
+		t.Errorf("thing's imports = %v, want %v", got.Imports, wantImports)
+	}
+
+	// An entity with no decimal and no json names neither package.
+	plain := createDataOf(t, loadFixture(t, "full"), "user")
+	if plain.Copies != nil {
+		t.Errorf("user's copies = %#v, want none: it has no nullable member", plain.Copies)
+	}
+	wantPlain := []string{"context", "errors", testModulePath + "/internal/gen/model", "fmt", "log/slog"}
+	if !reflect.DeepEqual(plain.Imports, wantPlain) {
+		t.Errorf("user's imports = %v, want %v", plain.Imports, wantPlain)
 	}
 }

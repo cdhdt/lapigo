@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
+	"slices"
 
 	"example.com/lapigotest/internal/gen/model"
 )
@@ -17,9 +19,11 @@ import (
 // It runs, in this order, inside one transaction bounded by the store's
 // timeout: BeforeCreate, which may still change `in`; the INSERT; AfterCreate;
 // the commit. Only then does AfterCreateCommitted run, with the caller's own
-// context. A hook that fails, or a statement the database refuses, rolls the
-// whole transaction back and comes back wrapped, so errors.As reaches a
-// *hooks.Error and errors.Is reaches ErrConflict or ErrInvalidValue.
+// context and a deep copy of the row: nothing it writes, through a pointer
+// member included, reaches what Create returns. A hook that fails, or a
+// statement the database refuses, rolls the whole transaction back and comes
+// back wrapped, so errors.As reaches a *hooks.Error and errors.Is reaches
+// ErrConflict or ErrInvalidValue.
 //
 // The statement names the key, which Create mints, the version column when the
 // entity has one (it starts at 1), and every member of `in` that is present
@@ -262,8 +266,50 @@ func (s *ArticleStore) Create(ctx context.Context, in *model.ArticleCreateInput)
 	// The row is committed. The hook gets a copy, so that nothing it does
 	// reaches what the caller receives, and a panic in it is logged and
 	// swallowed: returning an error now would invite the caller to retry a
-	// create that happened.
+	// create that happened. The assignment copies every member that is a
+	// plain value; a member that is a pointer, or owns memory behind one, is
+	// rebuilt below, so the hook has none of the caller's memory to write to.
 	committed := a
+	if a.Body != nil {
+		v := *a.Body
+		committed.Body = &v
+	}
+	if a.Summary != nil {
+		v := *a.Summary
+		committed.Summary = &v
+	}
+	if a.Slug != nil {
+		v := *a.Slug
+		committed.Slug = &v
+	}
+	if a.Rank != nil {
+		v := *a.Rank
+		committed.Rank = &v
+	}
+	if a.Score != nil {
+		v := *a.Score
+		committed.Score = &v
+	}
+	if a.Price != nil {
+		v := *a.Price
+		if v.Int != nil {
+			v.Int = new(big.Int).Set(v.Int)
+		}
+		committed.Price = &v
+	}
+	if a.DueOn != nil {
+		v := *a.DueOn
+		committed.DueOn = &v
+	}
+	if a.Metadata != nil {
+		v := *a.Metadata
+		v = slices.Clone(v)
+		committed.Metadata = &v
+	}
+	if a.AuthorID != nil {
+		v := *a.AuthorID
+		committed.AuthorID = &v
+	}
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
