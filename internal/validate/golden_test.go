@@ -106,6 +106,13 @@ var goldenCases = []string{
 	// pk_json_create pins that the rule is independent of the uuid rule:
 	// `create` carries no key in its path, so a json key with `create` alone
 	// gets the uuid diagnostic and nothing from this rule.
+	// pk_json_create_get is the other direction of that independence: a json
+	// key with `create` AND `get` breaks both rules and holds both
+	// diagnostics, at the same span. pk_json_list_get and
+	// pk_json_list_get_default_sort pin that `list` does not switch the path
+	// rule off, which is the commonest case (an entity declares `list` and
+	// `get` together): with an explicit `sort:` the .diag is the path rule's
+	// alone, without it the sort rule's and the path rule's.
 	// pk_json_no_endpoint_ok and pk_json_list_explicit_sort_ok in
 	// successFixtures keep the rule from firing on an entity that declares
 	// none of the three.
@@ -117,6 +124,9 @@ var goldenCases = []string{
 	"pk_json_belongs_to_get",
 	"pk_json_belongs_to_chain_get_update",
 	"pk_json_create",
+	"pk_json_create_get",
+	"pk_json_list_get",
+	"pk_json_list_get_default_sort",
 
 	// Issue #85: when `sort:` is omitted the parser synthesizes `[-<pk>]`
 	// (spec §3.3), so a primary key whose type may not be a sort key is

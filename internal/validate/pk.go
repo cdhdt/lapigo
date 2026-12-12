@@ -84,7 +84,9 @@ func validateCreateKey(e *ir.Entity, file string, diags *diag.Diagnostics) {
 // only when `sort:` is omitted, because the parser then synthesizes `[-<pk>]`
 // (spec §3.3, §3.4). With an explicit `sort:` that ends in another unique
 // field, a json key with `list` alone is valid (pk_json_list_explicit_sort_ok).
-// The three rules are independent, and each is reported when it applies.
+// The three rules are independent, and each is reported when it applies:
+// pk_json_list_get, pk_json_list_get_default_sort and pk_json_create_get pin
+// that neither `list` nor `create` switches this one off.
 //
 // A belongsTo primary key has no type of its own (internal/parse resolves it
 // from the target's, so its Type is json when the root key is), so the
