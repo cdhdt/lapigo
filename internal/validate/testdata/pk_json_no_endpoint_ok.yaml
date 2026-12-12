@@ -1,0 +1,5 @@
+entities:
+  blob:
+    fields:
+      id: { type: json, pk: true }
+    endpoints: []
