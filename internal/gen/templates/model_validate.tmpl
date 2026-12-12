@@ -28,8 +28,9 @@ template can render from.
 {{template "header" .}}
 // ValidationError is returned by a generated Validate method when it rejects
 // a request: a missing mandatory member, a string over its declared max
-// length, a value outside a declared enum, or an explicit null against a
-// member whose column does not accept one (spec §6.5, §3.1, §6.6). Fields is
+// length, a value outside a declared enum, an explicit null against a
+// member whose column does not accept one, or a NUL character in a string,
+// text or json member (spec §6.5, §3.1, §6.6). Fields is
 // keyed by wire name -- Field.Column, the same vocabulary used everywhere
 // else a field is named on the wire (spec §6.9.2) -- and its values are
 // short, client-facing reasons such as "required" or "must be one of: draft,
@@ -64,12 +65,12 @@ line first in every generated block.
 {{- if .Mandatory}}
 	if {{if .IsCreate}}!in.{{.GoName}}.Present() || in.{{.GoName}}.IsNull(){{else}}in.{{.GoName}}.IsNull(){{end}} {
 		fields["{{.Column}}"] = "required"
-	}{{if or .HasMax .IsEnum}} else if v, ok := in.{{.GoName}}.Get(); ok {{"{"}}{{template "model/validate_value_check" .}}
+	}{{if or .CheckNUL .CheckJSONNUL .IsEnum}} else if v, ok := in.{{.GoName}}.Get(); ok {{"{"}}{{template "model/validate_value_check" .}}
 	}{{end}}
 {{- else if .NullCheck}}
 	if in.{{.GoName}}.IsNull() {
 		fields["{{.Column}}"] = "must not be null"
-	}{{if or .HasMax .IsEnum}} else if v, ok := in.{{.GoName}}.Get(); ok {{"{"}}{{template "model/validate_value_check" .}}
+	}{{if or .CheckNUL .CheckJSONNUL .IsEnum}} else if v, ok := in.{{.GoName}}.Get(); ok {{"{"}}{{template "model/validate_value_check" .}}
 	}{{end}}
 {{- else}}
 	if v, ok := in.{{.GoName}}.Get(); ok {{"{"}}{{template "model/validate_value_check" .}}
@@ -78,9 +79,20 @@ line first in every generated block.
 {{- end -}}
 
 {{- define "model/validate_value_check" -}}
-{{- if .HasMax}}
-		if utf8.RuneCountInString(v) > {{.Max}} {
+{{- if .CheckNUL}}
+		if strings.Contains(v, "\x00") {
+			fields["{{.Column}}"] = {{goString .NULMessage}}
+		}{{if .HasMax}} else if utf8.RuneCountInString(v) > {{.Max}} {
 			fields["{{.Column}}"] = {{goString .MaxMessage}}
+		}{{end}}
+{{- end}}
+{{- if .CheckJSONNUL}}
+		dec := json.NewDecoder(bytes.NewReader(v))
+		for tok, err := dec.Token(); err == nil; tok, err = dec.Token() {
+			if s, isString := tok.(string); isString && strings.Contains(s, "\x00") {
+				fields["{{.Column}}"] = {{goString .NULMessage}}
+				break
+			}
 		}
 {{- end}}
 {{- if .IsEnum}}

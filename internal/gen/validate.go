@@ -24,13 +24,19 @@ import (
 // computed here at generation time from the schema's own Max and
 // EnumValues -- never built with fmt.Sprintf in the generated code.
 //
-// The one thing a check needs beyond what CreateInput/UpdateInput already
-// import is unicode/utf8, for the length test: `max:` is a character limit
-// (varchar(n), internal/ddl; Postgres counts characters, not bytes), so the
-// generated code must count runes, and len(v) would refuse a string the
-// database accepts. That import is conditional, and usesRuneCount below is
-// where the condition lives, so plan.go's authoritative import set (spec
-// §5.2, §13) and the template cannot disagree about it.
+// What a check needs beyond what CreateInput/UpdateInput already import is
+// three standard-library packages, each conditional:
+//
+//   - unicode/utf8, for the length test: `max:` is a character limit
+//     (varchar(n), internal/ddl; Postgres counts characters, not bytes), so
+//     the generated code must count runes, and len(v) would refuse a string
+//     the database accepts;
+//   - strings, for the NUL search of a string, text or json member;
+//   - bytes, for the reader a json member's decoder walks.
+//
+// usesRuneCount, usesStrings and usesBytes below are where the three
+// conditions live, so plan.go's authoritative import set (spec §5.2, §13) and
+// the template cannot disagree about them.
 type validateMember struct {
 	GoName string // input struct member name, e.g. "Title"
 	Column string // wire name; the map key a failure is filed under (spec §6.9.2)
@@ -83,6 +89,27 @@ type validateMember struct {
 	EnumGoType  string
 	EnumValues  []ir.EnumValue
 	EnumMessage string
+
+	// CheckNUL, CheckJSONNUL and NULMessage carry issue #67's check: a NUL
+	// byte is refused by Postgres in every text-carrying column (SQLSTATE
+	// 22021, invalid byte sequence for encoding "UTF8": 0x00) and a \u0000
+	// escape is refused by jsonb in any string or key of a document
+	// (22P05), and neither SQLSTATE is mapped by spec §6.7, so a value the
+	// database is certain to reject must be a 422 here instead of a 500
+	// there -- the same reasoning as enum membership above.
+	//
+	// CheckNUL is a string or text member: the value is searched for a NUL
+	// byte. CheckJSONNUL is a json member: the document's tokens are walked
+	// and each decoded string (keys included) is searched, which is what
+	// tells a real \u0000 escape from the five characters of "\\u0000" (an
+	// escaped backslash followed by u0000), a difference no search of the raw
+	// text could make without re-implementing the JSON string grammar. The
+	// two are mutually exclusive, and an enum member has neither: its
+	// values exclude control characters at parse time (spec §13,
+	// 2026-08-22), so the membership switch already refuses a NUL.
+	CheckNUL     bool
+	CheckJSONNUL bool
+	NULMessage   string
 }
 
 // createValidateMembers returns e's CreateInput members that Validate must
@@ -108,7 +135,7 @@ func updateValidateMembers(e *ir.Entity) []validateMember {
 // struct").
 //
 // A field that survives that filter but has nothing at all for Validate to
-// say -- optional, nullable, not a string with `max:`, not an enum -- is
+// say -- optional, nullable, and not a string, text, json or enum -- is
 // still dropped: the returned slice, and therefore the generated method,
 // carries no dead branch for a member that can never fail.
 func validateMembersFor(e *ir.Entity, presenceOf func(*ir.Field) ir.FieldPresence, isCreate bool) []validateMember {
@@ -131,6 +158,14 @@ func validateMembersFor(e *ir.Entity, presenceOf func(*ir.Field) ir.FieldPresenc
 			m.Max = *f.Max
 			m.MaxMessage = fmt.Sprintf("must be at most %d characters", *f.Max)
 		}
+		switch f.Type {
+		case ir.FieldTypeString, ir.FieldTypeText:
+			m.CheckNUL = true
+			m.NULMessage = nulMessage
+		case ir.FieldTypeJSON:
+			m.CheckJSONNUL = true
+			m.NULMessage = nulMessage
+		}
 		if f.Type == ir.FieldTypeEnum {
 			m.IsEnum = true
 			m.EnumGoType = f.EnumGoType
@@ -138,7 +173,7 @@ func validateMembersFor(e *ir.Entity, presenceOf func(*ir.Field) ir.FieldPresenc
 			m.EnumMessage = "must be one of: " + enumValueList(f.EnumValues)
 		}
 
-		if !m.Mandatory && !m.NullCheck && !m.HasMax && !m.IsEnum {
+		if !m.Mandatory && !m.NullCheck && !m.HasMax && !m.IsEnum && !m.CheckNUL && !m.CheckJSONNUL {
 			continue
 		}
 		out = append(out, m)
@@ -158,13 +193,18 @@ func enumValueList(values []ir.EnumValue) string {
 	return strings.Join(names, ", ")
 }
 
-// usesRuneCount reports whether e's generated model file contains a length
-// check, and therefore references utf8.RuneCountInString: some member of an
-// input type e actually has (HasCreate/HasUpdate) is a string with a `max:`
-// that Validate checks. It asks the same two functions the template does, so
-// the import set that plan.go computes from it cannot say something the
-// rendered file does not.
-func usesRuneCount(e *ir.Entity) bool {
+// nulMessage is what a client is told when a string, text or json member
+// carries a NUL. One sentence for all three: a json member's NUL arrives as
+// the escape \u0000 inside a string or a key, and the client's remedy is the
+// same.
+const nulMessage = "must not contain a NUL character"
+
+// validatedMembers returns every member of every input type e actually has
+// (HasCreate/HasUpdate) that Validate checks, create's first. It is what the
+// import predicates below ask, and it asks the same two functions the
+// template does, so the import set that plan.go computes from them cannot say
+// something the rendered file does not.
+func validatedMembers(e *ir.Entity) []validateMember {
 	var members []validateMember
 	if e.HasCreate() {
 		members = append(members, createValidateMembers(e)...)
@@ -172,8 +212,38 @@ func usesRuneCount(e *ir.Entity) bool {
 	if e.HasUpdate() {
 		members = append(members, updateValidateMembers(e)...)
 	}
-	for _, m := range members {
+	return members
+}
+
+// usesRuneCount reports whether e's generated model file contains a length
+// check, and therefore references utf8.RuneCountInString: some member of an
+// input type e actually has is a string with a `max:` that Validate checks.
+func usesRuneCount(e *ir.Entity) bool {
+	for _, m := range validatedMembers(e) {
 		if m.HasMax {
+			return true
+		}
+	}
+	return false
+}
+
+// usesStrings reports whether e's generated model file contains a NUL search,
+// and therefore references strings.Contains: some validated member is a
+// string, text or json.
+func usesStrings(e *ir.Entity) bool {
+	for _, m := range validatedMembers(e) {
+		if m.CheckNUL || m.CheckJSONNUL {
+			return true
+		}
+	}
+	return false
+}
+
+// usesBytes reports whether e's generated model file walks a json document,
+// and therefore references bytes.NewReader: some validated member is a json.
+func usesBytes(e *ir.Entity) bool {
+	for _, m := range validatedMembers(e) {
+		if m.CheckJSONNUL {
 			return true
 		}
 	}

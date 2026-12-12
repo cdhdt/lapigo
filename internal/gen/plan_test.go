@@ -44,13 +44,13 @@ func TestPlan_Full(t *testing.T) {
 		{
 			Path:     "internal/gen/model/article.go",
 			Package:  "model",
-			Imports:  []string{"encoding/json", "github.com/jackc/pgx/v5/pgtype", "time", "unicode/utf8"},
+			Imports:  []string{"bytes", "encoding/json", "github.com/jackc/pgx/v5/pgtype", "strings", "time", "unicode/utf8"},
 			Template: "model/entity.go",
 		},
 		{
 			Path:     "internal/gen/model/user.go",
 			Package:  "model",
-			Imports:  []string{"github.com/jackc/pgx/v5/pgtype"},
+			Imports:  []string{"github.com/jackc/pgx/v5/pgtype", "strings"},
 			Template: "model/entity.go",
 		},
 		{
@@ -286,7 +286,9 @@ func TestModelImports_UnknownFieldTypeNamesTheField(t *testing.T) {
 // create/update validates; a max that no validated member carries (the field
 // is readonly, so its member is hidden and never checked); a max on an entity
 // that has neither create nor update, so there is no Validate at all; and no
-// max anywhere.
+// max anywhere. Since issue #67 every validated string also imports strings
+// (its NUL check), so the expected sets say so; the "strings" and "bytes"
+// conditions have a test of their own, TestModelImports_NULCheckImports.
 func TestModelImports_UTF8OnlyWhenAMaxIsChecked(t *testing.T) {
 	max := 5
 	str := func(name, goName string, mod func(*ir.Field)) *ir.Field {
@@ -307,13 +309,13 @@ func TestModelImports_UTF8OnlyWhenAMaxIsChecked(t *testing.T) {
 			name: "a max on a validated member of create",
 			e: &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, str("title", "Title", nil)},
 				Endpoints: []ir.Endpoint{{Kind: ir.EndpointCreate}}},
-			want: []string{"github.com/jackc/pgx/v5/pgtype", "unicode/utf8"},
+			want: []string{"github.com/jackc/pgx/v5/pgtype", "strings", "unicode/utf8"},
 		},
 		{
 			name: "a max on a validated member of update only",
 			e: &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, str("title", "Title", nil)},
 				Endpoints: []ir.Endpoint{{Kind: ir.EndpointUpdate}}},
-			want: []string{"github.com/jackc/pgx/v5/pgtype", "unicode/utf8"},
+			want: []string{"github.com/jackc/pgx/v5/pgtype", "strings", "unicode/utf8"},
 		},
 		{
 			name: "a max on a readonly member, whose input member is hidden and never validated",
@@ -328,11 +330,89 @@ func TestModelImports_UTF8OnlyWhenAMaxIsChecked(t *testing.T) {
 			want: []string{"github.com/jackc/pgx/v5/pgtype"},
 		},
 		{
-			name: "no max anywhere",
+			name: "no max anywhere: the string is still checked for a NUL (strings), but never measured (no utf8)",
 			e: &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, str("title", "Title", func(f *ir.Field) { f.Max = nil })},
 				Endpoints: []ir.Endpoint{{Kind: ir.EndpointCreate}, {Kind: ir.EndpointUpdate}}},
-			want: []string{"github.com/jackc/pgx/v5/pgtype"},
+			want: []string{"github.com/jackc/pgx/v5/pgtype", "strings"},
 		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := modelImports(c.e)
+			if err != nil {
+				t.Fatalf("modelImports: %v", err)
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Errorf("modelImports = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// TestModelImports_NULCheckImports pins the two imports issue #67's NUL check
+// adds to the model package, each exactly when the rendered file uses it:
+//
+//   - strings, for strings.Contains on a string or text member, and for the
+//     same call on the tokens of a json member;
+//   - bytes, for bytes.NewReader feeding the json.Decoder that walks a json
+//     member's tokens -- and only for that.
+//
+// The set is authoritative (spec §5.2, §13: goimports runs in FormatOnly), so
+// a surplus entry is "imported and not used" and a missing one is
+// "undefined: strings": a generated file that does not compile. The cases
+// are the ways the answer differs, in both directions: a type that is never
+// NUL-checked (int, enum, uuid) must add nothing; a member that is hidden
+// (readonly) or on an entity with no create or update is never validated and
+// must add nothing; and a json member adds both, on top of the encoding/json
+// its own Go type already needs.
+func TestModelImports_NULCheckImports(t *testing.T) {
+	id := &ir.Field{Name: at("id"), GoName: "ID", Column: "id", Type: ir.FieldTypeUUID, PK: true}
+	field := func(typ ir.FieldType, mod func(*ir.Field)) *ir.Field {
+		f := &ir.Field{Name: at("x"), GoName: "X", Column: "x", Type: typ}
+		if typ == ir.FieldTypeEnum {
+			f.EnumGoType = "WX"
+			f.EnumValues = []ir.EnumValue{{Name: at("a"), GoName: "A"}}
+		}
+		if mod != nil {
+			mod(f)
+		}
+		return f
+	}
+	readonly := func(f *ir.Field) { f.ReadOnly = true }
+	entity := func(f *ir.Field, kinds ...ir.EndpointKind) *ir.Entity {
+		e := &ir.Entity{Name: "w", GoName: "W", Fields: []*ir.Field{id, f}}
+		for _, k := range kinds {
+			e.Endpoints = append(e.Endpoints, ir.Endpoint{Kind: k})
+		}
+		return e
+	}
+	const pgtype = "github.com/jackc/pgx/v5/pgtype"
+
+	cases := []struct {
+		name string
+		e    *ir.Entity
+		want []string
+	}{
+		{"a string on create", entity(field(ir.FieldTypeString, nil), ir.EndpointCreate),
+			[]string{pgtype, "strings"}},
+		{"a text on update only", entity(field(ir.FieldTypeText, nil), ir.EndpointUpdate),
+			[]string{pgtype, "strings"}},
+		{"a readonly text, whose member is never validated", entity(field(ir.FieldTypeText, readonly), ir.EndpointCreate, ir.EndpointUpdate),
+			[]string{pgtype}},
+		{"a text on an entity with neither create nor update", entity(field(ir.FieldTypeText, nil), ir.EndpointList, ir.EndpointGet),
+			[]string{pgtype}},
+		{"an int, which has no NUL to carry", entity(field(ir.FieldTypeInt, nil), ir.EndpointCreate, ir.EndpointUpdate),
+			[]string{pgtype}},
+		{"an enum, whose values exclude a NUL at parse time", entity(field(ir.FieldTypeEnum, nil), ir.EndpointCreate, ir.EndpointUpdate),
+			[]string{pgtype}},
+		{"a json on create", entity(field(ir.FieldTypeJSON, nil), ir.EndpointCreate),
+			[]string{"bytes", "encoding/json", pgtype, "strings"}},
+		{"a json on update only", entity(field(ir.FieldTypeJSON, nil), ir.EndpointUpdate),
+			[]string{"bytes", "encoding/json", pgtype, "strings"}},
+		{"a readonly json: its type needs encoding/json, its validation needs nothing", entity(field(ir.FieldTypeJSON, readonly), ir.EndpointCreate, ir.EndpointUpdate),
+			[]string{"encoding/json", pgtype}},
+		{"a json on an entity with neither create nor update", entity(field(ir.FieldTypeJSON, nil), ir.EndpointList),
+			[]string{"encoding/json", pgtype}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
