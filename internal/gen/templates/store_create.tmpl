@@ -1,12 +1,164 @@
 {{- /*
-The create concern's stubs (step 7 plan, task 0): uuid.go and the per-entity
-<entity>_create.go render the header and the package clause and nothing else.
-Task 5 gives them their bodies.
+The create concern's templates (step 7 plan, task 5): uuid.go and the
+per-entity <entity>_create.go.
+
+Nearly logic-free, per spec §5.1: every statement fragment, every message and
+every column's treatment arrives already decided in storeCreateEntityData
+(store_create.go). The only control flow is iteration over the columns, which
+the IR orders -- never a map (spec §5.3) -- and the {{if}}s that pick one of
+the three ways a column's value is produced.
+
+The statement is assembled by sqlBuilder from literal fragments in two passes
+over the same columns, in the same order and under the same conditions: the
+column list first, the values second. A column is in the list exactly when its
+value is bound, because both passes ask the member the same question.
 */ -}}
 {{- define "store/uuid.go" -}}
 {{template "header" .}}
+
+// newUUID returns a random (version 4) uuid. It is how the store gives a row
+// its key, and a `default: uuid` field its value, when nothing supplies one
+// (spec §3.2): the database is handed a key and never invents one.
+//
+// The bytes come from crypto/rand; an error from it is returned, wrapped, and
+// ends the create that asked.
+func newUUID() (pgtype.UUID, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return pgtype.UUID{}, fmt.Errorf("uuid: %w", err)
+	}
+	b[6] = b[6]&0x0f | 0x40 // version 4
+	b[8] = b[8]&0x3f | 0x80 // variant 10
+	return pgtype.UUID{Bytes: b, Valid: true}, nil
+}
 {{- end -}}
 
 {{- define "store/entity_create.go" -}}
 {{template "header" .}}
+
+// Create inserts the row `in` describes and returns it as the database stored
+// it (spec §6.5, §6.6).
+//
+// It runs, in this order, inside one transaction bounded by the store's
+// timeout: BeforeCreate, which may still change `in`; the INSERT; AfterCreate;
+// the commit. Only then does AfterCreateCommitted run, with the caller's own
+// context. A hook that fails, or a statement the database refuses, rolls the
+// whole transaction back and comes back wrapped, so errors.As reaches a
+// *hooks.Error and errors.Is reaches ErrConflict or ErrInvalidValue.
+//
+// The statement names the key, which Create mints, the version column when the
+// entity has one (it starts at 1), and every member of `in` that is present
+// once BeforeCreate has run: a member that is absent is left out, so the
+// column's own default applies. A member set to null writes NULL; for a
+// json member that is the SQL NULL, never the JSON value null. Create does not
+// call Validate: a handler does, before the transaction is opened.
+//
+// What it returns is what RETURNING gave back, never `in`: the database
+// truncates a time to the microsecond and fills the defaults in.
+func (s *{{.StoreType}}) Create(ctx context.Context, in *model.{{.GoName}}CreateInput) (*model.{{.GoName}}, error) {
+	db, err := s.conn()
+	if err != nil {
+		return nil, err
+	}
+	if in == nil {
+		return nil, errors.New({{.NilInputMessage}})
+	}
+	// AfterCreateCommitted is not part of the request: it gets the caller's
+	// context, not the one the timeout below bounds.
+	callerCtx := ctx
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+	// A no-op once the transaction is committed. If ctx has expired, the
+	// driver closes the connection instead of rolling back, which a pool
+	// replaces.
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	hk := s.hooksOrNoop()
+	if err := hk.BeforeCreate(ctx, tx, in); err != nil {
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+
+	// The columns are chosen after BeforeCreate, which may have set any
+	// member, never before.
+	id, err := newUUID()
+	if err != nil {
+		return nil, fmt.Errorf({{.ErrFormat}}, err)
+	}
+	var b sqlBuilder
+	b.lit({{.InsertHead}})
+{{- range .Columns}}
+{{- if .Version}}
+	b.lit({{.Fragment}})
+{{- else if .MintsUUID}}
+	b.lit({{.Fragment}})
+{{- else}}
+	if in.{{.GoName}}.Present() {
+		b.lit({{.Fragment}})
+	}
+{{- end}}
+{{- end}}
+	b.lit({{.ValuesHead}})
+	b.bind(id)
+{{- range .Columns}}
+{{- if .Version}}
+	b.lit(", 1")
+{{- else if .MintsUUID}}
+	// A uuid the input did not set is minted; one it set, even to null, is
+	// the input's.
+	b.lit(", ")
+	if v, ok := in.{{.GoName}}.Get(); ok {
+		b.bind(v)
+	} else if in.{{.GoName}}.Present() {
+		b.bind(nil)
+	} else {
+		u, err := newUUID()
+		if err != nil {
+			return nil, fmt.Errorf({{$.ErrFormat}}, err)
+		}
+		b.bind(u)
+	}
+{{- else}}
+	if in.{{.GoName}}.Present() {
+		b.lit(", ")
+		if v, ok := in.{{.GoName}}.Get(); ok {
+			b.bind(v{{if .ToUTC}}.UTC(){{end}})
+		} else {
+			b.bind(nil)
+		}
+	}
+{{- end}}
+{{- end}}
+	b.lit({{.Returning}})
+
+	a, err := {{.ScanFunc}}(tx.QueryRow(ctx, b.query(), b.args...))
+	if err != nil {
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+	if err := hk.AfterCreate(ctx, tx, &a); err != nil {
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
+	}
+
+	// The row is committed. The hook gets a copy, so that nothing it does
+	// reaches what the caller receives, and a panic in it is logged and
+	// swallowed: returning an error now would invite the caller to retry a
+	// create that happened.
+	committed := a
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.ErrorContext(callerCtx, {{.PanicMessage}}, "entity", {{.EntityLiteral}}, "panic", r)
+			}
+		}()
+		hk.AfterCreateCommitted(callerCtx, &committed)
+	}()
+	return &a, nil
+}
 {{- end -}}
