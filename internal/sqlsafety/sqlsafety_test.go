@@ -201,3 +201,119 @@ func TestCheckSource_ParseError(t *testing.T) {
 		t.Fatal("CheckSource returned a nil error for unparseable source")
 	}
 }
+
+// TestCheckSource_BuilderLitNonLiteral is the guard on the generated
+// sqlBuilder (plan step 7, B.4): lit appends its argument to the statement
+// text verbatim, so anything but a string literal there is an injection
+// point. Every case is a call the rule must refuse, with the whole finding
+// pinned.
+func TestCheckSource_BuilderLitNonLiteral(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "an identifier",
+			body: "b.lit(x)",
+			want: "x.go:5:2: builder-lit-non-literal: b.lit(x)",
+		},
+		{
+			name: "a call",
+			body: "b.lit(strings.ToUpper(\"a\"))",
+			want: "x.go:5:2: builder-lit-non-literal: b.lit(strings.ToUpper(\"a\"))",
+		},
+		{
+			name: "a literal concatenated with an identifier",
+			body: "b.lit(\"a\" + x)",
+			want: "x.go:5:2: builder-lit-non-literal: b.lit(\"a\" + x)",
+		},
+		{
+			name: "an identifier concatenated with a literal",
+			body: "b.lit(x + \"a\")",
+			want: "x.go:5:2: builder-lit-non-literal: b.lit(x + \"a\")",
+		},
+		{
+			name: "a field of the request",
+			body: "b.lit(q.Column)",
+			want: "x.go:5:2: builder-lit-non-literal: b.lit(q.Column)",
+		},
+		{
+			name: "a number",
+			body: "b.lit(1)",
+			want: "x.go:5:2: builder-lit-non-literal: b.lit(1)",
+		},
+		{
+			name: "a literal concatenated with a number",
+			body: "b.lit(\"a\" + 1)",
+			want: "x.go:5:2: builder-lit-non-literal: b.lit(\"a\" + 1)",
+		},
+		{
+			name: "a chained receiver",
+			body: "s.builder().lit(x)",
+			want: "x.go:5:2: builder-lit-non-literal: s.builder().lit(x)",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := "package x\n\nfunc f() {\n\t// comment\n\t" + tt.body + "\n}\n"
+			findings, err := CheckSource("x.go", []byte(src))
+			if err != nil {
+				t.Fatalf("CheckSource: %v", err)
+			}
+			if len(findings) != 1 {
+				t.Fatalf("CheckSource findings = %+v; want exactly one", findings)
+			}
+			if got := findings[0].String(); got != tt.want {
+				t.Errorf("finding = %q\nwant      %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestCheckSource_BuilderLitLiteral is the negative control: what the
+// generator emits (one string literal, interpreted or raw, possibly split by
+// pure literal concatenation or parenthesised) must pass, and so must calls
+// that are not a lit method call.
+func TestCheckSource_BuilderLitLiteral(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"an interpreted literal", `b.lit("SELECT 1")`},
+		{"a raw literal", "b.lit(`SELECT \"id\" FROM \"t\"`)"},
+		{"literals concatenated", `b.lit("a" + "b")`},
+		{"three literals concatenated", `b.lit("a" + "b" + "c")`},
+		{"a parenthesised literal", `b.lit(("a"))`},
+		{"a bind of a variable", `b.bind(x)`},
+		{"a function named lit, not a method", `lit(x)`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := "package x\n\nfunc f() {\n\t" + tt.body + "\n}\n"
+			findings, err := CheckSource("x.go", []byte(src))
+			if err != nil {
+				t.Fatalf("CheckSource: %v", err)
+			}
+			if len(findings) != 0 {
+				t.Errorf("CheckSource findings = %+v; want none", findings)
+			}
+		})
+	}
+}
+
+// TestCountBuilderLits pins what the non-vacuity counter counts: method calls
+// named lit, literal argument or not, and nothing else.
+func TestCountBuilderLits(t *testing.T) {
+	src := "package x\n\nfunc f() {\n\tb.lit(\"a\")\n\tb.lit(x)\n\tb.bind(y)\n\tlit(z)\n\tc.d.lit(\"e\")\n}\n"
+	n, err := CountBuilderLits("x.go", []byte(src))
+	if err != nil {
+		t.Fatalf("CountBuilderLits: %v", err)
+	}
+	if n != 3 {
+		t.Errorf("CountBuilderLits = %d, want 3", n)
+	}
+	if _, err := CountBuilderLits("x.go", []byte("not go {")); err == nil {
+		t.Error("CountBuilderLits on unparseable source returned a nil error")
+	}
+}

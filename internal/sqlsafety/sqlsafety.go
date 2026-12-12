@@ -10,6 +10,16 @@
 // lands); CheckSource is meant to run over that rendered output, unchanged
 // as new templates land, rather than being rewritten per template.
 //
+// One rule does not key on SQL keywords. The generated store assembles its
+// statements at run time with a small builder (internal/gen's sql.go) whose
+// lit method appends its argument to the statement text verbatim; every
+// identifier in a query reaches the text through it, so its argument must be
+// text the generator wrote, never a variable. "builder-lit-non-literal"
+// rejects any call of a method named lit whose argument is not a string
+// literal (or a concatenation of string literals). It is syntactic: it sees
+// the name lit, not the type of the receiver, and a method value
+// (`f := b.lit; f(x)`) is not a call it recognises.
+//
 // What it structurally cannot catch, stated so the guarantee is not
 // oversold:
 //
@@ -46,8 +56,8 @@ import (
 // built dynamically instead of held as a constant.
 type Finding struct {
 	Pos     token.Position
-	Rule    string // "sprintf-sql", "concat-sql", or "verb-in-sql-literal"
-	Snippet string // the literal SQL-looking text that triggered the rule
+	Rule    string // "sprintf-sql", "concat-sql", "verb-in-sql-literal" or "builder-lit-non-literal"
+	Snippet string // the literal SQL-looking text that triggered the rule; for "builder-lit-non-literal", the offending call as written
 }
 
 func (f Finding) String() string {
@@ -112,6 +122,7 @@ func (v *visitor) Visit(n ast.Node) ast.Visitor {
 		v.checkLiteral(expr)
 	case *ast.CallExpr:
 		v.checkSprintf(expr)
+		v.checkBuilderLit(expr)
 	case *ast.BinaryExpr:
 		if expr.Op == token.ADD {
 			leaves := flattenAdd(expr)
