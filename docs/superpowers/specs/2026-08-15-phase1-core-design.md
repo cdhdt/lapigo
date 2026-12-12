@@ -1012,9 +1012,16 @@ span like every other §5.6 collision, and compares file names
 case-insensitively (a path is not case-sensitive on every filesystem the output
 may land on; an identifier is). The table of fixed names lives in
 `internal/validate` and is linked to the templates the same way the rest of
-§5.6 is: `internal/gen` renders the schema with **no entities**, which by
-construction produces exactly the fixed set, and asserts the table equals it
-in both directions. `model` and `hooks` have a row; `httpapi` adds its own with
+§5.6 is: `internal/gen` renders the schema with **no entities**, which
+produces the unconditional part of the table, that of `model` and `hooks`, and
+asserts that part equals the table in both directions. The rest of the table is
+conditional, and an empty schema renders none of it: the whole of `store`'s row,
+and `model`'s three jsonb helpers. `store`'s conditional row is held by its own
+matrix, which renders schemas that trigger each condition and compares the
+table with what the templates declare in both directions
+(`TestStoreFixedNames_EqualWhatTheTemplatesRender` in
+`internal/gen/names_test.go`); the jsonb helpers' condition is the one stated
+below. `model` and `hooks` have a row; `httpapi` adds its own with
 the commit that gives it fixed declarations, and a package that renders fixed
 content before its row exists is on an explicit inventory, so a package cannot
 become fixed and be forgotten. `model`'s three jsonb helpers are **conditional**
@@ -1337,6 +1344,14 @@ func (h ArticleHooks) BeforeCreate(ctx context.Context, tx pgx.Tx, in *model.Art
 }
 ```
 
+`title, _ := in.Title.Get() // mandatory, so Validate has already run` holds
+**behind a handler**, which runs `Validate` before it calls the store. A direct
+call of the store (§6.2's escape hatch 3) runs `BeforeCreate` before any
+`Validate`, so there `Title` may be absent and `Get` reports `false`; a hook
+that must not depend on the handler checks the boolean `Get` returns. The store
+does validate, but after the hook has run (§13, 2026-12-12, issue #96), not
+before it.
+
 The user-side example imports `hooks` and `model`, not a single `gen` package.
 Revision 2 wrote `gen.NoopArticleHooks` and `gen.ArticleCreateInput`, which
 contradicts §6.1's own file tree — four packages, `model`, `store`, `httpapi`
@@ -1398,6 +1413,13 @@ table, and the spec should not let them assume otherwise.
 
 Phase 5 cache invalidation hangs off `AfterXCommitted`. Invalidating before
 commit is a race that re-caches the pre-write state.
+
+`AfterXCommitted` is handed a **deep copy** of the row for all three writes, so
+that nothing it writes, through a pointer member included, reaches the row the
+method returns: `Create` and `Update` return the row `RETURNING` gave back and
+hand the hook its copy, and `Delete` does the same with the row `DELETE …
+RETURNING` removed. `AfterX` (inside the transaction) is handed the very row the
+method returns; it can still abort, and what it changes is part of the write.
 
 **"Can abort" needs a way to say *how*.** Revision 2 designated `BeforeX` as the
 place for validation and gave a returned error nowhere to land: §6.7's table had
@@ -2351,7 +2373,7 @@ because it is believed.
 | 4 | DDL emitter: `CREATE TABLE`, constraints, indexes from §7.2 | `internal/ddl` | done — `4f1c8d4` |
 | 5 | Template engine, formatting, determinism, staging, lock | `internal/gen` | done — `e09bba8`, `de09998` |
 | 6 | Hooks interfaces and no-op implementations, plus `model`'s `Optional[T]` and the `CreateInput`/`UpdateInput` struct types (§6.5) their signatures require | `internal/gen` | done — `3f5e738` |
-| 7 | Input validation (`Validate() error`, §6.5), store, cursor encoding, keyset predicate | `internal/gen` | done — `integration/step7` (issue #28) |
+| 7 | Input validation (`Validate() error`, §6.5), store, cursor encoding, keyset predicate | `internal/gen` | done — `681e2c9` (issue #28) |
 | 8 | Handlers, error envelope, router, resource bounds | `internal/gen` | not started |
 | 9 | `lapigo new`, `lapigo gen` | `cmd/lapigo` | not started |
 
@@ -2522,3 +2544,7 @@ A change here is a change to the contract — record it, do not make it silently
 | 2026-12-12 | §7.5 | Rule 2's mechanism in pgx v5 is a codec, not a connection setting: `ScanLocation` is a field of `pgtype.TimestamptzCodec` (and of `TimestampCodec`), set by registering that codec in each connection's type map, which step 9's `AfterConnect` does. Independently of it the store normalises every `time.Time` it scans to UTC (`scan<E>`), a timestamp or date primary key included, and binds every `time.Time` it sends (a column value, a key, a filter, a cursor value) in UTC, so rule 2 holds inside the store whatever `main.go` does, and a `date` is the UTC calendar date of the instant sent, as for a filter (§6.9.4). `Create` and `Update` return the row `RETURNING` gave back, never the input, so the value a caller sees is the microsecond one the database holds | §7.5 said "Set `ScanLocation: time.UTC`" as if it were a connection field. Measured against pgx v5.10.0: it appears only on the two codecs (`pgtype/timestamptz.go`, `pgtype/timestamp.go`), and `pgtype/date.go` encodes a `date` from `Year()`, `Month()` and `Day()` of the value **in its own zone**, so `2026-01-02T23:30:00-05:00` and the filter §6.9.4 normalises to UTC would name two different days. A default connection scans `timestamptz` into `time.Local`: `TestStoreCursor_StableAcrossTZ` runs `TestArticleCursor_PrintForTZ` in a process under `TZ=UTC` and in one under `TZ=Europe/Paris`, through a connection with no codec configured, checks the driver saw the offset it asked for (0 and 7200 seconds), and requires both to print one literal cursor. `TestArticleList_MicrosecondNeighbours` and `TestArticleCursor_FromScannedValue` hold rule 1 (rows a microsecond apart, a value sent with 999 more nanoseconds than the database keeps) |
 | 2026-12-12 | §8.1 | The performance assertion has thresholds, for a page of `limit` rows asked as `limit+1`: page 1 reads at most `2*(limit+1)+8` buffers; page 10 000 reads at most `2*(page 1 buffers)+8`; and rows removed by a filter or an index recheck, summed over every node and multiplied by its loops, are 0 on the unfiltered shape. On a filtered shape (an equality column) they are at most one page under a custom plan, and under a generic plan at most twice page 1's plus one page, since the planner may then choose the sort index with a filter, whose cost does not depend on depth. Both plan modes are measured, the generic one through `PREPARE` and `EXECUTE` under `force_generic_plan`, because `EXPLAIN` with bound parameters always plans custom. The test must fail on three broken statements the driver also measures, an OR-chain predicate, dropped sort indexes and a mixed-direction `ORDER BY`, each for the assertion meant to catch it | Issue #32: §8.1 says "a small constant factor" and "approximately zero" and gives no number, and a ratio alone is not enough. Measured on 500 000 rows, PostgreSQL 17: with no sort index page 1 and page 10 000 both read 7 770 buffers, a ratio of 1.0, so the ratio passes a table scan; the OR-chain reads 202 284 buffers at depth against 24 on page 1, and a mixed-direction `ORDER BY` an `Incremental Sort` that reads 267. The three assertions cover each other and the three negative controls are what show it: `TestCheckInvariance` and `TestCheckInvariance_RulesAreNamed` pin each threshold and the rule that fires, `TestParseExplain` and `TestParseExplain_Rejects` pin the reading of a plan (a plan without buffer counts is an error, never a zero), and `TestStoreList_BufferInvariance` runs the perf driver that seeds the rows and prints the plans |
 | 2026-12-12 | §6.1 | `store` names its per-entity files `<entity>_<concern>.go`, the concern being `store`, `list`, `create`, `update` or `delete`, and its fixed files (`store.go`, `sql.go`, `write.go`, `list.go`, `uuid.go`, `cursor.go`) carry no underscore. The last underscore-separated segment of a per-entity file is therefore always a concern and never a GOOS, a GOARCH or `test`, whatever the entity is called, and a fixed file's name cannot equal a per-entity file's. `<entity>_store.go` exists for every entity; the others exist when the entity declares the endpoint (`list`, `create`, `update`, `delete`). `model` and `hooks` keep `<entity>.go`, where the validator rejects the names that would be misread (§5.6, issue #73) | `go/build` reads the last `_` segment of a file name as a build constraint or a test marker: a store file `note_windows.go` would have been left out of a Linux build, and `item_test.go` compiled as a test, silently, the error showing up in the packages that use the declarations. A fixed `cursor.go` would also have claimed the path of an entity named `cursor`, and `Generate` would have failed on a schema the validator accepted (`two output files claim the path`, as `model/validate.go` did for an entity `validate`). `TestStoreFilePaths_NoBuildConstraintSuffix` plans entities named `note_windows`, `item_test`, `blob_arm64`, `cursor`, `store`, `list` and `uuid`, among others, and asks `go/build`'s own `MatchFile` whether each path is built on linux/amd64 and is not a test file |
+| 2026-12-12 | §6.3 | **Corrects the 2026-12-12 row for issue #96 above, which lists §6.3 among the sections it changes while §6.3's text was left as it was.** §6.3 now says, under its user-side example, that `title, _ := in.Title.Get() // mandatory, so Validate has already run` holds **behind a handler** only: a direct call of the store (§6.2's escape hatch 3) runs `BeforeCreate` before any `Validate`, so a mandatory member may be absent there and `Get`'s boolean is `false`; the store validates after the hook has run, not before it. The example comment is unchanged. The row for #96 stands for §6.5 and §6.7 | Reviews of #136 (the PR for #96) and issue #141: the example is read by users who call the store themselves, and nothing in §6.3 told them the comment depends on who called. The second option the issue offered (drop §6.3 from the row) would have left the example's claim unqualified |
+| 2026-12-12 | §6.6, §6.9.3 | **Corrects the Cause of the 2026-12-12 row for `PATCH` with no member present above, which quotes `ERROR: syntax error at or near "where"`.** The message Postgres returns for the statement the store would have emitted, `UPDATE t SET WHERE id = 1`, is `syntax error at or near "WHERE"`: it repeats the token as the statement spells it, so the lower-case form belongs to a lower-case statement and not to this one. Nothing else in that row changes | Measured on PostgreSQL 17.12 (`psql`, `UPDATE t SET WHERE id = 1` gives `ERROR: syntax error at or near "WHERE"`, `update t set where id = 1` gives `"where"`), found reviewing #138 and issue #141 |
+| 2026-12-12 | §6.4, §6.8 | `Delete` hands `AfterDeleteCommitted` a **deep copy** of the row, as `Create` and `Update` already hand `AfterCreateCommitted` and `AfterUpdateCommitted` theirs: every pointer member rebuilt, a json member's bytes cloned, a decimal's `*big.Int` copied, so that nothing the hook writes reaches the row `Delete` returns. `AfterDelete`, inside the transaction, is still handed the returned row itself, as `AfterCreate` and `AfterUpdate` are. §6.4 says so for the three writes. The sentence of the 2026-12-12 row for §6.8 above that names `Create` and `Update` only was true of the code when it was written and is superseded by this row for `Delete` | Issue #141, from the review of #138: `Delete` passed `&row`, the pointer it returns, so a hook that wrote `*a.Body = "x"` or `(*a.Metadata)[2] = 'X'` changed what the caller received. Reproduced before the fix: `TestArticleDelete_CommittedHookCannotChangeTheResult` failed with `Delete returned {"title":"tampered","body":"tampered", …}`, and `TestArticleDelete_HookOrder` with `AfterDeleteCommitted was given the returned row`. The copy is `committedCopies`' (Create's and Update's), so a required json or decimal, held by value, is covered too: the `store_copies` fixture's `ledger` now declares `delete` and `TestLedgerDelete_CommittedHookCannotChangeTheResult` and `TestStoreDelete_CommittedHookCopyForRequiredMembers` pin it |
+| 2026-12-12 | §5.6 | The sentence that says `internal/gen` renders the schema with **no entities**, which "by construction produces exactly the fixed set", is replaced: an empty schema produces the **unconditional** part of the table, that of `model` and `hooks`, and nothing of `store` or of `model`'s jsonb helpers, which are conditional. The equality test over the empty schema still holds that part in both directions; the conditional rows are held by their own matrix (`TestStoreFixedNames_EqualWhatTheTemplatesRender`, `internal/gen/names_test.go`, for `store`), which `TestFixedNames_EveryFixedPackageHasARowOrIsListed` already relies on | Issue #141. The sentence was true before the store and the jsonb helpers became conditional (the 2026-12-12 rows for §5.6 above), and said that an empty schema yields "exactly the fixed set" when it yields a subset of it |

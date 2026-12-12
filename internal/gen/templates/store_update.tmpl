@@ -77,7 +77,7 @@ func (s *{{.StoreType}}) Update(ctx context.Context, id {{.PKType}}, in *model.{
 
 	tx, err := db.Begin(ctx)
 	if err != nil {
-		return nil, fmt.Errorf({{.ErrFormat}}, err)
+		return nil, fmt.Errorf({{.ErrFormat}}, mapWriteError(err))
 	}
 	// Rolling back a transaction that committed is a no-op, and its error is
 	// of no use to anyone. With a context that has expired, pgx closes the

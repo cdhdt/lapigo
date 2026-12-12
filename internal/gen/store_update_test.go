@@ -463,3 +463,32 @@ func TestStoreUpdate_CommittedHookCopyForRequiredMembers(t *testing.T) {
 		t.Errorf("the committed hook's copy in ledger_update.go is\n%s\nwant\n%s", got, want)
 	}
 }
+
+// TestStoreWriteMethods_BeginErrorIsWrappedAlike pins the two lines that follow
+// db.Begin in Create, Update and Delete: the error is wrapped the same way in
+// all three, through mapWriteError, as every other error of a write is. Begin
+// carries no SQLSTATE, so mapWriteError hands it back unchanged and the
+// behaviour does not differ; the shape did, in Update.
+func TestStoreWriteMethods_BeginErrorIsWrappedAlike(t *testing.T) {
+	files, err := Generate(loadFixture(t, "full"), testModulePath)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	cases := []struct{ file, want string }{
+		{"article_create.go", "\ttx, err := db.Begin(ctx)\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"article create: %w\", mapWriteError(err))\n\t}"},
+		{"article_update.go", "\ttx, err := db.Begin(ctx)\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"article update: %w\", mapWriteError(err))\n\t}"},
+		{"article_delete.go", "\ttx, err := db.Begin(txCtx)\n\tif err != nil {\n\t\treturn nil, fmt.Errorf(\"article delete: %w\", mapWriteError(err))\n\t}"},
+	}
+	for _, c := range cases {
+		lines := strings.Split(string(files["internal/gen/store/"+c.file]), "\n")
+		var got string
+		for i, line := range lines {
+			if strings.HasPrefix(line, "\ttx, err := db.Begin(") && i+3 < len(lines) {
+				got = strings.Join(lines[i:i+4], "\n")
+			}
+		}
+		if got != c.want {
+			t.Errorf("%s: the lines after Begin are\n%s\nwant\n%s", c.file, got, c.want)
+		}
+	}
+}
