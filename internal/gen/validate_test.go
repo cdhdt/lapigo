@@ -41,9 +41,10 @@ import (
 //     strings and keys (issue #67).
 //   - views: optional (nullable) int -- nothing to check, and therefore
 //     absent from the returned slice entirely.
-//   - slug: readonly -- Hidden, off the wire entirely; must never
-//     contribute a member, since Validate runs before any hook could set it
-//     (spec §6.5's decode-Validate-transaction-BeforeX order).
+//   - slug: optional (nullable) readonly string -- Hidden, off the wire
+//     entirely, but a hook can set it, and the store validates again after
+//     the hook (spec §6.5, §13, issue #96): the NUL check alone, never a
+//     mandatory test, since a request cannot carry it.
 //   - id: pk, version: the version column -- both Absent.
 //
 // The same Fields slice is reused for CreateInput and UpdateInput. They
@@ -150,6 +151,10 @@ func TestCreateValidateMembers(t *testing.T) {
 			GoName: "Meta", Column: "meta", IsCreate: true,
 			CheckJSON: true,
 		},
+		{
+			GoName: "Slug", Column: "slug", IsCreate: true,
+			CheckNUL: true, NULMessage: "must not contain a NUL character",
+		},
 	}
 
 	if !reflect.DeepEqual(got, want) {
@@ -211,6 +216,10 @@ func TestUpdateValidateMembers(t *testing.T) {
 			GoName: "Meta", Column: "meta", IsCreate: false,
 			CheckJSON: true,
 		},
+		{
+			GoName: "Slug", Column: "slug", IsCreate: false,
+			CheckNUL: true, NULMessage: "must not contain a NUL character",
+		},
 	}
 
 	if !reflect.DeepEqual(got, want) {
@@ -218,20 +227,55 @@ func TestUpdateValidateMembers(t *testing.T) {
 	}
 }
 
-// TestValidateMembersFor_SkipsHiddenAndAbsentMembers pins that pk, version
-// and readonly fields never reach the returned slice at all -- not even as a
-// no-op entry. IsMandatory documents itself as moot, not wrong, for a field
-// whose presence is not ir.PresenceVisible (a readonly member's value is set
-// by a hook that runs AFTER Validate, per spec §6.5's decode-Validate-
-// transaction-BeforeX order), and this is the check that keeps that
-// distinction from collapsing into a required-check on a primary key.
-func TestValidateMembersFor_SkipsHiddenAndAbsentMembers(t *testing.T) {
+// TestValidateMembersFor_SkipsAbsentMembers pins that pk and version never
+// reach the returned slice at all -- not even as a no-op entry: they have no
+// member on either input type.
+func TestValidateMembersFor_SkipsAbsentMembers(t *testing.T) {
 	e := widgetEntityForValidateTests()
 	for _, members := range [][]validateMember{createValidateMembers(e), updateValidateMembers(e)} {
 		for _, m := range members {
-			if m.GoName == "ID" || m.GoName == "Version" || m.GoName == "Slug" {
-				t.Errorf("validateMembersFor produced a member for %q, which must be absent or hidden", m.GoName)
+			if m.GoName == "ID" || m.GoName == "Version" {
+				t.Errorf("validateMembersFor produced a member for %q, which has no input member", m.GoName)
 			}
+		}
+	}
+}
+
+// TestValidateMembersFor_HiddenMembers pins issue #96's rule: a readonly
+// member is off the wire, but a hook can set it after the handler's Validate,
+// and the store validates again once the hook has run, so Validate holds its
+// value to the checks a visible member's gets -- and never to mandatoriness,
+// which would reject every request before the hook could supply it. The
+// readonly member here is the shape that reaches NullCheck: required, with a
+// default, as `created_at` is in the spec's own example.
+func TestValidateMembersFor_HiddenMembers(t *testing.T) {
+	max := 3
+	e := &ir.Entity{
+		Name: "gadget", GoName: "Gadget", Table: "gadgets",
+		Fields: []*ir.Field{
+			{Name: at("id"), GoName: "ID", Column: "id", Type: ir.FieldTypeUUID, PK: true},
+			{Name: at("stamp"), GoName: "Stamp", Column: "stamp", Type: ir.FieldTypeString, Nullable: false, ReadOnly: true, Max: &max,
+				Default: &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: "x"}},
+			{Name: at("doc"), GoName: "Doc", Column: "doc", Type: ir.FieldTypeJSON, Nullable: true, ReadOnly: true},
+			{Name: at("rank"), GoName: "Rank", Column: "rank", Type: ir.FieldTypeInt, Nullable: true, ReadOnly: true},
+		},
+		Endpoints: []ir.Endpoint{{Kind: ir.EndpointCreate}, {Kind: ir.EndpointUpdate}},
+	}
+	for _, isCreate := range []bool{true, false} {
+		members := updateValidateMembers(e)
+		if isCreate {
+			members = createValidateMembers(e)
+		}
+		want := []validateMember{
+			{
+				GoName: "Stamp", Column: "stamp", IsCreate: isCreate, Mandatory: false, NullCheck: true,
+				HasMax: true, Max: 3, MaxMessage: "must be at most 3 characters",
+				CheckNUL: true, NULMessage: "must not contain a NUL character",
+			},
+			{GoName: "Doc", Column: "doc", IsCreate: isCreate, CheckJSON: true},
+		}
+		if !reflect.DeepEqual(members, want) {
+			t.Errorf("validate members (create = %v) = %#v, want %#v", isCreate, members, want)
 		}
 	}
 }
@@ -945,8 +989,8 @@ func TestJSONBHelperFor(t *testing.T) {
 		{"no entity", &ir.Schema{}, nil},
 		{"a text member only", &ir.Schema{Entities: []*ir.Entity{entity("a", text, ir.EndpointCreate)}}, nil},
 		{"a json on an entity with neither create nor update", &ir.Schema{Entities: []*ir.Entity{entity("a", doc(nil), ir.EndpointList)}}, nil},
-		{"a readonly json, never decoded from a request", &ir.Schema{Entities: []*ir.Entity{
-			entity("a", doc(func(f *ir.Field) { f.ReadOnly = true }), ir.EndpointCreate, ir.EndpointUpdate)}}, nil},
+		{"a readonly json, which a hook can set and the store validates after it", &ir.Schema{Entities: []*ir.Entity{
+			entity("a", doc(func(f *ir.Field) { f.ReadOnly = true }), ir.EndpointCreate, ir.EndpointUpdate)}}, want},
 		{"a json on create", &ir.Schema{Entities: []*ir.Entity{entity("a", doc(nil), ir.EndpointCreate)}}, want},
 		{"a json on update only", &ir.Schema{Entities: []*ir.Entity{entity("a", doc(nil), ir.EndpointUpdate)}}, want},
 		{"a json on the second entity only", &ir.Schema{Entities: []*ir.Entity{

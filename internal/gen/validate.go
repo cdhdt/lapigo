@@ -49,15 +49,16 @@ type validateMember struct {
 	// where an absent key means "unchanged" (spec §6.6).
 	IsCreate bool
 
-	// Mandatory is f.IsMandatory(). Asking it is safe here specifically
-	// because validateMembersFor only ever builds a validateMember for a
-	// field whose presence on THIS input type is ir.PresenceVisible --
-	// IsMandatory's own doc comment says it means something only for such a
-	// member, and is moot (not wrong) for anything else. A Hidden
-	// (readonly) member's value is set by a hook, and a hook runs after
-	// Validate in the fixed decode-Validate-transaction-BeforeX order, so
-	// checking mandatoriness on it here would reject a request before the
-	// hook ever got the chance to supply the value.
+	// Mandatory is f.IsMandatory() for a member on the wire
+	// (ir.PresenceVisible), and false for a Hidden (readonly) one.
+	// IsMandatory's own doc comment says it means something only for a
+	// Visible member, and for a Hidden one the answer would be wrong to act
+	// on: its value is set by a hook, which runs after the handler's Validate
+	// in the fixed decode-Validate-transaction-BeforeX order, so requiring it
+	// there would reject a request before the hook ever got the chance to
+	// supply the value. The store's own Validate, after the hook, has the
+	// same view of it; a readonly field the schema made required has a
+	// default (spec §6.5), which is the value when the hook sets none.
 	Mandatory bool
 
 	// NullCheck is true for a member that is optional (not Mandatory) but
@@ -126,14 +127,20 @@ func updateValidateMembers(e *ir.Entity) []validateMember {
 }
 
 // validateMembersFor walks e.Fields once, in declaration order, and keeps
-// only the fields whose presence on this input type (per presenceOf --
-// ir.Field.CreateInputPresence or UpdateInputPresence) is
-// ir.PresenceVisible: an Absent field (pk, version, an immutable field on
-// UpdateInput) has no struct member to check, and a Hidden (readonly) field
-// has a member but it is never decoded from a request -- DisallowUnknownFields
-// rejects the key -- so nothing about it is ever "missing" or "null" in the
-// sense Validate exists to catch (spec §6.5's "off the wire, not out of the
-// struct").
+// the fields whose presence on this input type (per presenceOf --
+// ir.Field.CreateInputPresence or UpdateInputPresence) is ir.PresenceVisible
+// or ir.PresenceHidden. An Absent field (pk, version, an immutable field on
+// UpdateInput) has no struct member to check.
+//
+// A Hidden (readonly) field has a member that is never decoded from a request
+// -- DisallowUnknownFields rejects the key -- but a hook can set it, after the
+// handler's Validate, and the store validates again once the hook has run
+// (spec §6.5, §13, issue #96): so its value is held to what a visible
+// member's is (length, enum, NUL, jsonb, and an explicit null against a NOT
+// NULL column). What it is never held to is mandatoriness: before the hook
+// has run it is legitimately absent, and a readonly field with no default
+// that the schema made required is a schema error (§6.5), so no Hidden member
+// is mandatory in a schema that validated.
 //
 // A field that survives that filter but has nothing at all for Validate to
 // say -- optional, nullable, and not a string, text, json or enum -- is
@@ -142,15 +149,17 @@ func updateValidateMembers(e *ir.Entity) []validateMember {
 func validateMembersFor(e *ir.Entity, presenceOf func(*ir.Field) ir.FieldPresence, isCreate bool) []validateMember {
 	var out []validateMember
 	for _, f := range e.Fields {
-		if presenceOf(f) != ir.PresenceVisible {
+		presence := presenceOf(f)
+		if presence != ir.PresenceVisible && presence != ir.PresenceHidden {
 			continue
 		}
 
 		m := validateMember{
-			GoName:    f.GoName,
-			Column:    f.Column,
-			IsCreate:  isCreate,
-			Mandatory: f.IsMandatory(),
+			GoName:   f.GoName,
+			Column:   f.Column,
+			IsCreate: isCreate,
+			// Asked of a member on the wire only: see IsMandatory.
+			Mandatory: presence == ir.PresenceVisible && f.IsMandatory(),
 		}
 		m.NullCheck = !m.Mandatory && !f.Nullable
 

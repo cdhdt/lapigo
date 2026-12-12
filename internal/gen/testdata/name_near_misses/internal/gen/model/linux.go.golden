@@ -35,10 +35,13 @@ type LinuxCreateInput struct {
 // that an explicit null is rejected against a member whose column does not
 // accept one, and the refusal of what Postgres cannot store: a NUL character
 // in a string or text member (SQLSTATE 22021) and a json document that jsonb
-// refuses (22021, 22P05, 22P02, 22003). It runs before a transaction is opened (spec §6.5's fixed
-// handler order: decode, Validate, open the transaction, BeforeX), so by the
-// time BeforeCreate runs, every mandatory member is Present() and not
-// IsNull().
+// refuses (22021, 22P05, 22P02, 22003). A handler runs it before a transaction
+// is opened (spec §6.5's fixed handler order: decode, Validate, open the
+// transaction, BeforeX), so by the time BeforeCreate runs, every mandatory
+// member is Present() and not IsNull(). The store runs it again once
+// BeforeCreate has returned, in the transaction: a hook may have set any
+// member, a readonly one included, which is why those are checked here too
+// (spec §6.5, §13).
 func (in *LinuxCreateInput) Validate() error {
 	fields := map[string]string{}
 	if len(fields) != 0 {

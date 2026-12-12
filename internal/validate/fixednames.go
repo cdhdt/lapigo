@@ -182,7 +182,9 @@ func activeNames(conds []conditionalName, schema *ir.Schema) []string {
 // jsonbRefusal, jsonbNumberFits and jsonbUnit for schema: some entity has a
 // json member in an input type it has, that Validate checks. That is
 // internal/gen's jsonbHelperFor, restated from the same ir predicates (a
-// create or update endpoint, and a field visible on that input type);
+// create or update endpoint, and a field that has a member on that input
+// type, a readonly one included: a hook can set it, and the store validates
+// again after the hook);
 // internal/gen's TestJSONBHelperFor holds the two
 // to each other.
 func declaresJSONBHelpers(schema *ir.Schema) bool {
@@ -191,10 +193,10 @@ func declaresJSONBHelpers(schema *ir.Schema) bool {
 			if f.Type != ir.FieldTypeJSON {
 				continue
 			}
-			if e.HasCreate() && f.CreateInputPresence() == ir.PresenceVisible {
+			if e.HasCreate() && f.CreateInputPresence() != ir.PresenceAbsent {
 				return true
 			}
-			if e.HasUpdate() && f.UpdateInputPresence() == ir.PresenceVisible {
+			if e.HasUpdate() && f.UpdateInputPresence() != ir.PresenceAbsent {
 				return true
 			}
 		}
