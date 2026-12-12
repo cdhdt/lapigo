@@ -34,7 +34,8 @@ import (
 //
 // The copy is linked to the toolchain by two tests, not by this comment:
 // TestKnownPlatformWords_EqualTheToolchainsLists parses syslist.go from the
-// GOROOT the tests run on and requires equality in both directions, and
+// GOROOT of the toolchain that built the test (verified to be it, see
+// internal/testtoolchain) and requires equality in both directions, and
 // TestGoToolchainFileIssue_AgreesWithGoBuild asks go/build itself, on a
 // corpus of file names, whether each is built. A Go release that adds a
 // platform word therefore fails the first until this list follows.

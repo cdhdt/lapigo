@@ -9,12 +9,12 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
-	"strings"
 	"testing"
 
 	"github.com/cdhdt/lapigo/internal/ir"
 	"github.com/cdhdt/lapigo/internal/parse"
 	"github.com/cdhdt/lapigo/internal/source"
+	"github.com/cdhdt/lapigo/internal/testtoolchain"
 	"github.com/cdhdt/lapigo/internal/validate"
 )
 
@@ -112,32 +112,79 @@ type rejectedNameCase struct {
 	// package, and the compiler stops at 10 errors per package without
 	// -gcflags=-e, so a store that gains an operation would change the list.
 	pkg string
-	// build is the error lines of go build -gcflags=-e on that package, with
-	// the position (compiler errors) or the package (go list errors) stripped,
-	// sorted and deduplicated.
-	build []string
+	// blames are the identifiers and file names that go build -gcflags=-e on
+	// that package must blame, sorted: each is a name this test's schema makes
+	// the generator emit, and the set of them is what the build errors, taken
+	// together, mention. The wording of an error is the Go release's, not
+	// lapigo's, and is deliberately not pinned (issue #99): what the test
+	// holds is that the build fails, that every error it reports names one of
+	// these, and that every one of these is named by some error.
+	blames []string
 }
 
 // buildErrorLine matches an error line of go build's output, with or without
 // the tab it indents a secondary line with: a compiler's, prefixed by a file
-// position, or the go command's own, prefixed by the package it is about.
+// position, or the go command's own, prefixed by the package it is about. The
+// capture is the message, whose wording belongs to the Go release.
 var buildErrorLine = regexp.MustCompile(`(?m)^(?:\t?\S+\.go:\d+:\d+|package \S+): (.*)$`)
+
+// buildBlame reads go build's output without depending on how a Go release
+// words its errors. Of each error line (buildErrorLine) it asks which of names
+// -- identifiers or file names, each matched as a whole word -- the message
+// mentions. It returns the sorted, deduplicated names some message mentions,
+// and the messages that mention none of them, in order: an error lapigo's
+// schema does not explain.
+func buildBlame(out string, names []string) (blamed, unattributed []string) {
+	words := make(map[string]*regexp.Regexp, len(names))
+	for _, n := range names {
+		words[n] = regexp.MustCompile(`(?:^|[^\pL\pN_])` + regexp.QuoteMeta(n) + `(?:[^\pL\pN_]|$)`)
+	}
+	seen := map[string]bool{}
+	for _, m := range buildErrorLine.FindAllStringSubmatch(out, -1) {
+		mentioned := false
+		for _, n := range names {
+			if words[n].MatchString(m[1]) {
+				mentioned = true
+				seen[n] = true
+			}
+		}
+		if !mentioned {
+			unattributed = append(unattributed, m[1])
+		}
+	}
+	for n := range seen {
+		blamed = append(blamed, n)
+	}
+	sort.Strings(blamed)
+	return blamed, unattributed
+}
 
 // TestRejectedNames_AreRealBuildFailures is the reproduction half of issues
 // #70, #73 and #75: each schema below validates clean on the code before this
 // change, and the code Generate writes for it does not build -- or builds
 // without the entity's declarations, which the packages that use them then
 // fail on. Each is asserted twice: the validator now rejects it, with exactly
-// this message, and the generator, run on it regardless, yields exactly these
-// compiler errors. The second half is what keeps a rejection from outliving
-// its reason: if Go (or the generator) ever makes one of these buildable, the
-// test fails and the rule can be dropped instead of refusing a legal schema.
+// this message, and the generator, run on it regardless, yields a build whose
+// every error names the identifiers or files the case lists, and which names
+// all of them. The second half is what keeps a rejection from outliving its
+// reason: if Go (or the generator) ever makes one of these buildable, the test
+// fails and the rule can be dropped instead of refusing a legal schema.
+//
+// What it does not assert is the compiler's wording ("redeclared in this
+// block", "is not a type", "case-insensitive file name collision", ...): that
+// text belongs to the Go release, and a release rewording it is not a reason
+// for lapigo's CI to go red (issue #99). The build is run with the go command
+// of the toolchain that built the test (toolchainGo), so that the compiler
+// judged is the one the test was built with.
 func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping under -short: it shells out to `go build`")
 	}
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skipf("no go toolchain on PATH: %v", err)
+	goCmd, err := testtoolchain.Go()
+	if err != nil {
+		// Fail, not skip: this is the guard of #70, #73 and #75, and a guard
+		// that cannot run must not look like one that passed.
+		t.Fatalf("the toolchain that built this test cannot be located: %v", err)
 	}
 
 	// An OS and an architecture that are not the one the test runs on, so
@@ -161,8 +208,8 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			diagnostics: []string{
 				`create input type "article.create" and entity "article_create_input" both produce Go identifier "ArticleCreateInput"`,
 			},
-			pkg:   "model",
-			build: []string{"ArticleCreateInput redeclared in this block", "other declaration of ArticleCreateInput"},
+			pkg:    "model",
+			blames: []string{"ArticleCreateInput"},
 		},
 		{
 			name: "input type against enum constant (#75)",
@@ -170,12 +217,8 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			diagnostics: []string{
 				`create input type "article.create" and enum value "article.create.input" both produce Go identifier "ArticleCreateInput"`,
 			},
-			pkg: "model",
-			build: []string{
-				"ArticleCreateInput (constant) is not a type",
-				"ArticleCreateInput redeclared in this block",
-				"other declaration of ArticleCreateInput",
-			},
+			pkg:    "model",
+			blames: []string{"ArticleCreateInput"},
 		},
 		{
 			name: "entities whose files differ only in case (#75)",
@@ -186,7 +229,8 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			pkg: "model",
 			// The store package writes the same collision on aBc_create.go and
 			// abc_create.go; model's is the one the entity's own file makes.
-			build: []string{`case-insensitive file name collision: "aBc.go" and "abc.go"`},
+			// Sorted: the upper-case B comes first.
+			blames: []string{"aBc.go", "abc.go"},
 		},
 		{
 			name: "entity written to the hooks package's fixed file (#70)",
@@ -202,8 +246,8 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			diagnostics: []string{
 				`no-op hooks type "article" and hooks interface "noop_article" both produce Go identifier "NoopArticleHooks"`,
 			},
-			pkg:   "hooks",
-			build: []string{"NoopArticleHooks redeclared in this block", "other declaration of NoopArticleHooks"},
+			pkg:    "hooks",
+			blames: []string{"NoopArticleHooks"},
 		},
 		{
 			name: "entity file named _test (#73)",
@@ -214,13 +258,8 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			// The entity has create, so its hooks file is skipped too, and the
 			// store package, which names the three types and, in its Create
 			// file, the input type too, fails on each.
-			pkg: "store",
-			build: []string{
-				"undefined: hooks.LoadTestHooks",
-				"undefined: hooks.NoopLoadTestHooks",
-				"undefined: model.LoadTest",
-				"undefined: model.LoadTestCreateInput",
-			},
+			pkg:    "store",
+			blames: []string{"LoadTest", "LoadTestCreateInput", "LoadTestHooks", "NoopLoadTestHooks"},
 		},
 		{
 			name: "entity file named _<GOOS> (#73)",
@@ -229,11 +268,11 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 				fmt.Sprintf(`entity "event_%s" is written to file "event_%s.go", which the Go toolchain builds only for GOOS %q`, otherOS, otherOS, otherOS),
 			},
 			pkg: "store",
-			build: []string{
-				"undefined: hooks.Event" + otherOSWord + "Hooks",
-				"undefined: hooks.NoopEvent" + otherOSWord + "Hooks",
-				"undefined: model.Event" + otherOSWord,
-				"undefined: model.Event" + otherOSWord + "CreateInput",
+			blames: []string{
+				"Event" + otherOSWord,
+				"Event" + otherOSWord + "CreateInput",
+				"Event" + otherOSWord + "Hooks",
+				"NoopEvent" + otherOSWord + "Hooks",
 			},
 		},
 		{
@@ -243,11 +282,11 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 				fmt.Sprintf(`entity "job_%s" is written to file "job_%s.go", which the Go toolchain builds only for GOARCH %q`, otherArch, otherArch, otherArch),
 			},
 			pkg: "store",
-			build: []string{
-				"undefined: hooks.Job" + otherArchWord + "Hooks",
-				"undefined: hooks.NoopJob" + otherArchWord + "Hooks",
-				"undefined: model.Job" + otherArchWord,
-				"undefined: model.Job" + otherArchWord + "CreateInput",
+			blames: []string{
+				"Job" + otherArchWord,
+				"Job" + otherArchWord + "CreateInput",
+				"Job" + otherArchWord + "Hooks",
+				"NoopJob" + otherArchWord + "Hooks",
 			},
 		},
 		{
@@ -256,8 +295,8 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 			diagnostics: []string{
 				`entity "_hidden" is written to file "_hidden.go", which the Go toolchain ignores`,
 			},
-			pkg:   "store",
-			build: []string{"undefined: model.Hidden"},
+			pkg:    "store",
+			blames: []string{"Hidden"},
 		},
 	}
 
@@ -306,20 +345,19 @@ func TestRejectedNames_AreRealBuildFailures(t *testing.T) {
 
 			// -e lifts the compiler's limit of 10 errors, so the output is
 			// every error of the package and not the first ten of them.
-			cmd := exec.Command("go", "build", "-gcflags=-e", "./"+sub+"/internal/gen/"+c.pkg)
+			cmd := exec.Command(goCmd, "build", "-gcflags=-e", "./"+sub+"/internal/gen/"+c.pkg)
 			cmd.Dir = dir
 			cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "GOPROXY=off")
 			out, err := cmd.CombinedOutput()
 			if err == nil {
 				t.Fatalf("the generated code builds, so the rule rejects a legal schema:\n%s", out)
 			}
-			var got []string
-			for _, m := range buildErrorLine.FindAllStringSubmatch(string(out), -1) {
-				got = append(got, m[1])
+			blamed, unattributed := buildBlame(string(out), c.blames)
+			if len(unattributed) != 0 {
+				t.Errorf("the build reports errors that name none of %q:\n%q\nfull output:\n%s", c.blames, unattributed, out)
 			}
-			got = uniqueSorted(got)
-			if !reflect.DeepEqual(got, uniqueSorted(c.build)) {
-				t.Errorf("compiler errors =\n%q\nwant:\n%q\nfull output:\n%s", got, uniqueSorted(c.build), out)
+			if !reflect.DeepEqual(blamed, c.blames) {
+				t.Errorf("the build errors name %q, want exactly %q\nfull output:\n%s", blamed, c.blames, out)
 			}
 		})
 	}
@@ -339,18 +377,4 @@ func parseUnvalidated(t *testing.T, src string) *ir.Schema {
 		t.Fatalf("the inline schema must freeze: %v", err)
 	}
 	return schema
-}
-
-// uniqueSorted returns lines sorted and deduplicated, copying them.
-func uniqueSorted(lines []string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, l := range lines {
-		if !seen[strings.TrimSpace(l)] {
-			seen[strings.TrimSpace(l)] = true
-			out = append(out, strings.TrimSpace(l))
-		}
-	}
-	sort.Strings(out)
-	return out
 }
