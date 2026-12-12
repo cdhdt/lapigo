@@ -36,15 +36,16 @@ func TestPlan_Full(t *testing.T) {
 			Template: "model/optional.go",
 		},
 		{
+			// Declares jsonbRefusal, because article has a json member.
 			Path:     "internal/gen/model/validate.go",
 			Package:  "model",
-			Imports:  nil,
+			Imports:  []string{"encoding/json", "strconv", "strings", "unicode/utf8"},
 			Template: "model/validate.go",
 		},
 		{
 			Path:     "internal/gen/model/article.go",
 			Package:  "model",
-			Imports:  []string{"bytes", "encoding/json", "github.com/jackc/pgx/v5/pgtype", "strings", "time", "unicode/utf8"},
+			Imports:  []string{"encoding/json", "github.com/jackc/pgx/v5/pgtype", "strings", "time", "unicode/utf8"},
 			Template: "model/entity.go",
 		},
 		{
@@ -415,13 +416,11 @@ func TestModelImports_UTF8OnlyWhenAMaxIsChecked(t *testing.T) {
 	}
 }
 
-// TestModelImports_NULCheckImports pins the two imports issue #67's NUL check
-// adds to the model package, each exactly when the rendered file uses it:
-//
-//   - strings, for strings.Contains on a string or text member, and for the
-//     same call on the tokens of a json member;
-//   - bytes, for bytes.NewReader feeding the json.Decoder that walks a json
-//     member's tokens -- and only for that.
+// TestModelImports_NULCheckImports pins the import issue #67's NUL check
+// adds to the model package, exactly when the rendered file uses it: strings,
+// for strings.Contains on a string or text member -- and only for those. A
+// json member's check is a call to jsonbRefusal, declared in model/validate.go
+// with its own imports (issue #83), so it adds nothing to the entity file.
 //
 // The set is authoritative (spec §5.2, §13: goimports runs in FormatOnly), so
 // a surplus entry is "imported and not used" and a missing one is
@@ -429,8 +428,8 @@ func TestModelImports_UTF8OnlyWhenAMaxIsChecked(t *testing.T) {
 // are the ways the answer differs, in both directions: a type that is never
 // NUL-checked (int, enum, uuid) must add nothing; a member that is hidden
 // (readonly) or on an entity with no create or update is never validated and
-// must add nothing; and a json member adds both, on top of the encoding/json
-// its own Go type already needs.
+// must add nothing; and a json member adds nothing but the encoding/json its
+// own Go type already needs.
 func TestModelImports_NULCheckImports(t *testing.T) {
 	id := &ir.Field{Name: at("id"), GoName: "ID", Column: "id", Type: ir.FieldTypeUUID, PK: true}
 	field := func(typ ir.FieldType, mod func(*ir.Field)) *ir.Field {
@@ -472,16 +471,16 @@ func TestModelImports_NULCheckImports(t *testing.T) {
 		{"an enum, whose values exclude a NUL at parse time", entity(field(ir.FieldTypeEnum, nil), ir.EndpointCreate, ir.EndpointUpdate),
 			[]string{pgtype}},
 		{"a json on create", entity(field(ir.FieldTypeJSON, nil), ir.EndpointCreate),
-			[]string{"bytes", "encoding/json", pgtype, "strings"}},
+			[]string{"encoding/json", pgtype}},
 		{"a json on update only", entity(field(ir.FieldTypeJSON, nil), ir.EndpointUpdate),
-			[]string{"bytes", "encoding/json", pgtype, "strings"}},
+			[]string{"encoding/json", pgtype}},
 		{"a required json on create: the Mandatory branch carries the check", entity(field(ir.FieldTypeJSON, func(f *ir.Field) { f.Nullable = false }), ir.EndpointCreate),
-			[]string{"bytes", "encoding/json", pgtype, "strings"}},
+			[]string{"encoding/json", pgtype}},
 		{"a required json with a default on update: the NullCheck branch carries the check", entity(field(ir.FieldTypeJSON, func(f *ir.Field) {
 			f.Nullable = false
 			f.Default = &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: "{}"}
 		}), ir.EndpointUpdate),
-			[]string{"bytes", "encoding/json", pgtype, "strings"}},
+			[]string{"encoding/json", pgtype}},
 		{"a readonly json: its type needs encoding/json, its validation needs nothing", entity(field(ir.FieldTypeJSON, readonly), ir.EndpointCreate, ir.EndpointUpdate),
 			[]string{"encoding/json", pgtype}},
 		{"a json on an entity with neither create nor update", entity(field(ir.FieldTypeJSON, nil), ir.EndpointList),
