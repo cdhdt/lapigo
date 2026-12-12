@@ -141,7 +141,7 @@ func TestPlanHTTPAPIFiles_PackageAndTemplates(t *testing.T) {
 				if f.Package != packageHTTPAPI {
 					t.Errorf("%s: Package = %q, want %q", f.Path, f.Package, packageHTTPAPI)
 				}
-				if got, want := f.Imports, wantHTTPAPIImports(t, f.Path, testModulePath); !reflect.DeepEqual(got, want) {
+				if got, want := f.Imports, wantHTTPAPIImports(t, loadFixture(t, name), f.Path, testModulePath); !reflect.DeepEqual(got, want) {
 					t.Errorf("%s: Imports = %v, want %v", f.Path, got, want)
 				}
 			}
@@ -175,8 +175,10 @@ func httpapiConcernOf(t *testing.T, p string) string {
 // wantHTTPAPIImports is the exact import set the plan must carry for an
 // httpapi file. It hands over to the function of the concern that owns p, so
 // that a task fills in its own want<Concern>HTTPImports and edits no shared
-// test.
-func wantHTTPAPIImports(t *testing.T, p, modulePath string) []string {
+// test. s is the schema the file was planned for: the If-Match concern's import
+// set depends on which of its three functions the schema calls for, and is the
+// only one that reads it.
+func wantHTTPAPIImports(t *testing.T, s *ir.Schema, p, modulePath string) []string {
 	t.Helper()
 
 	switch httpapiConcernOf(t, p) {
@@ -189,7 +191,7 @@ func wantHTTPAPIImports(t *testing.T, p, modulePath string) []string {
 	case "body":
 		return wantBodyHTTPImports(p, modulePath)
 	case "ifmatch":
-		return wantIfMatchHTTPImports(p, modulePath)
+		return wantIfMatchHTTPImports(s, p, modulePath)
 	case "list":
 		return wantListHTTPImports(p, modulePath)
 	case "get":

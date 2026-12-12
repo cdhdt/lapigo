@@ -151,7 +151,7 @@ func TestPlan_Full(t *testing.T) {
 		want = append(want, OutputFile{
 			Path:     path,
 			Package:  "httpapi",
-			Imports:  wantHTTPAPIImports(t, path, testModulePath),
+			Imports:  wantHTTPAPIImports(t, loadFixture(t, "full"), path, testModulePath),
 			Template: hf.template,
 		})
 	}
