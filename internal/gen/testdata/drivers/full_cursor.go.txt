@@ -177,6 +177,16 @@ func TestCursorTime_RejectsNull(t *testing.T) {
 	if !time.Time(c).IsZero() {
 		t.Error("UnmarshalJSON(null) left a value behind")
 	}
+
+	// Not JSON a decoder would ever hand over, but UnmarshalJSON is a method
+	// anyone can call: a non-string whose inside is a valid timestamp is not
+	// one either.
+	for _, raw := range []string{`[2026-09-11T10:34:56Z]`, `x2026-09-11T10:34:56Zx`, `2026-09-11T10:34:56Z`, `"`, ``} {
+		var d cursorTime
+		if got, want := errString(d.UnmarshalJSON([]byte(raw))), "invalid cursor: a timestamp member is not an RFC 3339 string"; got != want {
+			t.Errorf("UnmarshalJSON(%q) error = %q, want %q", raw, got, want)
+		}
+	}
 }
 
 // TestArticleCursor_Rejects is the forged-cursor half. Every case is an error
