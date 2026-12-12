@@ -31,6 +31,22 @@ var goldenCases = []string{
 	"sort_key_nullable",
 	"sort_key_decimal",
 	"sort_key_json",
+
+	// sort_key_float is issue #72's decision: NaN and Infinity are legal
+	// double precision values the JSON cursor cannot carry, so a float is not
+	// a sort key (spec §3.3 rule 4). sort_key_nullable_float pins the order,
+	// as sort_key_nullable_decimal does: nullability is reported first.
+	"sort_key_float",
+	"sort_key_nullable_float",
+
+	// The primary-key rule of spec §3.2/§6.5: an entity that declares `create`
+	// needs a plain uuid key, the only kind the generator can mint. One
+	// fixture per way to break it; pk_bigint_no_create_ok in successFixtures
+	// is the counterpart that keeps the rule from firing on entities without
+	// `create`.
+	"pk_bigint_create",
+	"pk_string_create",
+	"pk_belongs_to_create",
 	"sort_key_mutable_warning", // a warning, not an error -- see TestValidate_WarningDoesNotBlockGeneration
 
 	// version_sort_key_mutable_warning is issue #46's trap check: a
@@ -215,6 +231,11 @@ var goldenCases = []string{
 // exercising most rules at once.
 var successFixtures = map[string]bool{
 	"valid": true,
+
+	// pk_bigint_no_create_ok is the counterpart of the pk_*_create fixtures:
+	// the same bigint key, but the entity lists no `create`, so nothing needs
+	// to mint the key and the schema stays legal.
+	"pk_bigint_no_create_ok": true,
 
 	// declared_indexes_valid is the success counterpart of the four index
 	// fixtures above: two declared entries over the same filter pair in

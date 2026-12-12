@@ -1,0 +1,6 @@
+entities:
+  article:
+    fields:
+      id:    { type: uuid, pk: true }
+      score: { type: float, unique: true }
+    sort: [score]

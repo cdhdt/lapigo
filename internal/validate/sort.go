@@ -26,7 +26,7 @@ func validateSort(e *ir.Entity, file string, diags *diag.Diagnostics) {
 }
 
 // validateSortKeyEligibility reports spec §3.3 rules 3 and 4 for one sort
-// key: no sort key may be nullable, decimal or json. The eligibility
+// key: no sort key may be nullable, decimal, float or json. The eligibility
 // decision itself is *ir.Field.IsSortEligible -- not reimplemented here.
 // This function only turns a non-empty reason into a positioned diagnostic
 // whose wording and hint are tailored to which rule fired, checked in the
@@ -46,6 +46,9 @@ func validateSortKeyEligibility(e *ir.Entity, k ir.SortKey, file string, diags *
 	case f.Type == ir.FieldTypeDecimal:
 		d.Message = fmt.Sprintf("sort key %q has type %q, which may not be a sort key", f.Name.Value, f.Type.String())
 		d.Hint = fmt.Sprintf("decimal values are not safely comparable through a JSON-encoded cursor; remove `%s` from `sort` (spec §3.3 rule 4)", f.Name.Value)
+	case f.Type == ir.FieldTypeFloat:
+		d.Message = fmt.Sprintf("sort key %q has type %q, which may not be a sort key", f.Name.Value, f.Type.String())
+		d.Hint = fmt.Sprintf("float values include NaN and Infinity, which a JSON-encoded cursor cannot carry; remove `%s` from `sort` (spec §3.3 rule 4)", f.Name.Value)
 	case f.Type == ir.FieldTypeJSON:
 		d.Message = fmt.Sprintf("sort key %q has type %q, which may not be a sort key", f.Name.Value, f.Type.String())
 		d.Hint = fmt.Sprintf("json fields are neither sortable nor filterable (spec §3.4); remove `%s` from `sort`", f.Name.Value)

@@ -47,6 +47,7 @@ func Validate(schema *ir.Schema, file string) diag.Diagnostics {
 	}
 	var diags diag.Diagnostics
 	for _, e := range schema.Entities {
+		validatePrimaryKey(e, file, &diags)
 		validateSort(e, file, &diags)
 		validateFilters(e, file, &diags)
 		validateFilterReservedNames(e, file, &diags)

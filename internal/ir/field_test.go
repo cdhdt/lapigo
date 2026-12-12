@@ -24,6 +24,15 @@ func TestField_IsSortEligible_Decimal(t *testing.T) {
 	}
 }
 
+func TestField_IsSortEligible_Float(t *testing.T) {
+	f := &Field{Name: source.Bare("score"), Type: FieldTypeFloat}
+
+	const want = "field type is float: double precision holds NaN and Infinity, which a JSON-encoded cursor cannot carry, so a page ending on such a row could not be continued"
+	if got := f.IsSortEligible(); got != want {
+		t.Errorf("IsSortEligible() = %q, want %q", got, want)
+	}
+}
+
 func TestField_IsSortEligible_JSON(t *testing.T) {
 	f := &Field{Name: source.Bare("meta"), Type: FieldTypeJSON}
 
