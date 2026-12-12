@@ -105,7 +105,7 @@ var probeRefusals = []struct {
 		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
 	{"a zero decimal with a scale of 16384", ProbeListQuery{Price: ptr(probeNumeric(big.NewInt(0), -16384))},
 		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
-	{"a decimal with a scale of a billion, which pgx never finishes encoding", ProbeListQuery{Price: ptr(probeNumeric(big.NewInt(1), -1000000000))},
+	{"a decimal with a scale of a billion, which pgx had not finished encoding after a minute", ProbeListQuery{Price: ptr(probeNumeric(big.NewInt(1), -1000000000))},
 		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
 	{"a decimal of 131073 digits before the point", ProbeListQuery{Price: ptr(probeNumeric(probePow10(131072), 0))},
 		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
@@ -119,6 +119,13 @@ var probeRefusals = []struct {
 		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
 	{"a decimal too wide to count digits of", ProbeListQuery{Price: ptr(probeNumeric(probePow10(200000), 0))},
 		"probe list: invalid list query: filter price is outside the numeric range (131072 digits before the decimal point, scale 16383)"},
+
+	// A filter that is not set to a value at all binds NULL, `col = NULL`
+	// matches nothing, and the page would be empty without a word.
+	{"an unset decimal", ProbeListQuery{Price: &pgtype.Numeric{}},
+		"probe list: invalid list query: filter price is not a valid decimal"},
+	{"an unset uuid", ProbeListQuery{Ref: &pgtype.UUID{}},
+		"probe list: invalid list query: filter ref is not a valid uuid"},
 
 	{"the first bad filter in declaration order is the one named", ProbeListQuery{Day: ptr(time.Date(5874898, 1, 1, 0, 0, 0, 0, time.UTC)), Name: ptr("\xff")},
 		"probe list: invalid list query: filter name is not valid UTF-8"},
@@ -298,6 +305,11 @@ var probeAccepted = []struct {
 	{"a decimal with no mantissa", "price", `0`, ProbeListQuery{Price: ptr(pgtype.Numeric{Valid: true})}},
 	{"NaN, which Postgres holds", "price", `'NaN'::numeric`, ProbeListQuery{Price: ptr(pgtype.Numeric{NaN: true, Valid: true})}},
 	{"Infinity, which Postgres holds", "price", `'Infinity'::numeric`, ProbeListQuery{Price: ptr(pgtype.Numeric{InfinityModifier: pgtype.Infinity, Valid: true})}},
+	// pgx writes NaN and the infinities without reading the mantissa or the
+	// exponent, so what those members hold is not a reason to refuse.
+	{"NaN with a scale numeric could not hold", "price", `'NaN'::numeric`, ProbeListQuery{Price: ptr(pgtype.Numeric{NaN: true, Exp: -1000000000, Valid: true})}},
+	{"-Infinity with a mantissa numeric could not hold", "price", `'-Infinity'::numeric`,
+		ProbeListQuery{Price: ptr(pgtype.Numeric{InfinityModifier: pgtype.NegativeInfinity, Int: probePow10(200000), Valid: true})}},
 }
 
 func TestProbeList_AcceptsTheLastValuePostgresHolds(t *testing.T) {
