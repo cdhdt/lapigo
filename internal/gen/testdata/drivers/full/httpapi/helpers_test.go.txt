@@ -12,10 +12,8 @@ package httpapi
 // Nothing here opens a connection until a test asks for one (testConn), so the
 // no-database run can include this file.
 //
-// The test server -- the router behind WithRequestID, over a store.DB -- is not
-// here: NewRouter and WithRequestID are written by the core concern (task 1),
-// and a helper that names them does not compile against the package before it.
-// Task 1 adds newTestServer below.
+// newTestServer is the real composition of spec §6.9.6: the router behind
+// WithRequestID, over a store.DB, behind a listener.
 
 import (
 	"context"
@@ -146,4 +144,16 @@ func do(t *testing.T, h http.Handler, method, target string, header http.Header,
 		t.Fatalf("reading the answer to %s %s: %v", method, target, err)
 	}
 	return res.StatusCode, res.Header, string(out)
+}
+
+// newTestServer serves WithRequestID(NewRouter(db, h)) on a listener of its own
+// and closes it when the test ends. It is the composition a program makes, so a
+// test through it exercises the wire: the headers the server adds, the bound it
+// puts on a body, what a client can actually send.
+func newTestServer(t *testing.T, db store.DB, h Hooks) *httptest.Server {
+	t.Helper()
+
+	srv := httptest.NewServer(WithRequestID(NewRouter(db, h)))
+	t.Cleanup(srv.Close)
+	return srv
 }

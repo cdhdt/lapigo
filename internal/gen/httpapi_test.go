@@ -141,7 +141,7 @@ func TestPlanHTTPAPIFiles_PackageAndTemplates(t *testing.T) {
 				if f.Package != packageHTTPAPI {
 					t.Errorf("%s: Package = %q, want %q", f.Path, f.Package, packageHTTPAPI)
 				}
-				if got, want := f.Imports, wantHTTPAPIImports(t, f.Path, testModulePath); !reflect.DeepEqual(got, want) {
+				if got, want := f.Imports, wantHTTPAPIImportsFor(t, name, f.Path, testModulePath); !reflect.DeepEqual(got, want) {
 					t.Errorf("%s: Imports = %v, want %v", f.Path, got, want)
 				}
 			}
@@ -175,13 +175,23 @@ func httpapiConcernOf(t *testing.T, p string) string {
 // wantHTTPAPIImports is the exact import set the plan must carry for an
 // httpapi file. It hands over to the function of the concern that owns p, so
 // that a task fills in its own want<Concern>HTTPImports and edits no shared
-// test.
+// test. It answers for the full fixture; wantHTTPAPIImportsFor names another.
 func wantHTTPAPIImports(t *testing.T, p, modulePath string) []string {
+	t.Helper()
+	return wantHTTPAPIImportsFor(t, "full", p, modulePath)
+}
+
+// wantHTTPAPIImportsFor is wantHTTPAPIImports for the plan of the named
+// fixture. The core concern's files are the first whose imports depend on the
+// schema -- router.go imports hooks only when some entity writes, respond.go
+// imports net/url only when one creates and gets -- so wantCoreHTTPImports is
+// given the fixture; the other concerns still answer from the path alone.
+func wantHTTPAPIImportsFor(t *testing.T, fixture, p, modulePath string) []string {
 	t.Helper()
 
 	switch httpapiConcernOf(t, p) {
 	case "core":
-		return wantCoreHTTPImports(p, modulePath)
+		return wantCoreHTTPImports(t, fixture, p, modulePath)
 	case "query":
 		return wantQueryHTTPImports(p, modulePath)
 	case "values":
@@ -201,7 +211,7 @@ func wantHTTPAPIImports(t *testing.T, p, modulePath string) []string {
 	case "delete":
 		return wantDeleteHTTPImports(p, modulePath)
 	}
-	t.Fatalf("wantHTTPAPIImports: no concern owns %s", p)
+	t.Fatalf("wantHTTPAPIImportsFor: no concern owns %s", p)
 	return nil
 }
 

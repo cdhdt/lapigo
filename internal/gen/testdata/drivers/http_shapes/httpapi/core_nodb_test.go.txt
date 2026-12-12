@@ -1,0 +1,747 @@
+package httpapi
+
+// This file is not Go source in this repository: it is a driver
+// TestGeneratedHTTPAPI_NoDB copies, as core_nodb_test.go, into the httpapi
+// package of the generated module (see helpers_test.go.txt). It holds the tests
+// of the core concern: the error envelope and the one function that produces it,
+// the writers every handler ends in, the request id, and the router's answers to
+// the requests it has no route for.
+//
+// Everything in it is a function of a request and an error, so none of it needs
+// a database. Every expected body is a literal, whole; a header set is compared
+// whole; and no expected text is the standard library's or the driver's, because
+// an error message of the API must not move with a Go release.
+//
+// The same file is a driver of the http_shapes fixture: nothing in it names an
+// entity.
+
+import (
+	"encoding/json"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strconv"
+	"sync"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"__MODULE__/internal/gen/hooks"
+	"__MODULE__/internal/gen/model"
+	"__MODULE__/internal/gen/store"
+)
+
+// logEntry is one record the code under test logged.
+type logEntry struct {
+	level slog.Level
+	msg   string
+	attrs map[string]any
+}
+
+// captureHandler is a slog.Handler that keeps what it is given.
+type captureHandler struct {
+	mu      *sync.Mutex
+	entries *[]logEntry
+}
+
+func (h captureHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h captureHandler) Handle(_ context.Context, r slog.Record) error {
+	e := logEntry{level: r.Level, msg: r.Message, attrs: map[string]any{}}
+	r.Attrs(func(a slog.Attr) bool {
+		e.attrs[a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	*h.entries = append(*h.entries, e)
+	return nil
+}
+
+func (h captureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h captureHandler) WithGroup(string) slog.Handler      { return h }
+
+// captureLogs installs a default logger that keeps every record, for the length
+// of the test, and returns what it has kept so far on each call.
+func captureLogs(t *testing.T) func() []logEntry {
+	t.Helper()
+
+	var (
+		mu      sync.Mutex
+		entries []logEntry
+	)
+	old := slog.Default()
+	slog.SetDefault(slog.New(captureHandler{mu: &mu, entries: &entries}))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	return func() []logEntry {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]logEntry(nil), entries...)
+	}
+}
+
+// failWith is a handler that answers every request with respondError(err).
+func failWith(err error) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		respondError(w, r, err)
+	})
+}
+
+// ridHeader is a request header carrying the request id rid.
+func ridHeader(rid string) http.Header {
+	return http.Header{"X-Request-Id": {rid}}
+}
+
+// jsonHeaders is the whole header set of a response with a JSON body of the
+// given length that the middleware gave the id rid, and nothing else.
+func jsonHeaders(rid string, bodyLen int) http.Header {
+	return http.Header{
+		"Cache-Control":          {"no-store"},
+		"Content-Length":         {strconv.Itoa(bodyLen)},
+		"Content-Type":           {"application/json"},
+		"X-Content-Type-Options": {"nosniff"},
+		"X-Request-Id":           {rid},
+	}
+}
+
+func assertHeaders(t *testing.T, got, want http.Header) {
+	t.Helper()
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("headers = %v, want %v", got, want)
+	}
+}
+
+// TestToAPIError_Table is the whole mapping of plan A.5 as a table, and the
+// log level each row is logged at (B.12): what an error is, as the API says it,
+// without a network.
+func TestToAPIError_Table(t *testing.T) {
+	pgErr := &pgconn.PgError{
+		Code:           "23505",
+		ConstraintName: "articles_slug_key",
+		Detail:         "Key (slug)=(x) already exists.",
+	}
+	var nilHook *hooks.Error
+	var nilValidation *model.ValidationError
+
+	tests := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantCode   string
+		wantMsg    string
+		wantFields map[string]string
+		wantLevel  slog.Level
+	}{
+		{"an apiError is its own response",
+			&apiError{status: 418, code: "teapot", message: "short and stout", fields: map[string]string{"a": "b"}},
+			418, "teapot", "short and stout", map[string]string{"a": "b"}, slog.LevelInfo},
+		{"an apiError found through wrapping",
+			fmt.Errorf("while parsing: %w", &apiError{status: 400, code: "bad_request", message: "invalid query string"}),
+			400, "bad_request", "invalid query string", nil, slog.LevelInfo},
+		{"an apiError of 5xx is logged as an error",
+			&apiError{status: 503, code: "unavailable", message: "later"},
+			503, "unavailable", "later", nil, slog.LevelError},
+		{"a hook's error keeps its status, code, message and fields",
+			&hooks.Error{Status: 418, Code: "teapot", Message: "m", Fields: map[string]string{"a": "b"}},
+			418, "teapot", "m", map[string]string{"a": "b"}, slog.LevelInfo},
+		{"a hook's 5xx is logged as an error",
+			&hooks.Error{Status: 503, Code: "unavailable", Message: "later"},
+			503, "unavailable", "later", nil, slog.LevelError},
+		{"a hook's validation error",
+			hooks.NewValidationError("rejected", map[string]string{"title": "taken"}),
+			422, "validation_failed", "rejected", map[string]string{"title": "taken"}, slog.LevelInfo},
+		{"a hook's error found through wrapping",
+			fmt.Errorf("article create: %w", &hooks.Error{Status: 409, Code: "stale", Message: "m"}),
+			409, "stale", "m", nil, slog.LevelInfo},
+		{"a hook's error wins over a sentinel it wraps",
+			errors.Join(store.ErrNotFound, &hooks.Error{Status: 410, Code: "gone", Message: "m"}),
+			410, "gone", "m", nil, slog.LevelInfo},
+		{"a nil *hooks.Error is not a hook's answer",
+			nilHook, 500, "internal", "internal error", nil, slog.LevelError},
+		{"a model validation error",
+			&model.ValidationError{Fields: map[string]string{"title": "required"}},
+			422, "validation_failed", "validation failed", map[string]string{"title": "required"}, slog.LevelInfo},
+		{"a model validation error found through wrapping",
+			fmt.Errorf("create: %w", &model.ValidationError{Fields: map[string]string{"title": "required"}}),
+			422, "validation_failed", "validation failed", map[string]string{"title": "required"}, slog.LevelInfo},
+		{"a nil *model.ValidationError is not a validation failure",
+			nilValidation, 500, "internal", "internal error", nil, slog.LevelError},
+		{"the store's invalid query",
+			fmt.Errorf("article list: %w", store.ErrInvalidQuery),
+			400, "bad_request", "invalid query parameters", nil, slog.LevelInfo},
+		{"the store's invalid cursor",
+			fmt.Errorf("article list: %w: minted for another query shape", store.ErrInvalidCursor),
+			400, "invalid_cursor", "invalid cursor", map[string]string{"after": "not a cursor this list issued"}, slog.LevelInfo},
+		{"the store's invalid value",
+			fmt.Errorf("%w: %w", store.ErrInvalidValue, errors.New("driver: numeric field overflow")),
+			422, "validation_failed", "a value was refused as invalid", nil, slog.LevelInfo},
+		{"the store's not found",
+			fmt.Errorf("article get: %w", store.ErrNotFound),
+			404, "not_found", "not found", nil, slog.LevelInfo},
+		{"the store's conflict hides the constraint it wraps",
+			fmt.Errorf("%w: %w", store.ErrConflict, pgErr),
+			409, "conflict", "conflicts with existing data", nil, slog.LevelInfo},
+		{"the store's version conflict",
+			fmt.Errorf("article update: %w", store.ErrVersionConflict),
+			409, "version_conflict", "the resource does not match If-Match", nil, slog.LevelInfo},
+		{"anything else is a 500 that says nothing",
+			errors.New("FATAL: secret /etc/path"),
+			500, "internal", "internal error", nil, slog.LevelError},
+		{"nil is a 500 too",
+			nil, 500, "internal", "internal error", nil, slog.LevelError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, level := toAPIError(tt.err)
+			want := &apiError{status: tt.wantStatus, code: tt.wantCode, message: tt.wantMsg, fields: tt.wantFields}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("toAPIError = %+v, want %+v", got, want)
+			}
+			if level != tt.wantLevel {
+				t.Errorf("level = %v, want %v", level, tt.wantLevel)
+			}
+		})
+	}
+}
+
+// TestRespondError_Bodies: the body of the envelope, whole, and the whole header
+// set, for each kind of error, through the middleware so that the request id is
+// the one the client sent.
+func TestRespondError_Bodies(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		wantStatus int
+		wantBody   string
+	}{
+		{"conflict, with no constraint name in it",
+			fmt.Errorf("%w: %w", store.ErrConflict, &pgconn.PgError{Code: "23505", ConstraintName: "articles_slug_key", Detail: "Key (slug)=(x) already exists."}),
+			409, `{"error":{"code":"conflict","message":"conflicts with existing data","request_id":"rid-1"}}`},
+		{"version conflict",
+			store.ErrVersionConflict,
+			409, `{"error":{"code":"version_conflict","message":"the resource does not match If-Match","request_id":"rid-1"}}`},
+		{"not found",
+			fmt.Errorf("article get: %w", store.ErrNotFound),
+			404, `{"error":{"code":"not_found","message":"not found","request_id":"rid-1"}}`},
+		{"validation, fields sorted by name",
+			&model.ValidationError{Fields: map[string]string{"title": "required", "email": "must be at most 80 characters"}},
+			422, `{"error":{"code":"validation_failed","message":"validation failed","fields":{"email":"must be at most 80 characters","title":"required"},"request_id":"rid-1"}}`},
+		{"fields with characters JSON escapes",
+			&model.ValidationError{Fields: map[string]string{"a<b": "x&y>z"}},
+			422, `{"error":{"code":"validation_failed","message":"validation failed","fields":{"a\u003cb":"x\u0026y\u003ez"},"request_id":"rid-1"}}`},
+		{"an empty fields map is left out",
+			&model.ValidationError{Fields: map[string]string{}},
+			422, `{"error":{"code":"validation_failed","message":"validation failed","request_id":"rid-1"}}`},
+		{"invalid cursor",
+			store.ErrInvalidCursor,
+			400, `{"error":{"code":"invalid_cursor","message":"invalid cursor","fields":{"after":"not a cursor this list issued"},"request_id":"rid-1"}}`},
+		{"invalid query",
+			store.ErrInvalidQuery,
+			400, `{"error":{"code":"bad_request","message":"invalid query parameters","request_id":"rid-1"}}`},
+		{"invalid value",
+			store.ErrInvalidValue,
+			422, `{"error":{"code":"validation_failed","message":"a value was refused as invalid","request_id":"rid-1"}}`},
+		{"a hook's own status",
+			&hooks.Error{Status: 418, Code: "teapot", Message: "short and stout", Fields: map[string]string{"lid": "loose"}},
+			418, `{"error":{"code":"teapot","message":"short and stout","fields":{"lid":"loose"},"request_id":"rid-1"}}`},
+		{"an unknown error leaks nothing",
+			errors.New(`ERROR: relation "secret_table" does not exist (SQLSTATE 42P01) at /srv/app/store.go:12`),
+			500, `{"error":{"code":"internal","message":"internal error","request_id":"rid-1"}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			captureLogs(t)
+			status, header, body := do(t, WithRequestID(failWith(tt.err)), "GET", "/x", ridHeader("rid-1"), "")
+			if status != tt.wantStatus {
+				t.Errorf("status = %d, want %d", status, tt.wantStatus)
+			}
+			if body != tt.wantBody {
+				t.Errorf("body =\n%s\nwant\n%s", body, tt.wantBody)
+			}
+			assertHeaders(t, header, jsonHeaders("rid-1", len(tt.wantBody)))
+		})
+	}
+}
+
+// TestRespondError_Logs: the whole of the error goes to the log, with the
+// request id the client was given, the method, the escaped path, the status and
+// the code; a 4xx at Info and a 5xx at Error (plan B.12). The detail the client
+// never sees is exactly what the log must have.
+func TestRespondError_Logs(t *testing.T) {
+	drv := errors.New(`ERROR: duplicate key value violates unique constraint "articles_slug_key"`)
+	conflict := fmt.Errorf("%w: %w", store.ErrConflict, drv)
+	boom := errors.New("FATAL: terminating connection")
+
+	tests := []struct {
+		name      string
+		err       error
+		target    string
+		wantLevel slog.Level
+		wantAttrs map[string]any
+	}{
+		{"a 4xx at Info, with the driver's detail reachable",
+			conflict, "/articles?x=1", slog.LevelInfo,
+			map[string]any{"request_id": "rid-9", "method": "GET", "path": "/articles", "status": int64(409), "code": "conflict", "error": conflict}},
+		{"a 5xx at Error",
+			boom, "/a%0Ab", slog.LevelError,
+			map[string]any{"request_id": "rid-9", "method": "GET", "path": "/a%0Ab", "status": int64(500), "code": "internal", "error": boom}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLogs(t)
+			do(t, WithRequestID(failWith(tt.err)), "GET", tt.target, ridHeader("rid-9"), "")
+
+			entries := logs()
+			if len(entries) != 1 {
+				t.Fatalf("logged %d records, want 1: %+v", len(entries), entries)
+			}
+			if entries[0].level != tt.wantLevel {
+				t.Errorf("level = %v, want %v", entries[0].level, tt.wantLevel)
+			}
+			if entries[0].msg != "request failed" {
+				t.Errorf("message = %q, want %q", entries[0].msg, "request failed")
+			}
+			if !reflect.DeepEqual(entries[0].attrs, tt.wantAttrs) {
+				t.Errorf("attributes = %v, want %v", entries[0].attrs, tt.wantAttrs)
+			}
+		})
+	}
+}
+
+// TestRespondError_ClampsHookStatus: a *hooks.Error's Status is an int user code
+// chose, and WriteHeader panics on one outside 100 to 999. A status that is not
+// an error status becomes a 500 that keeps the hook's code, and is logged at
+// Error; 400 and 599 are the edges that stay as they are.
+func TestRespondError_ClampsHookStatus(t *testing.T) {
+	for _, status := range []int{0, 99, 200, 302, 399, 600, 1000, -1} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			logs := captureLogs(t)
+			err := &hooks.Error{Status: status, Code: "teapot", Message: "m"}
+
+			got, _, body := do(t, WithRequestID(failWith(err)), "GET", "/x", ridHeader("rid-2"), "")
+			if got != 500 {
+				t.Errorf("status = %d, want 500", got)
+			}
+			if want := `{"error":{"code":"teapot","message":"m","request_id":"rid-2"}}`; body != want {
+				t.Errorf("body =\n%s\nwant\n%s", body, want)
+			}
+			entries := logs()
+			if len(entries) != 1 || entries[0].level != slog.LevelError {
+				t.Errorf("log = %+v, want one record at Error", entries)
+			}
+		})
+	}
+
+	for _, status := range []int{400, 599} {
+		t.Run(strconv.Itoa(status)+" is kept", func(t *testing.T) {
+			captureLogs(t)
+			got, _, body := do(t, WithRequestID(failWith(&hooks.Error{Status: status, Code: "teapot", Message: "m"})), "GET", "/x", ridHeader("rid-2"), "")
+			if got != status {
+				t.Errorf("status = %d, want %d", got, status)
+			}
+			if want := `{"error":{"code":"teapot","message":"m","request_id":"rid-2"}}`; body != want {
+				t.Errorf("body =\n%s\nwant\n%s", body, want)
+			}
+		})
+	}
+}
+
+// isHex32 reports whether s is 32 lower-case hexadecimal digits.
+func isHex32(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// TestRespondError_FallbackRequestID: without the middleware the envelope still
+// has a request id, and the same one is the X-Request-Id of the response.
+func TestRespondError_FallbackRequestID(t *testing.T) {
+	captureLogs(t)
+	status, header, body := do(t, failWith(store.ErrNotFound), "GET", "/x", nil, "")
+	if status != 404 {
+		t.Errorf("status = %d, want 404", status)
+	}
+	id := header.Get("X-Request-Id")
+	if !isHex32(id) {
+		t.Fatalf("X-Request-Id = %q, want 32 lower-case hexadecimal digits", id)
+	}
+	want := `{"error":{"code":"not_found","message":"not found","request_id":"` + id + `"}}`
+	if body != want {
+		t.Errorf("body =\n%s\nwant\n%s", body, want)
+	}
+	assertHeaders(t, header, jsonHeaders(id, len(want)))
+}
+
+// TestWriteJSON_Headers: the body as json.Marshal writes it, without a trailing
+// newline, an exact Content-Length, and the common headers.
+func TestWriteJSON_Headers(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, r, http.StatusCreated, map[string]any{"b": 1, "a": "<x>"})
+	})
+	status, header, body := do(t, WithRequestID(h), "POST", "/x", ridHeader("rid-3"), "")
+	if status != 201 {
+		t.Errorf("status = %d, want 201", status)
+	}
+	const want = `{"a":"\u003cx\u003e","b":1}`
+	if body != want {
+		t.Errorf("body = %s, want %s", body, want)
+	}
+	assertHeaders(t, header, jsonHeaders("rid-3", len(want)))
+}
+
+// TestWriteJSON_MarshalFailureIs500: a value that cannot be encoded is a clean
+// 500, whole, with no byte of the value in it and none of the headers the
+// handler had set for the success it was about to write.
+func TestWriteJSON_MarshalFailureIs500(t *testing.T) {
+	logs := captureLogs(t)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"7"`)
+		w.Header().Set("Location", "/things/1")
+		writeJSON(w, r, http.StatusCreated, map[string]float64{"price": math.NaN()})
+	})
+	status, header, body := do(t, WithRequestID(h), "POST", "/x", ridHeader("rid-4"), "")
+	if status != 500 {
+		t.Errorf("status = %d, want 500", status)
+	}
+	const want = `{"error":{"code":"internal","message":"internal error","request_id":"rid-4"}}`
+	if body != want {
+		t.Errorf("body =\n%s\nwant\n%s", body, want)
+	}
+	assertHeaders(t, header, jsonHeaders("rid-4", len(want)))
+
+	entries := logs()
+	if len(entries) != 1 || entries[0].level != slog.LevelError {
+		t.Fatalf("log = %+v, want one record at Error", entries)
+	}
+	var unsupported *json.UnsupportedValueError
+	logged, _ := entries[0].attrs["error"].(error)
+	if !errors.As(logged, &unsupported) {
+		t.Errorf("the logged error is %v, want one wrapping the encoder's unsupported-value error", logged)
+	}
+}
+
+// TestWriteNoContent: a 204 with no body, no Content-Type and no Content-Length.
+func TestWriteNoContent(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { writeNoContent(w) })
+	status, header, body := do(t, WithRequestID(h), "DELETE", "/x", ridHeader("rid-5"), "")
+	if status != 204 {
+		t.Errorf("status = %d, want 204", status)
+	}
+	if body != "" {
+		t.Errorf("body = %q, want none", body)
+	}
+	assertHeaders(t, header, http.Header{
+		"Cache-Control":          {"no-store"},
+		"X-Content-Type-Options": {"nosniff"},
+		"X-Request-Id":           {"rid-5"},
+	})
+}
+
+// TestLocationOf: the key is one path segment, escaped (plan D.12: no request
+// can reach a slash in a key any more, so the helper is held here).
+func TestLocationOf(t *testing.T) {
+	tests := []struct{ collection, key, want string }{
+		{"/articles", "a/b?c#d", "/articles/a%2Fb%3Fc%23d"},
+		{"/articles", "0b7e9d2c-1111-4222-8333-444455556666", "/articles/0b7e9d2c-1111-4222-8333-444455556666"},
+		{"/pages", "héllo wörld", "/pages/h%C3%A9llo%20w%C3%B6rld"},
+	}
+	for _, tt := range tests {
+		if got := locationOf(tt.collection, tt.key); got != tt.want {
+			t.Errorf("locationOf(%q, %q) = %q, want %q", tt.collection, tt.key, got, tt.want)
+		}
+	}
+}
+
+// TestWithRequestID: the id a client sent is adopted when the request carries
+// exactly one line of 1 to 128 letters, digits, "_" and "-"; every other case,
+// a line break and a second line included, gets a fresh one, and the response,
+// the context and the envelope agree on it.
+func TestWithRequestID(t *testing.T) {
+	long128 := ""
+	for i := 0; i < 128; i++ {
+		long128 += "a"
+	}
+	tests := []struct {
+		name   string
+		header http.Header
+		adopt  string // "" when a fresh id is expected
+	}{
+		{"letters, digits, underscore and hyphen", http.Header{"X-Request-Id": {"abc-_9"}}, "abc-_9"},
+		{"one character", http.Header{"X-Request-Id": {"a"}}, "a"},
+		{"128 characters", http.Header{"X-Request-Id": {long128}}, long128},
+		{"129 characters", http.Header{"X-Request-Id": {long128 + "a"}}, ""},
+		{"a line break", http.Header{"X-Request-Id": {"a\nb"}}, ""},
+		{"a carriage return", http.Header{"X-Request-Id": {"a\rb"}}, ""},
+		{"a space", http.Header{"X-Request-Id": {"a b"}}, ""},
+		{"a dot", http.Header{"X-Request-Id": {"a.b"}}, ""},
+		{"a non-ASCII letter", http.Header{"X-Request-Id": {"é"}}, ""},
+		{"empty", http.Header{"X-Request-Id": {""}}, ""},
+		{"two lines", http.Header{"X-Request-Id": {"abc", "def"}}, ""},
+		{"none", nil, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var inContext string
+			h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				inContext = RequestID(r.Context())
+			})
+			status, header, _ := do(t, WithRequestID(h), "GET", "/x", tt.header, "")
+			if status != 200 {
+				t.Errorf("status = %d, want 200", status)
+			}
+			got := header.Get("X-Request-Id")
+			if tt.adopt != "" {
+				if got != tt.adopt {
+					t.Errorf("X-Request-Id = %q, want the client's %q", got, tt.adopt)
+				}
+			} else if !isHex32(got) {
+				t.Errorf("X-Request-Id = %q, want 32 lower-case hexadecimal digits", got)
+			}
+			if inContext != got {
+				t.Errorf("RequestID(ctx) = %q, want the response's %q", inContext, got)
+			}
+			if values := header.Values("X-Request-Id"); len(values) != 1 {
+				t.Errorf("X-Request-Id has %d lines, want 1: %q", len(values), values)
+			}
+		})
+	}
+
+	t.Run("each request without one gets its own", func(t *testing.T) {
+		h := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+		_, first, _ := do(t, WithRequestID(h), "GET", "/x", nil, "")
+		_, second, _ := do(t, WithRequestID(h), "GET", "/x", nil, "")
+		if first.Get("X-Request-Id") == second.Get("X-Request-Id") {
+			t.Errorf("two requests got the same id %q", first.Get("X-Request-Id"))
+		}
+	})
+}
+
+// TestRequestID_NoMiddleware: a context no middleware has seen has no id.
+func TestRequestID_NoMiddleware(t *testing.T) {
+	if got := RequestID(context.Background()); got != "" {
+		t.Errorf("RequestID(context.Background()) = %q, want empty", got)
+	}
+}
+
+// userRouter is a router with two routes of the user's own on it, behind the
+// middleware: what a program composes (spec §6.9.6).
+func userRouter(t *testing.T) (*http.ServeMux, http.Handler) {
+	t.Helper()
+
+	mux := NewRouter(failingDB{t}, Hooks{})
+	mux.HandleFunc("GET /things", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "things") })
+	mux.HandleFunc("POST /things", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusCreated) })
+	mux.HandleFunc("GET /custom", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
+	return mux, WithRequestID(mux)
+}
+
+// TestUnrouted_404And405: what the mux has no route for is answered in the
+// envelope, with the Allow header the mux set kept on a 405; a response of a
+// route's own handler is not touched, nor is the mux's redirect of an unclean
+// path. The "untouched" cases are compared with what the bare mux answers, so
+// no text of the standard library is pinned.
+func TestUnrouted_404And405(t *testing.T) {
+	captureLogs(t)
+	mux, h := userRouter(t)
+
+	t.Run("an unknown path is a 404 envelope", func(t *testing.T) {
+		status, header, body := do(t, h, "GET", "/nope", ridHeader("u-1"), "")
+		const want = `{"error":{"code":"not_found","message":"not found","request_id":"u-1"}}`
+		if status != 404 {
+			t.Errorf("status = %d, want 404", status)
+		}
+		if body != want {
+			t.Errorf("body =\n%s\nwant\n%s", body, want)
+		}
+		assertHeaders(t, header, jsonHeaders("u-1", len(want)))
+	})
+
+	t.Run("a method no route has is a 405 envelope with Allow", func(t *testing.T) {
+		status, header, body := do(t, h, "PUT", "/things", ridHeader("u-2"), "")
+		const want = `{"error":{"code":"method_not_allowed","message":"method not allowed","request_id":"u-2"}}`
+		if status != 405 {
+			t.Errorf("status = %d, want 405", status)
+		}
+		if body != want {
+			t.Errorf("body =\n%s\nwant\n%s", body, want)
+		}
+		wantHeader := jsonHeaders("u-2", len(want))
+		wantHeader.Set("Allow", "GET, HEAD, POST")
+		assertHeaders(t, header, wantHeader)
+	})
+
+	t.Run("a route's own http.NotFound is left as the handler wrote it", func(t *testing.T) {
+		wantStatus, wantHeader, wantBody := do(t, mux, "GET", "/custom", nil, "")
+		status, header, body := do(t, h, "GET", "/custom", ridHeader("u-3"), "")
+		if wantStatus != 404 || wantBody == "" {
+			t.Fatalf("the bare mux answered %d %q; the test's premise is a 404 with a body", wantStatus, wantBody)
+		}
+		if status != wantStatus || body != wantBody {
+			t.Errorf("answer = %d %q, want the handler's %d %q", status, body, wantStatus, wantBody)
+		}
+		wantHeader.Set("X-Request-Id", "u-3")
+		assertHeaders(t, header, wantHeader)
+	})
+
+	t.Run("the mux's redirect of an unclean path is left alone", func(t *testing.T) {
+		wantStatus, wantHeader, wantBody := do(t, mux, "GET", "//things", nil, "")
+		status, header, body := do(t, h, "GET", "//things", ridHeader("u-4"), "")
+		if wantStatus != 307 {
+			t.Fatalf("the bare mux answered %d; the test's premise is a 307", wantStatus)
+		}
+		if status != wantStatus || body != wantBody {
+			t.Errorf("answer = %d %q, want the mux's %d %q", status, body, wantStatus, wantBody)
+		}
+		wantHeader.Set("X-Request-Id", "u-4")
+		assertHeaders(t, header, wantHeader)
+	})
+
+	t.Run("a route's success is left alone", func(t *testing.T) {
+		status, header, body := do(t, h, "GET", "/things", ridHeader("u-5"), "")
+		if status != 200 || body != "things" {
+			t.Errorf("answer = %d %q, want 200 \"things\"", status, body)
+		}
+		if got, want := header.Get("X-Request-Id"), "u-5"; got != want {
+			t.Errorf("X-Request-Id = %q, want %q", got, want)
+		}
+	})
+}
+
+// TestUnrouted_OverTheNetwork: the same through a listener, where the server
+// adds its own headers and strips the body of a HEAD. The Content-Length of the
+// 404 is the envelope's, for GET and for HEAD.
+func TestUnrouted_OverTheNetwork(t *testing.T) {
+	captureLogs(t)
+	srv := newTestServer(t, failingDB{t}, Hooks{})
+
+	const want = `{"error":{"code":"not_found","message":"not found","request_id":"net-1"}}`
+	for _, method := range []string{"GET", "HEAD"} {
+		req, err := http.NewRequest(method, srv.URL+"/nope", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Request-Id", "net-1")
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("%s /nope: %v", method, err)
+		}
+		body, err := io.ReadAll(res.Body)
+		_ = res.Body.Close()
+		if err != nil {
+			t.Fatalf("%s /nope: reading the body: %v", method, err)
+		}
+		if res.StatusCode != 404 {
+			t.Errorf("%s status = %d, want 404", method, res.StatusCode)
+		}
+		wantBody := want
+		if method == "HEAD" {
+			wantBody = ""
+		}
+		if string(body) != wantBody {
+			t.Errorf("%s body = %q, want %q", method, body, wantBody)
+		}
+		if got, wantLen := res.Header.Get("Content-Length"), strconv.Itoa(len(want)); got != wantLen {
+			t.Errorf("%s Content-Length = %q, want %q", method, got, wantLen)
+		}
+		if got := res.Header.Get("Content-Type"); got != "application/json" {
+			t.Errorf("%s Content-Type = %q, want application/json", method, got)
+		}
+	}
+}
+
+// TestUnroutedWriter_AnswersOnce: after the envelope is written, a second
+// WriteHeader changes nothing and the text the mux goes on to write is dropped;
+// a status that is not a 404 or a 405 passes through with its body.
+func TestUnroutedWriter_AnswersOnce(t *testing.T) {
+	captureLogs(t)
+	r := httptest.NewRequest("GET", "/nope", nil)
+	r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, "w-1"))
+
+	rec := httptest.NewRecorder()
+	w := &unroutedWriter{ResponseWriter: rec, r: r}
+	w.WriteHeader(http.StatusNotFound)
+	w.WriteHeader(http.StatusInternalServerError)
+	n, err := w.Write([]byte("404 page not found\n"))
+	if err != nil || n != len("404 page not found\n") {
+		t.Errorf("Write = %d, %v; want the length of what it was given and no error", n, err)
+	}
+	if rec.Code != 404 {
+		t.Errorf("status = %d, want 404", rec.Code)
+	}
+	if got, want := rec.Body.String(), `{"error":{"code":"not_found","message":"not found","request_id":"w-1"}}`; got != want {
+		t.Errorf("body =\n%s\nwant\n%s", got, want)
+	}
+
+	rec = httptest.NewRecorder()
+	w = &unroutedWriter{ResponseWriter: rec, r: r}
+	w.WriteHeader(http.StatusTeapot)
+	_, _ = w.Write([]byte("short"))
+	if rec.Code != 418 || rec.Body.String() != "short" {
+		t.Errorf("a 418 passed through as %d %q, want 418 \"short\"", rec.Code, rec.Body.String())
+	}
+}
+
+// TestRouter_UserCatchAllDoesNotPanic: the router registers patterns that name a
+// method, so a route of the user's own on the root, on a wildcard or on a
+// catch-all registers without a panic (plan B.3: a method-less pattern makes
+// each of these panic, measured). And what the user's route does not take is
+// still the envelope.
+func TestRouter_UserCatchAllDoesNotPanic(t *testing.T) {
+	captureLogs(t)
+	for _, pattern := range []string{"GET /", "GET /{x}/{id}", "GET /{path...}", "GET /healthz"} {
+		t.Run(pattern, func(t *testing.T) {
+			mux := NewRouter(failingDB{t}, Hooks{})
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Errorf("registering %q on the router panicked: %v", pattern, r)
+					}
+				}()
+				mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {})
+			}()
+		})
+	}
+
+	mux := NewRouter(failingDB{t}, Hooks{})
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "root") })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "ok") })
+	h := WithRequestID(mux)
+
+	if status, _, body := do(t, h, "GET", "/anything", nil, ""); status != 200 || body != "root" {
+		t.Errorf("GET /anything = %d %q, want 200 \"root\"", status, body)
+	}
+	status, header, body := do(t, h, "POST", "/zzz", ridHeader("c-1"), "")
+	const want = `{"error":{"code":"method_not_allowed","message":"method not allowed","request_id":"c-1"}}`
+	if status != 405 || body != want {
+		t.Errorf("POST /zzz = %d %s, want 405 %s", status, body, want)
+	}
+	if got := header.Get("Allow"); got != "GET, HEAD" {
+		t.Errorf("Allow = %q, want %q", got, "GET, HEAD")
+	}
+}
+
+// TestRouter_NilDBDoesNotPanic: building the router over a nil DB does not panic (CLAUDE.md:
+// no panic in library code). A request's own 500 for it comes with the routes.
+func TestRouter_NilDBDoesNotPanic(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("NewRouter(nil, Hooks{}) panicked: %v", r)
+		}
+	}()
+	if NewRouter(nil, Hooks{}) == nil {
+		t.Error("NewRouter(nil, Hooks{}) = nil, want a mux")
+	}
+}

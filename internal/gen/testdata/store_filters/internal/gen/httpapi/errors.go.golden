@@ -2,6 +2,18 @@
 
 package httpapi
 
+import (
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"strconv"
+
+	"example.com/lapigotest/internal/gen/hooks"
+	"example.com/lapigotest/internal/gen/model"
+	"example.com/lapigotest/internal/gen/store"
+)
+
 // apiError is an error that already is its response: the status, the machine
 // code and the fixed message of spec §6.7's envelope, and the fields it names.
 // respondError turns it into the envelope as it is; any other error is mapped to
@@ -20,4 +32,136 @@ type apiError struct {
 // message. It is never written to a response; the response is the envelope.
 func (e *apiError) Error() string {
 	return e.code + ": " + e.message
+}
+
+// errorEnvelope is the body of every error response (spec §6.7):
+//
+//	{"error":{"code":"…","message":"…","fields":{…},"request_id":"…"}}
+//
+// with no trailing newline, "fields" left out when it names nothing, and the
+// members in this order.
+type errorEnvelope struct {
+	Error errorBody `json:"error"`
+}
+
+// errorBody is the object under "error".
+type errorBody struct {
+	Code      string            `json:"code"`
+	Message   string            `json:"message"`
+	Fields    map[string]string `json:"fields,omitempty"`
+	RequestID string            `json:"request_id"`
+}
+
+// respondError writes the error envelope for err: the one place an error
+// becomes a response (spec §6.7). Every handler ends a failed request here and
+// nowhere else.
+//
+// What reaches the client is a status, a code, a message and the names of the
+// fields at fault, all of them fixed texts of this package, of a *hooks.Error's
+// author or of a *model.ValidationError; never the text of err itself, which
+// may carry a driver's message, a constraint name, a value or a path. The whole
+// of err goes to the log, with the request id the client is given, so that a
+// support request quoting the id leads to the line that says what happened. A
+// 5xx is logged at Error, a 4xx at Info.
+//
+// The request id is the one WithRequestID put in the context. Without that
+// middleware respondError makes one up, so the envelope always has a request_id,
+// and sets it as the X-Request-Id header as well.
+func respondError(w http.ResponseWriter, r *http.Request, err error) {
+	e, level := toAPIError(err)
+
+	id := RequestID(r.Context())
+	if id == "" {
+		id = newRequestID()
+		w.Header().Set("X-Request-Id", id)
+	}
+
+	slog.Default().Log(r.Context(), level, "request failed",
+		slog.String("request_id", id),
+		slog.String("method", r.Method),
+		slog.String("path", r.URL.EscapedPath()),
+		slog.Int("status", e.status),
+		slog.String("code", e.code),
+		slog.Any("error", err),
+	)
+
+	body, marshalErr := json.Marshal(errorEnvelope{Error: errorBody{
+		Code:      e.code,
+		Message:   e.message,
+		Fields:    e.fields,
+		RequestID: id,
+	}})
+	if marshalErr != nil {
+		// Strings and a map of strings always marshal; this keeps the status
+		// line honest should that ever stop being true.
+		slog.Default().Log(r.Context(), slog.LevelError, "request failed: the error envelope could not be encoded",
+			slog.String("request_id", id), slog.Any("error", marshalErr))
+		body = []byte(`{"error":{"code":"internal","message":"internal error"}}`)
+		e = &apiError{status: http.StatusInternalServerError}
+	}
+
+	setCommonHeaders(w)
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(e.status)
+	_, _ = w.Write(body)
+}
+
+// toAPIError maps err to the response it stands for, and the level it is logged
+// at. It is a function of err alone, so that the whole table is testable without
+// a network.
+//
+// The order is the contract. The package's own *apiError comes first, then a
+// *hooks.Error, before any generic branch (spec §6.7: a hook that chose a
+// status and a code keeps both), then a *model.ValidationError, then the
+// sentinels of package store, then 500. errors.As and errors.Is look through
+// wrapping, so an error wrapped with context still maps.
+//
+// A *hooks.Error's Status is an int that user code chose, and
+// http.ResponseWriter.WriteHeader panics on one outside 100 to 999. A status
+// outside 400 to 599 is not an error status at all; it becomes 500, keeping the
+// hook's code and message, and is logged at Error because it is a bug in the
+// hook.
+func toAPIError(err error) (*apiError, slog.Level) {
+	levelOf := func(status int) slog.Level {
+		if status >= http.StatusInternalServerError {
+			return slog.LevelError
+		}
+		return slog.LevelInfo
+	}
+
+	var ae *apiError
+	if errors.As(err, &ae) && ae != nil {
+		return ae, levelOf(ae.status)
+	}
+
+	var he *hooks.Error
+	if errors.As(err, &he) && he != nil {
+		if he.Status < 400 || he.Status > 599 {
+			return &apiError{status: http.StatusInternalServerError, code: he.Code, message: he.Message, fields: he.Fields}, slog.LevelError
+		}
+		return &apiError{status: he.Status, code: he.Code, message: he.Message, fields: he.Fields}, levelOf(he.Status)
+	}
+
+	var ve *model.ValidationError
+	if errors.As(err, &ve) && ve != nil {
+		return &apiError{status: http.StatusUnprocessableEntity, code: "validation_failed", message: "validation failed", fields: ve.Fields}, slog.LevelInfo
+	}
+
+	switch {
+	case errors.Is(err, store.ErrInvalidQuery):
+		return &apiError{status: http.StatusBadRequest, code: "bad_request", message: "invalid query parameters"}, slog.LevelInfo
+	case errors.Is(err, store.ErrInvalidCursor):
+		return &apiError{
+			status:  http.StatusBadRequest,
+			code:    "invalid_cursor",
+			message: "invalid cursor",
+			fields:  map[string]string{"after": "not a cursor this list issued"},
+		}, slog.LevelInfo
+	case errors.Is(err, store.ErrNotFound):
+		return &apiError{status: http.StatusNotFound, code: "not_found", message: "not found"}, slog.LevelInfo
+	}
+
+	return &apiError{status: http.StatusInternalServerError, code: "internal", message: "internal error"}, slog.LevelError
 }

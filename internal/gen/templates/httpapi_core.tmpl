@@ -1,16 +1,59 @@
 {{- /*
 The httpapi core concern's templates (step 8 plan, task 1): router.go,
-errors.go, respond.go and requestid.go. Task 0 plans them at their final paths;
-router.go, respond.go and requestid.go render the header and the package clause
-and nothing else until task 1 writes them. errors.go already carries apiError,
-the type every other file of the package is written against (plan A.4).
+errors.go, respond.go and requestid.go.
 
 Nearly logic-free, per spec §5.1: every decision arrives already made in Go
-(httpapi_core.go).
+(httpapi_core.go, coreData). The control flow here is iteration over lists the
+IR already orders -- never a map (spec §5.3) -- and the {{if}}s that select the
+declarations a schema calls for, under the conditions the core concern predicts
+them under (httpapiCoreDeclared).
+
+The prose in the generated comments is the user's documentation of the escape
+hatches of spec §6.2: what NewRouter returns and what may be added to it, and
+what WithRequestID does to the mux's own 404 and 405 and what turns that off.
+Everything that is not a literal below -- a pattern, a handler, a store, a
+hooks field -- is a string the generator built from the IR.
 */ -}}
 
 {{- define "httpapi/router.go" -}}
 {{template "header" .}}
+
+// Hooks holds each entity's hooks, one field per entity that has a write
+// endpoint. A nil field means the entity's no-op hooks, hooks.Noop<Entity>Hooks,
+// as it does for the store; a field is added here when an entity gains a write
+// endpoint, so a Hooks{Article: ...} literal keeps compiling.
+{{- if .HookFields}}
+type Hooks struct {
+{{- range .HookFields}}
+	{{.Name}} {{.Type}}
+{{- end}}
+}
+{{- else}}
+type Hooks struct{}
+{{- end}}
+
+// NewRouter returns a *http.ServeMux with one Go 1.22 "METHOD /path" pattern per
+// declared endpoint (spec §6.2, escape hatch 2: the router is still a plain
+// *http.ServeMux, and your own routes are added to it with mux.Handle).
+//
+// Every pattern names its method. A pattern without one would conflict with
+// your own "GET /", "GET /{x}/{id}" or "GET /{path...}", and Go's mux panics at
+// registration when two patterns conflict; so the 404 and the 405 of a request
+// no route matches are not routes here, WithRequestID answers them. A pattern
+// of yours that matches the same requests as a generated one still panics, at
+// start-up, which is the signal to choose another path.
+//
+// Each route builds its store inline: a store holds no state of its own, and
+// the router declares no variable the schema could collide with. A db that is
+// nil does not panic here; every request then answers the 500 whose log line
+// reads "<entity> store: nil DB".
+func NewRouter(db store.DB, h Hooks) *http.ServeMux {
+	mux := http.NewServeMux()
+{{- range .Routes}}
+	mux.Handle({{goString .Pattern}}, {{.Handler}}({{.Store}}))
+{{- end}}
+	return mux
+}
 {{- end -}}
 
 {{- define "httpapi/errors.go" -}}
@@ -35,12 +78,334 @@ type apiError struct {
 func (e *apiError) Error() string {
 	return e.code + ": " + e.message
 }
+
+// errorEnvelope is the body of every error response (spec §6.7):
+//
+//	{"error":{"code":"…","message":"…","fields":{…},"request_id":"…"}}
+//
+// with no trailing newline, "fields" left out when it names nothing, and the
+// members in this order.
+type errorEnvelope struct {
+	Error errorBody `json:"error"`
+}
+
+// errorBody is the object under "error".
+type errorBody struct {
+	Code      string            `json:"code"`
+	Message   string            `json:"message"`
+	Fields    map[string]string `json:"fields,omitempty"`
+	RequestID string            `json:"request_id"`
+}
+
+// respondError writes the error envelope for err: the one place an error
+// becomes a response (spec §6.7). Every handler ends a failed request here and
+// nowhere else.
+//
+// What reaches the client is a status, a code, a message and the names of the
+// fields at fault, all of them fixed texts of this package, of a *hooks.Error's
+// author or of a *model.ValidationError; never the text of err itself, which
+// may carry a driver's message, a constraint name, a value or a path. The whole
+// of err goes to the log, with the request id the client is given, so that a
+// support request quoting the id leads to the line that says what happened. A
+// 5xx is logged at Error, a 4xx at Info.
+//
+// The request id is the one WithRequestID put in the context. Without that
+// middleware respondError makes one up, so the envelope always has a request_id,
+// and sets it as the X-Request-Id header as well.
+func respondError(w http.ResponseWriter, r *http.Request, err error) {
+	e, level := toAPIError(err)
+
+	id := RequestID(r.Context())
+	if id == "" {
+		id = newRequestID()
+		w.Header().Set("X-Request-Id", id)
+	}
+
+	slog.Default().Log(r.Context(), level, "request failed",
+		slog.String("request_id", id),
+		slog.String("method", r.Method),
+		slog.String("path", r.URL.EscapedPath()),
+		slog.Int("status", e.status),
+		slog.String("code", e.code),
+		slog.Any("error", err),
+	)
+
+	body, marshalErr := json.Marshal(errorEnvelope{Error: errorBody{
+		Code:      e.code,
+		Message:   e.message,
+		Fields:    e.fields,
+		RequestID: id,
+	}})
+	if marshalErr != nil {
+		// Strings and a map of strings always marshal; this keeps the status
+		// line honest should that ever stop being true.
+		slog.Default().Log(r.Context(), slog.LevelError, "request failed: the error envelope could not be encoded",
+			slog.String("request_id", id), slog.Any("error", marshalErr))
+		body = []byte(`{"error":{"code":"internal","message":"internal error"}}`)
+		e = &apiError{status: http.StatusInternalServerError}
+	}
+
+	setCommonHeaders(w)
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(e.status)
+	_, _ = w.Write(body)
+}
+
+// toAPIError maps err to the response it stands for, and the level it is logged
+// at. It is a function of err alone, so that the whole table is testable without
+// a network.
+//
+// The order is the contract. The package's own *apiError comes first, then a
+// *hooks.Error, before any generic branch (spec §6.7: a hook that chose a
+// status and a code keeps both), then a *model.ValidationError, then the
+// sentinels of package store, then 500. errors.As and errors.Is look through
+// wrapping, so an error wrapped with context still maps.
+//
+// A *hooks.Error's Status is an int that user code chose, and
+// http.ResponseWriter.WriteHeader panics on one outside 100 to 999. A status
+// outside 400 to 599 is not an error status at all; it becomes 500, keeping the
+// hook's code and message, and is logged at Error because it is a bug in the
+// hook.
+func toAPIError(err error) (*apiError, slog.Level) {
+	levelOf := func(status int) slog.Level {
+		if status >= http.StatusInternalServerError {
+			return slog.LevelError
+		}
+		return slog.LevelInfo
+	}
+
+	var ae *apiError
+	if errors.As(err, &ae) && ae != nil {
+		return ae, levelOf(ae.status)
+	}
+
+	var he *hooks.Error
+	if errors.As(err, &he) && he != nil {
+		if he.Status < 400 || he.Status > 599 {
+			return &apiError{status: http.StatusInternalServerError, code: he.Code, message: he.Message, fields: he.Fields}, slog.LevelError
+		}
+		return &apiError{status: he.Status, code: he.Code, message: he.Message, fields: he.Fields}, levelOf(he.Status)
+	}
+
+	var ve *model.ValidationError
+	if errors.As(err, &ve) && ve != nil {
+		return &apiError{status: http.StatusUnprocessableEntity, code: "validation_failed", message: "validation failed", fields: ve.Fields}, slog.LevelInfo
+	}
+
+	switch {
+{{- if .Sentinels.List}}
+	case errors.Is(err, store.ErrInvalidQuery):
+		return &apiError{status: http.StatusBadRequest, code: "bad_request", message: "invalid query parameters"}, slog.LevelInfo
+	case errors.Is(err, store.ErrInvalidCursor):
+		return &apiError{
+			status:  http.StatusBadRequest,
+			code:    "invalid_cursor",
+			message: "invalid cursor",
+			fields:  map[string]string{"after": "not a cursor this list issued"},
+		}, slog.LevelInfo
+{{- end}}
+{{- if .Sentinels.Write}}
+	case errors.Is(err, store.ErrInvalidValue):
+		return &apiError{status: http.StatusUnprocessableEntity, code: "validation_failed", message: "a value was refused as invalid"}, slog.LevelInfo
+{{- end}}
+	case errors.Is(err, store.ErrNotFound):
+		return &apiError{status: http.StatusNotFound, code: "not_found", message: "not found"}, slog.LevelInfo
+{{- if .Sentinels.Write}}
+	case errors.Is(err, store.ErrConflict):
+		return &apiError{status: http.StatusConflict, code: "conflict", message: "conflicts with existing data"}, slog.LevelInfo
+	case errors.Is(err, store.ErrVersionConflict):
+		return &apiError{status: http.StatusConflict, code: "version_conflict", message: "the resource does not match If-Match"}, slog.LevelInfo
+{{- end}}
+	}
+
+	return &apiError{status: http.StatusInternalServerError, code: "internal", message: "internal error"}, slog.LevelError
+}
 {{- end -}}
 
 {{- define "httpapi/respond.go" -}}
 {{template "header" .}}
+
+// setCommonHeaders sets what every response this package writes carries, the
+// error envelopes and the handlers' own: Cache-Control: no-store, because a
+// response may depend on who asked and nothing here knows whether the application
+// put authentication in front of the mux, and X-Content-Type-Options: nosniff,
+// because names the client chose come back in "fields". It must be called before
+// WriteHeader.
+func setCommonHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+}
+
+// writeJSON writes v as the JSON body of a response with the given status.
+//
+// The body is encoded in full before anything is written, so a value that
+// cannot be encoded (a NaN in a float member, a year outside 0 to 9999) is a
+// clean 500 through respondError and never a truncated body behind a 200. The
+// body has no trailing newline, and Content-Length is exact. A header a handler
+// set for the success it was about to write, the ETag and the Location, is
+// withdrawn when the encoding fails.
+func writeJSON(w http.ResponseWriter, r *http.Request, status int, v any) {
+	body, err := json.Marshal(v)
+	if err != nil {
+		w.Header().Del("ETag")
+		w.Header().Del("Location")
+		respondError(w, r, fmt.Errorf("encoding the response: %w", err))
+		return
+	}
+
+	setCommonHeaders(w)
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// writeNoContent writes a 204: no body and no Content-Type.
+func writeNoContent(w http.ResponseWriter) {
+	setCommonHeaders(w)
+	w.WriteHeader(http.StatusNoContent)
+}
+{{- if .HasLocation}}
+
+// locationOf returns the Location of a created resource: its collection path
+// and its key, escaped as one path segment, so that a key holding a slash, a
+// question mark or a hash names the resource and not a different URL (spec
+// §6.9.3).
+func locationOf(collection, key string) string {
+	return collection + "/" + url.PathEscape(key)
+}
+{{- end}}
 {{- end -}}
 
 {{- define "httpapi/requestid.go" -}}
 {{template "header" .}}
+
+// requestIDKey is the context key the request id is stored under: a type of
+// this package's own, so that no key of another package can be equal to it.
+type requestIDKey struct{}
+
+// WithRequestID is the middleware of spec §6.9.6. It gives each request an
+// identifier, answers it in the X-Request-Id header, and puts it in the
+// request's context, where RequestID reads it and every error envelope quotes
+// it as request_id.
+//
+// An X-Request-Id the client sent is adopted when the request carries exactly
+// one such line and it is 1 to 128 characters of letters, digits, "_" and "-";
+// anything else, a line break or a space included, is dropped and replaced by a
+// fresh 32-character hexadecimal identifier. The inbound value is a client's
+// text and ends up in the response headers and the logs.
+//
+// Wrap the router with it, outermost:
+//
+//	mux := httpapi.NewRouter(pool, httpapi.Hooks{})
+//	mux.Handle("GET /healthz", healthz)
+//	srv := &http.Server{Handler: httpapi.WithRequestID(mux)}
+//
+// When next is a *http.ServeMux, WithRequestID also answers the requests that
+// mux has no route for, which it would otherwise answer in plain text, with the
+// error envelope (spec §6.7): the 404 of an unknown path and the 405 of a known
+// path with another method, whose Allow header is kept. A response written by a
+// route's own handler is never touched, including an http.NotFound of yours, and
+// neither is the mux's redirect of an unclean path. If you put a middleware of
+// your own between WithRequestID and the mux, WithRequestID no longer sees the
+// mux, and its 404 and 405 are plain text again.
+func WithRequestID(next http.Handler) http.Handler {
+	mux, isMux := next.(*http.ServeMux)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var id string
+		if in := r.Header.Values("X-Request-Id"); len(in) == 1 && isRequestID(in[0]) {
+			id = in[0]
+		} else {
+			id = newRequestID()
+		}
+		w.Header().Set("X-Request-Id", id)
+		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, id))
+
+		if isMux {
+			// The pattern is empty when no route matches: the response will
+			// come from the mux itself, not from a handler.
+			if _, pattern := mux.Handler(r); pattern == "" {
+				w = &unroutedWriter{ResponseWriter: w, r: r}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// RequestID returns the identifier WithRequestID gave the request ctx belongs
+// to, or "" when there is none. A log handler of yours can read it to tag the
+// lines a request writes.
+func RequestID(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
+}
+
+// newRequestID returns 16 random bytes in hexadecimal. If the system's random
+// source fails, which Go 1.24 and later do not allow, the identifier is 32
+// zeros and the failure is logged.
+func newRequestID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		slog.Error("request id: reading random bytes failed; the id is all zeros", "error", err)
+		b = [16]byte{}
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// isRequestID reports whether s is acceptable as a request id: 1 to 128
+// characters, each a letter, a digit, "_" or "-".
+func isRequestID(s string) bool {
+	if len(s) < 1 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// unroutedWriter stands in for the ResponseWriter of a request the mux has no
+// route for. The mux answers such a request with http.Error: a 404 or a 405 and
+// a plain-text body. WriteHeader replaces either with the error envelope, and
+// Write drops the text that follows; anything else passes through untouched.
+// Headers the mux set, Allow above all, stay.
+type unroutedWriter struct {
+	http.ResponseWriter
+	r        *http.Request
+	answered bool
+}
+
+// WriteHeader answers a 404 or a 405 with the envelope and passes any other
+// status on.
+func (w *unroutedWriter) WriteHeader(status int) {
+	switch {
+	case w.answered:
+		// The envelope is written; nothing else may be.
+	case status == http.StatusNotFound:
+		w.answered = true
+		respondError(w.ResponseWriter, w.r, &apiError{status: http.StatusNotFound, code: "not_found", message: "not found"})
+	case status == http.StatusMethodNotAllowed:
+		w.answered = true
+		respondError(w.ResponseWriter, w.r, &apiError{status: http.StatusMethodNotAllowed, code: "method_not_allowed", message: "method not allowed"})
+	default:
+		w.ResponseWriter.WriteHeader(status)
+	}
+}
+
+// Write drops the body of a response WriteHeader replaced, and passes any other
+// through.
+func (w *unroutedWriter) Write(b []byte) (int, error) {
+	if w.answered {
+		return len(b), nil
+	}
+	return w.ResponseWriter.Write(b)
+}
 {{- end -}}
