@@ -2340,10 +2340,10 @@ because it is believed.
 | 1 | `Pos`, `At[T]`, `Diagnostic`, rendering, tab rejection | `internal/source`, `internal/diag` | done — `bba8255` |
 | 2 | Parser: YAML → AST → IR with positions | `internal/ir`, `internal/parse` | done — `37893df` |
 | 3 | Validator: §3.1, §3.3, §3.4, §5.6 | `internal/validate` | done — `a87b00d` |
-| 4 | DDL emitter: `CREATE TABLE`, constraints, indexes from §7.2 | `internal/ddl` | done |
-| 5 | Template engine, formatting, determinism, staging, lock | `internal/gen` | not started |
-| 6 | Hooks interfaces and no-op implementations, plus `model`'s `Optional[T]` and the `CreateInput`/`UpdateInput` struct types (§6.5) their signatures require | `internal/gen` | not started |
-| 7 | Input validation (`Validate() error`, §6.5), store, cursor encoding, keyset predicate | `internal/gen` | not started |
+| 4 | DDL emitter: `CREATE TABLE`, constraints, indexes from §7.2 | `internal/ddl` | done — `4f1c8d4` |
+| 5 | Template engine, formatting, determinism, staging, lock | `internal/gen` | done — `e09bba8`, `de09998` |
+| 6 | Hooks interfaces and no-op implementations, plus `model`'s `Optional[T]` and the `CreateInput`/`UpdateInput` struct types (§6.5) their signatures require | `internal/gen` | done — `3f5e738` |
+| 7 | Input validation (`Validate() error`, §6.5), store, cursor encoding, keyset predicate | `internal/gen` | in progress — issue #28; #64, #65 open as drafts |
 | 8 | Handlers, error envelope, router, resource bounds | `internal/gen` | not started |
 | 9 | `lapigo new`, `lapigo gen` | `cmd/lapigo` | not started |
 
