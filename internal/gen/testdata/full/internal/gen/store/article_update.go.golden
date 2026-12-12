@@ -299,8 +299,11 @@ func (s *ArticleStore) Update(ctx context.Context, id pgtype.UUID, in *model.Art
 	}
 
 	// The transaction is committed: nothing a hook does from here can undo
-	// it, so a panic must not turn it into an error the caller may retry. The
-	// hook gets a copy, so that it cannot change what is returned either.
+	// it, so a panic must not turn it into an error the caller may retry.
+	// The hook is handed a copy of the row's struct: assigning one of its
+	// fields does not change what is returned. The copy is shallow, though --
+	// a pointer field still points at the returned row's value, and writing
+	// through it does change what is returned (never what was committed).
 	func() {
 		defer func() {
 			if r := recover(); r != nil {

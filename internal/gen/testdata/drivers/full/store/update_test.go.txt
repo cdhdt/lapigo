@@ -771,20 +771,104 @@ func TestArticleUpdate_CommittedHookPanicIsRecovered(t *testing.T) {
 	}
 }
 
-// The hook is handed a copy: whatever it does to it, the caller gets the row
-// the database returned.
-func TestArticleUpdate_CommittedHookCannotChangeTheResult(t *testing.T) {
+// updSetEveryPointerField is a patch that gives every nullable member of
+// Article a value, so that the row the database returns has every pointer
+// field of model.Article non-nil.
+func updSetEveryPointerField(t *testing.T) *model.ArticleUpdateInput {
+	t.Helper()
+	in := &model.ArticleUpdateInput{}
+	in.Body.Set("real body")
+	in.Summary.Set("real summary")
+	in.Slug.Set("real-slug")
+	in.Rank.Set(7)
+	in.Score.Set(2.5)
+	in.Price.Set(pgtype.Numeric{Int: big.NewInt(314), Exp: -2, Valid: true})
+	in.DueOn.Set(time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC))
+	in.Metadata.Set(json.RawMessage(`{"a": 1}`))
+	in.AuthorID.Set(mustUUID(t, updAuthorID))
+	return in
+}
+
+// updSeedAuthor inserts the user the article's author_id points at.
+func updSeedAuthor(t *testing.T, c *pgx.Conn) {
+	t.Helper()
+	if _, err := c.Exec(context.Background(), `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, updAuthorID); err != nil {
+		t.Fatalf("inserting the author: %v", err)
+	}
+}
+
+// The hook is handed a copy of the row's struct, not a deep copy: a field it
+// ASSIGNS -- a value field or a pointer field alike -- is its own business and
+// never reaches the caller, whatever it puts there. Every pointer field of
+// model.Article is assigned, so that none can be the one this does not cover.
+func TestArticleUpdate_CommittedHookAssigningAFieldCannotChangeTheResult(t *testing.T) {
 	c := testConn(t)
 	resetTables(t, c)
 	updSeedArticle(t, c, 1)
-	h := &updateArticleHooks{committed: func(_ context.Context, a *model.Article) { a.Title = "tampered" }}
+	updSeedAuthor(t, c)
+	h := &updateArticleHooks{committed: func(_ context.Context, a *model.Article) {
+		a.Title = "tampered"
+		a.Body = ptr("tampered")
+		a.Summary = ptr("tampered")
+		a.Slug = ptr("tampered")
+		a.Rank = ptr(int64(-1))
+		a.Score = ptr(-1.0)
+		a.Price = &pgtype.Numeric{Int: big.NewInt(1), Valid: true}
+		a.DueOn = ptr(time.Unix(0, 0).UTC())
+		a.Metadata = ptr(json.RawMessage(`"tampered"`))
+		a.AuthorID = nil
+	}}
 
-	got, err := (&ArticleStore{DB: c, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), updTitle("Real"), nil)
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), updSetEveryPointerField(t), nil)
 	if err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	if got.Title != "Real" {
-		t.Errorf("Update returned title %q, want \"Real\"", got.Title)
+	if want := updReadArticle(t, c); !reflect.DeepEqual(got, want) {
+		t.Errorf("Update returned\n%s\nwant the row the database holds\n%s", asJSON(got), asJSON(want))
+	}
+}
+
+// ...but the copy is shallow, and the comment on the generated Update says so:
+// a pointer field of the hook's copy still points at the value of the row Update
+// returns, so a hook that writes THROUGH one changes the result (never the
+// database). One case per pointer field, because each has its own pointee: a
+// string, an int64, a float64, a pgtype.Numeric (whose digits are a *big.Int),
+// a time.Time, a json.RawMessage (a slice) and a pgtype.UUID.
+func TestArticleUpdate_CommittedHookWritingThroughAPointerChangesTheResult(t *testing.T) {
+	cases := []struct {
+		field string
+		write func(a *model.Article)
+		seen  func(a *model.Article) bool // true when the write is visible in a
+	}{
+		{"Body", func(a *model.Article) { *a.Body = "tampered" }, func(a *model.Article) bool { return *a.Body == "tampered" }},
+		{"Summary", func(a *model.Article) { *a.Summary = "tampered" }, func(a *model.Article) bool { return *a.Summary == "tampered" }},
+		{"Slug", func(a *model.Article) { *a.Slug = "tampered" }, func(a *model.Article) bool { return *a.Slug == "tampered" }},
+		{"Rank", func(a *model.Article) { *a.Rank = -1 }, func(a *model.Article) bool { return *a.Rank == -1 }},
+		{"Score", func(a *model.Article) { *a.Score = -1 }, func(a *model.Article) bool { return *a.Score == -1 }},
+		{"Price", func(a *model.Article) { a.Price.Int.SetInt64(1) }, func(a *model.Article) bool { return a.Price.Int.Int64() == 1 }},
+		{"DueOn", func(a *model.Article) { *a.DueOn = time.Unix(0, 0).UTC() }, func(a *model.Article) bool { return a.DueOn.Equal(time.Unix(0, 0)) }},
+		{"Metadata", func(a *model.Article) { (*a.Metadata)[0] = 'X' }, func(a *model.Article) bool { return (*a.Metadata)[0] == 'X' }},
+		{"AuthorID", func(a *model.Article) { a.AuthorID.Valid = false }, func(a *model.Article) bool { return !a.AuthorID.Valid }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.field, func(t *testing.T) {
+			c := testConn(t)
+			resetTables(t, c)
+			updSeedArticle(t, c, 1)
+			updSeedAuthor(t, c)
+			h := &updateArticleHooks{committed: func(_ context.Context, a *model.Article) { tc.write(a) }}
+
+			got, err := (&ArticleStore{DB: c, Hooks: h}).Update(context.Background(), mustUUID(t, updArticleID), updSetEveryPointerField(t), nil)
+			if err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+			if !tc.seen(got) {
+				t.Errorf("a write through %s in AfterUpdateCommitted is not in the result %s: the copy is deeper than the generated comment says, and the comment must change with it", tc.field, asJSON(got))
+			}
+			if inDB := updReadArticle(t, c); tc.seen(inDB) {
+				t.Errorf("a write through %s in AfterUpdateCommitted reached the database: %s", tc.field, asJSON(inDB))
+			}
+		})
 	}
 }
 
