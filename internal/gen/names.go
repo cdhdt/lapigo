@@ -257,21 +257,22 @@ func pendingDeclarations(s *ir.Schema) map[string][]string {
 			model = append(model, g+"UpdateInput.Validate")
 		}
 
-		store = append(store, g+"Store", "scan"+g)
+		storeType, scan, listQuery := storeTypeIdents(g)
+		store = append(store, storeType, scan)
 		if e.HasList() {
-			store = append(store, g+"ListQuery", g+"Store.List")
+			store = append(store, listQuery, storeType+".List")
 		}
 		if e.HasGet() {
-			store = append(store, g+"Store.Get")
+			store = append(store, storeType+".Get")
 		}
 		if e.HasCreate() {
-			store = append(store, g+"Store.Create")
+			store = append(store, storeType+".Create")
 		}
 		if e.HasUpdate() {
-			store = append(store, g+"Store.Update")
+			store = append(store, storeType+".Update")
 		}
 		if e.HasDelete() {
-			store = append(store, g+"Store.Delete")
+			store = append(store, storeType+".Delete")
 		}
 	}
 
@@ -279,6 +280,15 @@ func pendingDeclarations(s *ir.Schema) map[string][]string {
 	byPackage[packageStore] = sorted(store)
 	byPackage[packageHTTPAPI] = sorted(httpapi)
 	return byPackage
+}
+
+// storeTypeIdents returns the three package-level names spec §5.6 gives the
+// store type's own rows for an entity whose Go name is g: <E>Store, scan<E>
+// and <E>ListQuery. One function, read by pendingDeclarations and by the
+// collision tests, so that the families those tests check a fixed name
+// against are the ones the table predicts.
+func storeTypeIdents(g string) (storeType, scan, listQuery string) {
+	return g + "Store", "scan" + g, g + "ListQuery"
 }
 
 // writeOperationsOf returns the write operations e generates hooks for, in a

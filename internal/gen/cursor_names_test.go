@@ -255,15 +255,16 @@ func hostileGoNames(t *testing.T) []string {
 // EStore.List and its siblings are not here.
 func storeNamesOf(g string) map[string]string {
 	ids := cursorIdents(g)
+	storeType, scan, listQuery := storeTypeIdents(g)
 	return map[string]string{
 		"cursor.fingerprint": ids.Fingerprint,
 		"cursor.keys":        ids.Keys,
 		"cursor.decoded":     ids.Decoded,
 		"cursor.encode":      ids.Encode,
 		"cursor.decode":      ids.Decode,
-		"store.type":         g + "Store",
-		"store.scan":         "scan" + g,
-		"store.listQuery":    g + "ListQuery",
+		"store.type":         storeType,
+		"store.scan":         scan,
+		"store.listQuery":    listQuery,
 	}
 }
 
@@ -406,4 +407,67 @@ func TestCursorFixedNames_CannotBeDerived(t *testing.T) {
 // declarationSet reads, not copied from it.
 func allCursorPackageLevelNames() []string {
 	return append(append([]string{}, cursorFixedNames...), cursorUUIDName, cursorTimeName)
+}
+
+// storeFamilyOf reports which of the store type's own derived-name families
+// (spec §5.6: <E>Store, scan<E>, <E>ListQuery) name could be a member of, for
+// some entity whose Go name is E, and false when none.
+//
+// A fixed name that returns true here is a name a schema can make an entity
+// redeclare -- scanRow is scan<E> for an entity `row`, DBStore is <E>Store for
+// `db`, PostListQuery is <E>ListQuery for `post` -- and none of the validator's
+// checks can see it, because they compare entity and enum names.
+func storeFamilyOf(name string) (string, bool) {
+	if rest, ok := strings.CutPrefix(name, "scan"); ok && goNameShape.MatchString(rest) {
+		return "scan<E>", true
+	}
+	for _, suffix := range []string{"Store", "ListQuery"} {
+		if rest, ok := strings.CutSuffix(name, suffix); ok && goNameShape.MatchString(rest) {
+			return "<E>" + suffix, true
+		}
+	}
+	return "", false
+}
+
+// TestStoreFixedNames_CannotBeStoreDerived is the structural control of the
+// store type's families against every fixed name, the counterpart of
+// TestCursorFixedNames_CannotBeDerived for them. It reads the names from the
+// same variables declarationSet does, so a fixed name added there is checked
+// here without anyone remembering to.
+func TestStoreFixedNames_CannotBeStoreDerived(t *testing.T) {
+	for _, fixed := range allCursorPackageLevelNames() {
+		if family, derived := storeFamilyOf(fixed); derived {
+			t.Errorf("fixed name %q is a member of the store family %s: an entity with that Go name would redeclare it", fixed, family)
+		}
+	}
+}
+
+// TestStoreFamilyOf_SeesTheNamesThatWouldCollide is the control: the check
+// above has to be seen refusing the three names the second review of PR #64
+// added to the fixed set by hand, and accepting the ones that merely look
+// close.
+func TestStoreFamilyOf_SeesTheNamesThatWouldCollide(t *testing.T) {
+	cases := []struct {
+		name   string
+		family string
+	}{
+		{"scanRow", "scan<E>"},
+		{"DBStore", "<E>Store"},
+		{"PostListQuery", "<E>ListQuery"},
+		{"scan1x", "scan<E>"}, // a Go name may begin with a digit
+		// Close, and not members: an empty entity name does not exist, and a
+		// lower-case remainder is no Go name.
+		{"scan", ""},
+		{"Store", ""},
+		{"ListQuery", ""},
+		{"scanner", ""},
+		{"cursorStore", ""},
+		{"ErrInvalidCursor", ""},
+	}
+	for _, c := range cases {
+		got, _ := storeFamilyOf(c.name)
+		if got != c.family {
+			t.Errorf("storeFamilyOf(%q) = %q, want %q", c.name, got, c.family)
+		}
+	}
 }
