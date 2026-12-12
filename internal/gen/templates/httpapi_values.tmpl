@@ -1,9 +1,282 @@
 {{- /*
-The httpapi values concern's template (step 8 plan, task 2): values.go. Task 0
-plans it at its final path; it renders the header and the package clause and
-nothing else until task 2 writes it.
+The httpapi values concern's template (step 8 plan, task 2): values.go, the
+parsers of a query parameter and of a path key (spec §6.9.4).
+
+Nearly logic-free, per spec §5.1: which parsers exist, their reasons and
+numeric's limits arrive already decided in Go (httpapi_values.go). The only
+control flow is one {{if}} per parser, so that a project carries the parsers of
+the types it reads from text and no unused function. Nothing here is derived
+from the schema's own names, so none of it can collide with a name that is.
+
+Every grammar is written out as a loop over bytes rather than delegated to
+strconv, time or pgtype alone, because those accept more than the API emits:
+"+5", "nan", "0x1p-2", "1_000.5" and an upper-case uuid are all valid to a
+library and none of them is a value this API writes (plan B.5, D.5).
 */ -}}
 
 {{- define "httpapi/values.go" -}}
 {{template "header" .}}
+{{- if .PathKey}}
+
+// badPathKey is the 400 for a primary key in a path that the key's own parser
+// refused: nothing was sent to the database, and a 404 would answer "absent" to
+// a question that could not be asked (spec §6.9.4). name is the key's column,
+// which is also the name of the path wildcard, and reason is the parser's.
+func badPathKey(name, reason string) *apiError {
+	return &apiError{
+		status:  http.StatusBadRequest,
+		code:    "bad_request",
+		message: "invalid resource key",
+		fields:  map[string]string{name: reason},
+	}
+}
+{{- end}}
+{{- if .UUID}}
+
+// parseUUIDValue reads a uuid in the one form the API writes: 36 characters,
+// hexadecimal digits in lower case, hyphens after the 8th, 13th, 18th and 23rd.
+// The second result is the reason the text is refused, empty for a value.
+func parseUUIDValue(s string) (pgtype.UUID, string) {
+	if len(s) != 36 {
+		return pgtype.UUID{}, {{.UUIDReason}}
+	}
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case i == 8 || i == 13 || i == 18 || i == 23:
+			if c != '-' {
+				return pgtype.UUID{}, {{.UUIDReason}}
+			}
+		case '0' <= c && c <= '9', 'a' <= c && c <= 'f':
+		default:
+			return pgtype.UUID{}, {{.UUIDReason}}
+		}
+	}
+	var u pgtype.UUID
+	if err := u.Scan(s); err != nil {
+		return pgtype.UUID{}, {{.UUIDReason}}
+	}
+	return u, ""
+}
+{{- end}}
+{{- if .Int32}}
+
+// parseInt32Value reads an int: an optional minus sign and decimal digits, and
+// nothing else -- no plus sign, no base prefix, no underscore, no blank --
+// within 32 bits. The second result is the reason the text is refused, empty
+// for a value.
+func parseInt32Value(s string) (int32, string) {
+	digits := s
+	if len(digits) > 0 && digits[0] == '-' {
+		digits = digits[1:]
+	}
+	if digits == "" {
+		return 0, {{.Int32Reason}}
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, {{.Int32Reason}}
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 32)
+	if err != nil {
+		return 0, {{.Int32Reason}}
+	}
+	return int32(n), ""
+}
+{{- end}}
+{{- if .Int64}}
+
+// parseInt64Value reads a bigint: an optional minus sign and decimal digits,
+// and nothing else -- no plus sign, no base prefix, no underscore, no blank --
+// within 64 bits. The second result is the reason the text is refused, empty
+// for a value.
+func parseInt64Value(s string) (int64, string) {
+	digits := s
+	if len(digits) > 0 && digits[0] == '-' {
+		digits = digits[1:]
+	}
+	if digits == "" {
+		return 0, {{.Int64Reason}}
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return 0, {{.Int64Reason}}
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, {{.Int64Reason}}
+	}
+	return n, ""
+}
+{{- end}}
+{{- if .Float}}
+
+// parseFloatValue reads a float in the grammar of a JSON number, which is how
+// the API writes one: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?. NaN, the
+// infinities, hexadecimal floats, underscores and a number too large for a
+// float64 are refused. The second result is the reason the text is refused,
+// empty for a value.
+func parseFloatValue(s string) (float64, string) {
+	i := 0
+	if i < len(s) && s[i] == '-' {
+		i++
+	}
+	switch {
+	case i < len(s) && s[i] == '0':
+		i++
+	case i < len(s) && '1' <= s[i] && s[i] <= '9':
+		for i < len(s) && '0' <= s[i] && s[i] <= '9' {
+			i++
+		}
+	default:
+		return 0, {{.FloatReason}}
+	}
+	if i < len(s) && s[i] == '.' {
+		i++
+		start := i
+		for i < len(s) && '0' <= s[i] && s[i] <= '9' {
+			i++
+		}
+		if i == start {
+			return 0, {{.FloatReason}}
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		start := i
+		for i < len(s) && '0' <= s[i] && s[i] <= '9' {
+			i++
+		}
+		if i == start {
+			return 0, {{.FloatReason}}
+		}
+	}
+	if i != len(s) {
+		return 0, {{.FloatReason}}
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		// The text is well formed, so the error is a magnitude beyond float64.
+		return 0, {{.FloatReason}}
+	}
+	return f, ""
+}
+{{- end}}
+{{- if .Decimal}}
+
+// parseDecimalValue reads a decimal: -?[0-9]+(.[0-9]+)?, with no plus sign, no
+// exponent, no NaN and no infinity, and no more digits than numeric holds:
+// {{.DecimalMaxIntegerDigits}} before the decimal point and a scale of at most
+// {{.DecimalMaxScale}}. The second result is the reason the text is refused, empty for a
+// value.
+func parseDecimalValue(s string) (pgtype.Numeric, string) {
+	i := 0
+	if i < len(s) && s[i] == '-' {
+		i++
+	}
+	start := i
+	for i < len(s) && '0' <= s[i] && s[i] <= '9' {
+		i++
+	}
+	whole := s[start:i]
+	if whole == "" {
+		return pgtype.Numeric{}, {{.DecimalReason}}
+	}
+	scale := 0
+	if i < len(s) && s[i] == '.' {
+		i++
+		start = i
+		for i < len(s) && '0' <= s[i] && s[i] <= '9' {
+			i++
+		}
+		scale = i - start
+		if scale == 0 {
+			return pgtype.Numeric{}, {{.DecimalReason}}
+		}
+	}
+	if i != len(s) {
+		return pgtype.Numeric{}, {{.DecimalReason}}
+	}
+	// Leading zeros hold no digit of the value.
+	for len(whole) > 0 && whole[0] == '0' {
+		whole = whole[1:]
+	}
+	if len(whole) > {{.DecimalMaxIntegerDigits}} || scale > {{.DecimalMaxScale}} {
+		return pgtype.Numeric{}, {{.DecimalReason}}
+	}
+	var n pgtype.Numeric
+	if err := n.Scan(s); err != nil {
+		return pgtype.Numeric{}, {{.DecimalReason}}
+	}
+	return n, ""
+}
+{{- end}}
+{{- if .Bool}}
+
+// parseBoolValue reads a bool: exactly true or false, in lower case. The second
+// result is the reason the text is refused, empty for a value.
+func parseBoolValue(s string) (bool, string) {
+	switch s {
+	case "true":
+		return true, ""
+	case "false":
+		return false, ""
+	}
+	return false, {{.BoolReason}}
+}
+{{- end}}
+{{- if .Time}}
+
+// parseTimeValue reads a timestamp or a date as an RFC 3339 timestamp, which is
+// how the API writes both, and returns the instant in UTC. A date alone, a
+// timestamp with no offset and a space for the T are refused. The second result
+// is the reason the text is refused, empty for a value.
+//
+// A plus sign in a query string is a space, so an offset written +01:00 must
+// arrive as %2B01:00; written plain it is refused here, not read as another
+// instant.
+func parseTimeValue(s string) (time.Time, string) {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}, {{.TimeReason}}
+	}
+	return t.UTC(), ""
+}
+{{- end}}
+{{- if .Text}}
+
+// parseTextValue reads a string or a text: valid UTF-8 without a NUL byte, which
+// Postgres refuses in text. The second result is the reason the text is
+// refused, empty for a value. An empty value is refused before this is called
+// (a query parameter with no value, spec §6.9.4); a path never carries one.
+func parseTextValue(s string) (string, string) {
+	if !utf8.ValidString(s) || strings.IndexByte(s, 0) >= 0 {
+		return "", {{.TextReason}}
+	}
+	return s, ""
+}
+{{- end}}
+{{- if .Enum}}
+
+// parseEnumValue reads an enumeration: the text must be one of the members the
+// caller lists, spelled exactly, and must be text parseTextValue accepts. The
+// second result says whether it was. The reason a handler gives is the list of
+// members, which the handler knows and this does not.
+func parseEnumValue[E ~string](s string, allowed []E) (E, bool) {
+	var none E
+	if _, reason := parseTextValue(s); reason != "" {
+		return none, false
+	}
+	for _, a := range allowed {
+		if string(a) == s {
+			return a, true
+		}
+	}
+	return none, false
+}
+{{- end}}
 {{- end -}}
