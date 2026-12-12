@@ -15,11 +15,14 @@ import (
 // Delete removes the row whose key is id and returns it as it was.
 //
 // It runs in one transaction: the hooks' BeforeDelete, the statement, then
-// AfterDelete, which is handed the deleted row, and an error from either hook
-// takes the delete back. AfterDeleteCommitted runs once the transaction has
-// committed, under the caller's own context and not the store's timeout, and a
-// panic in it is logged and does not change the result: the row is gone, and a
-// caller that saw an error would retry.
+// AfterDelete, which is handed the deleted row (the one Delete returns), and
+// an error from either hook takes the delete back. AfterDeleteCommitted runs
+// once the transaction has committed, under the caller's own context and not
+// the store's timeout, and is handed a deep copy of the row, as
+// AfterCreateCommitted and AfterUpdateCommitted are: nothing it writes,
+// through a pointer member included, reaches what Delete returns. A panic in
+// it is logged and does not change the result: the row is gone, and a caller
+// that saw an error would retry.
 //
 // A missing row is ErrNotFound.
 //
@@ -65,13 +68,24 @@ func (s *CounterStore) Delete(ctx context.Context, id int64) (*model.Counter, er
 		return nil, fmt.Errorf("counter delete: %w", mapWriteError(err))
 	}
 
+	// The row is gone and nothing a hook does from here can bring it back, so
+	// a panic is logged and not returned: the caller would retry a delete that
+	// happened. The hook gets a copy, so that nothing it does reaches what the
+	// caller receives. The assignment copies every member that is a plain
+	// value; a member that is a pointer, or owns memory behind one, is rebuilt
+	// below, so the hook has none of the caller's memory to write to.
+	committed := row
+	if row.Note != nil {
+		v := *row.Note
+		committed.Note = &v
+	}
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
 				slog.ErrorContext(ctx, "after delete committed hook panicked", "entity", "counter", "panic", r)
 			}
 		}()
-		h.AfterDeleteCommitted(ctx, &row)
+		h.AfterDeleteCommitted(ctx, &committed)
 	}()
 	return &row, nil
 }
