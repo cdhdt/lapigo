@@ -459,6 +459,174 @@ func decodeErrorCursor(encoded string) (decodedErrorCursor, error) {
 	return out, nil
 }
 
+// fingerprintGadgetCursor pins the query shape a cursor for "gadget" is valid
+// under (spec §7.4): the truncated SHA-256 of
+//
+//	lapigo-cursor-fingerprint-v1
+//	entity=gadget
+//	sort=-id
+//	filters=
+//
+// computed when this file was generated, because every input to it is fixed
+// then. The entity name is in that text on purpose: revision 1 left it out,
+// and two entities sharing a sort and a filter shape then minted
+// interchangeable cursors, so one entity's cursor replayed against the other
+// (spec §7.4, §12). Change the sort or the filters and the constant changes
+// with them, which is what retires the cursors already in flight.
+const fingerprintGadgetCursor = "e5050cbd3c60e146b9fa1e5e68648e7f"
+
+// keysGadgetCursor is the `k` member of a cursor for "gadget": one member per
+// sort key, in sort order, each named after its column (spec §6.9.2).
+//
+// Every member is a pointer, and that is the presence check. encoding/json
+// leaves it nil both for a member that never appeared and for one carrying
+// the literal null, and both are invalid here -- a sort key is never
+// nullable (spec §3.3 rule 3), so a null has nothing it could mean.
+type keysGadgetCursor struct {
+	ID *cursorUUID `json:"id"`
+}
+
+// decodedGadgetCursor is a decoded cursor for "gadget": the sort-key values of the last
+// row a page returned, type-checked, in the order the keyset predicate binds
+// them (spec §7.1).
+type decodedGadgetCursor struct {
+	ID pgtype.UUID
+}
+
+// encodeGadgetCursor builds the cursor for a page of "gadget" rows ending at
+// row.
+//
+// row is the last row the page RETURNS -- never the extra row the limit+1
+// peek fetched (spec §7.6). A cursor built from the peeked row skips exactly
+// one row per page boundary: invisible on a demo, and a hole in every full
+// listing in production.
+func encodeGadgetCursor(row *model.Gadget) (string, error) {
+	if row == nil {
+		return "", fmt.Errorf("encode gadget cursor: nil row")
+	}
+	keyID := cursorUUID(row.ID)
+	return encodeCursor(fingerprintGadgetCursor, keysGadgetCursor{
+		ID: &keyID,
+	})
+}
+
+// decodeGadgetCursor decodes a cursor for "gadget", as the `after` query
+// parameter carries it (spec §6.9.4).
+//
+// Strict, member by member, before anything is bound: the envelope's own
+// checks run in decodeCursorKeys, and then every key must be present and must
+// have decoded into its sort key's Go type -- encoding/json is what enforces
+// that, and it fails rather than coercing -- and into a VALUE of that type
+// the column can compare against: an enum member that was declared, a date
+// with no time of day, a string without a NUL byte, a uuid in its one
+// canonical spelling. Every failure wraps ErrInvalidCursor, which httpapi
+// answers with 400 "invalid_cursor" (spec §7.4: a well-formed cursor carrying
+// a string where a timestamp belongs is a 400, not a pgx error surfacing as a
+// 500).
+//
+// A rejected cursor returns the ZERO value, never the members that had
+// already checked out. A caller that mishandled the error would otherwise be
+// handed a position that is half a page's and half nothing.
+func decodeGadgetCursor(encoded string) (decodedGadgetCursor, error) {
+	var out decodedGadgetCursor
+
+	keys, err := decodeCursorKeys[keysGadgetCursor](encoded, fingerprintGadgetCursor)
+	if err != nil {
+		return decodedGadgetCursor{}, fmt.Errorf("gadget cursor: %w", err)
+	}
+
+	if keys.ID == nil {
+		return decodedGadgetCursor{}, fmt.Errorf("gadget cursor: %w: member %q is missing or null", ErrInvalidCursor, "id")
+	}
+	out.ID = pgtype.UUID(*keys.ID)
+
+	return out, nil
+}
+
+// fingerprintGadgetUpdateInputCursor pins the query shape a cursor for "gadget_update_input" is valid
+// under (spec §7.4): the truncated SHA-256 of
+//
+//	lapigo-cursor-fingerprint-v1
+//	entity=gadget_update_input
+//	sort=-id
+//	filters=
+//
+// computed when this file was generated, because every input to it is fixed
+// then. The entity name is in that text on purpose: revision 1 left it out,
+// and two entities sharing a sort and a filter shape then minted
+// interchangeable cursors, so one entity's cursor replayed against the other
+// (spec §7.4, §12). Change the sort or the filters and the constant changes
+// with them, which is what retires the cursors already in flight.
+const fingerprintGadgetUpdateInputCursor = "fbb59400dbbcb7a455c4f6e68eef2f6a"
+
+// keysGadgetUpdateInputCursor is the `k` member of a cursor for "gadget_update_input": one member per
+// sort key, in sort order, each named after its column (spec §6.9.2).
+//
+// Every member is a pointer, and that is the presence check. encoding/json
+// leaves it nil both for a member that never appeared and for one carrying
+// the literal null, and both are invalid here -- a sort key is never
+// nullable (spec §3.3 rule 3), so a null has nothing it could mean.
+type keysGadgetUpdateInputCursor struct {
+	ID *cursorUUID `json:"id"`
+}
+
+// decodedGadgetUpdateInputCursor is a decoded cursor for "gadget_update_input": the sort-key values of the last
+// row a page returned, type-checked, in the order the keyset predicate binds
+// them (spec §7.1).
+type decodedGadgetUpdateInputCursor struct {
+	ID pgtype.UUID
+}
+
+// encodeGadgetUpdateInputCursor builds the cursor for a page of "gadget_update_input" rows ending at
+// row.
+//
+// row is the last row the page RETURNS -- never the extra row the limit+1
+// peek fetched (spec §7.6). A cursor built from the peeked row skips exactly
+// one row per page boundary: invisible on a demo, and a hole in every full
+// listing in production.
+func encodeGadgetUpdateInputCursor(row *model.GadgetUpdateInput) (string, error) {
+	if row == nil {
+		return "", fmt.Errorf("encode gadget_update_input cursor: nil row")
+	}
+	keyID := cursorUUID(row.ID)
+	return encodeCursor(fingerprintGadgetUpdateInputCursor, keysGadgetUpdateInputCursor{
+		ID: &keyID,
+	})
+}
+
+// decodeGadgetUpdateInputCursor decodes a cursor for "gadget_update_input", as the `after` query
+// parameter carries it (spec §6.9.4).
+//
+// Strict, member by member, before anything is bound: the envelope's own
+// checks run in decodeCursorKeys, and then every key must be present and must
+// have decoded into its sort key's Go type -- encoding/json is what enforces
+// that, and it fails rather than coercing -- and into a VALUE of that type
+// the column can compare against: an enum member that was declared, a date
+// with no time of day, a string without a NUL byte, a uuid in its one
+// canonical spelling. Every failure wraps ErrInvalidCursor, which httpapi
+// answers with 400 "invalid_cursor" (spec §7.4: a well-formed cursor carrying
+// a string where a timestamp belongs is a 400, not a pgx error surfacing as a
+// 500).
+//
+// A rejected cursor returns the ZERO value, never the members that had
+// already checked out. A caller that mishandled the error would otherwise be
+// handed a position that is half a page's and half nothing.
+func decodeGadgetUpdateInputCursor(encoded string) (decodedGadgetUpdateInputCursor, error) {
+	var out decodedGadgetUpdateInputCursor
+
+	keys, err := decodeCursorKeys[keysGadgetUpdateInputCursor](encoded, fingerprintGadgetUpdateInputCursor)
+	if err != nil {
+		return decodedGadgetUpdateInputCursor{}, fmt.Errorf("gadget_update_input cursor: %w", err)
+	}
+
+	if keys.ID == nil {
+		return decodedGadgetUpdateInputCursor{}, fmt.Errorf("gadget_update_input cursor: %w: member %q is missing or null", ErrInvalidCursor, "id")
+	}
+	out.ID = pgtype.UUID(*keys.ID)
+
+	return out, nil
+}
+
 // fingerprintNoopArticleCursor pins the query shape a cursor for "noop_article" is valid
 // under (spec §7.4): the truncated SHA-256 of
 //

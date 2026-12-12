@@ -14,6 +14,21 @@
 #   test, linux, amd64               the whole name is a test or platform word
 #                                    with no underscore: an ordinary file.
 #   load_tests                       ends in "tests", not "test".
+#   gadget + gadget_update_input     GadgetUpdateInput would be declared twice
+#                                    if gadget declared update; it declares
+#                                    only delete. gadget_update_input declares
+#                                    update and no create: the model package
+#                                    gets its UpdateInput type and no
+#                                    CreateInput, the one combination the
+#                                    other fixtures never have.
+#   gadget                           delete is its only write operation: it
+#                                    still has hooks, but no input type.
+#
+# gadget and gadget_update_input are also what lets the equality test in
+# name_collisions_test.go see the write-operation conditions one at a time: a
+# template or a planner that tested create && update, or create || update, in
+# place of the condition validate derives its names from, renders something
+# different from what validate predicts for exactly these two entities.
 entities:
   article:
     fields:
@@ -47,3 +62,11 @@ entities:
     fields:
       id: { type: uuid, pk: true }
     endpoints: [create]
+  gadget:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, delete]
+  gadget_update_input:
+    fields:
+      id: { type: uuid, pk: true }
+    endpoints: [list, update]
