@@ -87,19 +87,25 @@ func TestArticleCursor_RoundTrip(t *testing.T) {
 	}
 }
 
-// TestArticleCursor_DecodesToUTC is the decoder's half of spec §7.5 rule 2.
-// A forged cursor may carry any offset, and what reaches the query must be
-// the value the encoder would have produced: the same instant, in UTC.
-func TestArticleCursor_DecodesToUTC(t *testing.T) {
-	got, err := decodeArticleCursor(b64(articleBody(`"2026-09-11T12:34:56.789012+02:00"`, goodID)))
-	if err != nil {
-		t.Fatalf("decodeArticleCursor: %v", err)
-	}
-	if want := "2026-09-11T10:34:56.789012Z"; got.CreatedAt.Format(time.RFC3339Nano) != want {
-		t.Errorf("decoded created_at = %q, want %q", got.CreatedAt.Format(time.RFC3339Nano), want)
-	}
-	if got.CreatedAt.Location() != time.UTC {
-		t.Errorf("decoded created_at is in %v, want UTC", got.CreatedAt.Location())
+// TestArticleCursor_RejectsAnotherOffset is what is left of spec §7.5 rule 2
+// on the decoder's side. The decoder used to accept a timestamp written with
+// any offset and normalise it to UTC; it now accepts the one spelling the
+// encoder mints (UTC, "Z") and refuses every other as a cursor that is not in
+// canonical form (spec §7.4, issue #71), so that one position has exactly one
+// cursor.
+func TestArticleCursor_RejectsAnotherOffset(t *testing.T) {
+	for _, createdAt := range []string{
+		`"2026-09-11T12:34:56.789012+02:00"`,
+		`"2026-09-11T10:34:56.789012+00:00"`,
+		`"2026-09-11T10:34:56.789012-00:00"`,
+	} {
+		got, err := decodeArticleCursor(b64(articleBody(createdAt, goodID)))
+		if want := "article cursor: invalid cursor: not in canonical form"; errString(err) != want {
+			t.Errorf("decodeArticleCursor(created_at=%s) error = %q, want %q", createdAt, errString(err), want)
+		}
+		if got != (decodedArticleCursor{}) {
+			t.Errorf("decodeArticleCursor(created_at=%s) returned %+v, want the zero cursor", createdAt, got)
+		}
 	}
 }
 
@@ -227,6 +233,7 @@ func TestArticleCursor_Rejects(t *testing.T) {
 	const early = p + "the JSON ends before the cursor object is complete"
 	const shape = p + "minted for another query shape"
 	const trailing = p + "trailing bytes after the cursor object"
+	const canonical = p + "not in canonical form"
 
 	cases := []struct {
 		name   string
@@ -278,6 +285,29 @@ func TestArticleCursor_Rejects(t *testing.T) {
 		{"trailing bracket then garbage", b64(validJSON + "]garbage \x00\x01"), trailing},
 		{"trailing space", b64(validJSON + ` `), trailing},
 		{"trailing newline", b64(validJSON + "\n"), trailing},
+
+		// Everything below decodes to a position the encoder could have
+		// minted, written in a spelling the encoder would not. The decoder
+		// re-encodes what it decoded and compares bytes (spec §7.4, issue
+		// #71), so each of these is refused as a cursor that is not in
+		// canonical form.
+		{"member name in another case", b64(strings.Replace(validJSON, `"v":`, `"V":`, 1)), canonical},
+		{"key member name in upper case", b64(strings.Replace(validJSON, `"created_at":`, `"CREATED_AT":`, 1)), canonical},
+		{"member name written with an escape", b64(strings.Replace(validJSON, `"created_at":`, `"cre\u0061ted_at":`, 1)), canonical},
+		{"duplicated version member", b64(strings.Replace(validJSON, `"v":1,`, `"v":1,"v":1,`, 1)), canonical},
+		{"duplicated key member", b64(strings.Replace(validJSON, `"id":`, `"id":`+goodID+`,"id":`, 1)), canonical},
+		{"key members in the other order", b64(`{"v":1,"f":"` + articleFingerprint + `","k":{"id":` + goodID + `,"created_at":` + goodCreatedAt + `}}`), canonical},
+		{"envelope members in the other order", b64(`{"f":"` + articleFingerprint + `","v":1,"k":{"created_at":` + goodCreatedAt + `,"id":` + goodID + `}}`), canonical},
+		{"whitespace after a colon", b64(strings.Replace(validJSON, `"v":`, `"v": `, 1)), canonical},
+		{"whitespace inside the object", b64(strings.Replace(validJSON, `{"v"`, `{ "v"`, 1)), canonical},
+		{"a timestamp in nanoseconds", b64(articleBody(`"2026-09-11T10:34:56.789012345Z"`, goodID)), canonical},
+		{"a timestamp with a trailing zero in the fraction", b64(articleBody(`"2026-09-11T10:34:56.789010Z"`, goodID)), canonical},
+		{"a timestamp with a zero fraction", b64(articleBody(`"2026-09-11T10:34:56.0Z"`, goodID)), canonical},
+		{"a timestamp at +14:00", b64(articleBody(`"2026-09-11T10:34:56.789012+14:00"`, goodID)), canonical},
+		{"a timestamp at -12:00", b64(articleBody(`"2026-09-10T22:34:56.789012-12:00"`, goodID)), canonical},
+		{"a timestamp whose UTC year is past 9999", b64(articleBody(`"9999-12-31T23:59:59-14:00"`, goodID)), canonical},
+		{"a timestamp whose UTC year is before 0", b64(articleBody(`"0000-01-01T00:00:00+14:00"`, goodID)), canonical},
+		{"base64 trailing bits that are not zero", nonCanonicalBase64(t, valid), canonical},
 	}
 
 	for _, c := range cases {
@@ -296,4 +326,33 @@ func TestArticleCursor_Rejects(t *testing.T) {
 			t.Errorf("%s: rejected but returned %+v, want the zero cursor", c.name, got)
 		}
 	}
+}
+
+// nonCanonicalBase64 returns cursor with the spare low bits of its last
+// base64 digit set. base64's decoder, unless told to be strict, ignores them,
+// so the result decodes to the very payload cursor does: a second spelling of
+// one cursor. It fails the test rather than return something that merely
+// looks different, because a payload whose length leaves no spare bits would
+// make the case that calls it vacuous.
+func nonCanonicalBase64(t *testing.T, cursor string) string {
+	t.Helper()
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	spare := map[int]int{2: 4, 3: 2}[len(cursor)%4] // spare bits of the last digit
+	if spare == 0 {
+		t.Fatalf("a %d-character cursor has no spare base64 bits: pick a sample whose payload is not a multiple of 3 bytes", len(cursor))
+	}
+	i := strings.IndexByte(alphabet, cursor[len(cursor)-1])
+	if i < 0 || i&(1<<spare-1) != 0 {
+		t.Fatalf("the last digit of %q is not a canonical one: its spare bits are not zero", cursor)
+	}
+	forged := cursor[:len(cursor)-1] + string(alphabet[i|1])
+	want, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		t.Fatalf("decoding %q: %v", cursor, err)
+	}
+	got, err := base64.RawURLEncoding.DecodeString(forged)
+	if err != nil || string(got) != string(want) {
+		t.Fatalf("the forged spelling %q does not decode to the same payload (err %v)", forged, err)
+	}
+	return forged
 }

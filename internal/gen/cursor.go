@@ -347,9 +347,13 @@ type cursorKey struct {
 	// EncodeExpr is what that local is assigned from, e.g. "cursorTime(row.CreatedAt.UTC())".
 	EncodeExpr string
 	// DecodeExpr is the decoded cursor's value, from the non-nil wire member
-	// keys.<GoName>. A time.Time is normalised to UTC here: a forged cursor
-	// may carry any offset, and binding a UTC value keeps what reaches the
-	// query identical to what encoding produced (spec §7.5 rule 2).
+	// keys.<GoName>. A time.Time is normalised to UTC and cut to the
+	// microsecond here, so that the value the decoder's final step encodes
+	// again is the one the encoder would have produced from a scanned row
+	// (spec §7.5 rules 1 and 2). A cursor that spelled it otherwise -- another
+	// offset, a nanosecond -- then differs from what that step encodes and is
+	// refused as not in canonical form (spec §7.4, issue #71) instead of
+	// being quietly normalised.
 	DecodeExpr string
 	// EnumCases is the comma-separated list of the enum's declared
 	// constants, package-qualified, or empty for any other type. A value
@@ -457,7 +461,7 @@ func cursorEntityOf(e *ir.Entity) (cursorEntity, error) {
 			// mint the same bytes for the same instant.
 			key.WireType = cursorTimeName
 			key.EncodeExpr = cursorTimeName + "(row." + f.GoName + ".UTC())"
-			key.DecodeExpr = "time.Time(*keys." + f.GoName + ").UTC()"
+			key.DecodeExpr = "time.Time(*keys." + f.GoName + ").UTC().Truncate(time.Microsecond)"
 			out.HasTimeKey = true
 			key.CheckDate = f.Type == ir.FieldTypeDate
 		case ir.FieldTypeUUID:
