@@ -1,0 +1,299 @@
+package store
+
+// This file is not Go source in this repository: it is the test driver
+// TestGeneratedCursor_Full copies, as cursor_full_test.go, into the store
+// package of the `full` fixture's generated module, with __MODEL_IMPORT_PATH__
+// replaced. It is written against that fixture's article and user entities.
+
+import (
+	"encoding/base64"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"__MODEL_IMPORT_PATH__"
+)
+
+// sampleID is the article's primary key throughout, spelled out so the
+// expected JSON below can be asserted as one literal.
+var sampleID = pgtype.UUID{
+	Bytes: [16]byte{0x9f, 0x2c, 0x18, 0x3e, 0x4a, 0x5b, 0x4c, 0x6d, 0x8e, 0x7f, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55},
+	Valid: true,
+}
+
+// sampleArticle is a scanned row as pgx would hand it over, with two
+// deliberate properties: a sub-second timestamp at MICROSECOND precision,
+// which is what timestamptz stores and what a cursor has to carry back
+// unchanged, and a zone that is not UTC, which is what pgx produces when a
+// pool is built without ScanLocation (spec §7.5 rule 2).
+func sampleArticle() *model.Article {
+	return &model.Article{
+		ID:        sampleID,
+		CreatedAt: time.Date(2026, 9, 11, 12, 34, 56, 789012000, time.FixedZone("UTC+2", 2*60*60)),
+	}
+}
+
+const (
+	articleFingerprint = "438049d90cc210822a2f11aa70026b89"
+	goodCreatedAt      = `"2026-09-11T10:34:56.789012Z"`
+	goodID             = `"9f2c183e-4a5b-4c6d-8e7f-001122334455"`
+)
+
+// articleBody is a cursor payload with the two members replaced by the given
+// JSON literals, so that a forged cursor is spelled out byte for byte.
+func articleBody(createdAt, id string) string {
+	return `{"v":1,"f":"` + articleFingerprint + `","k":{"created_at":` + createdAt + `,"id":` + id + `}}`
+}
+
+func b64(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+
+func TestArticleCursor_RoundTrip(t *testing.T) {
+	row := sampleArticle()
+
+	cursor, err := encodeArticleCursor(row)
+	if err != nil {
+		t.Fatalf("encodeArticleCursor: %v", err)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		t.Fatalf("the cursor must be unpadded base64url: %v", err)
+	}
+
+	// The whole payload, as one literal: the member order, the member names
+	// (columns, spec §6.9.2), the fingerprint, the UTC-normalised timestamp and
+	// the lower-case hyphenated uuid are each part of the contract.
+	const wantPayload = `{"v":1,"f":"438049d90cc210822a2f11aa70026b89",` +
+		`"k":{"created_at":"2026-09-11T10:34:56.789012Z",` +
+		`"id":"9f2c183e-4a5b-4c6d-8e7f-001122334455"}}`
+	if string(raw) != wantPayload {
+		t.Errorf("payload =\n%s\nwant\n%s", raw, wantPayload)
+	}
+
+	got, err := decodeArticleCursor(cursor)
+	if err != nil {
+		t.Fatalf("decodeArticleCursor: %v", err)
+	}
+	if want := "2026-09-11T10:34:56.789012Z"; got.CreatedAt.Format(time.RFC3339Nano) != want {
+		t.Errorf("decoded created_at = %q, want %q", got.CreatedAt.Format(time.RFC3339Nano), want)
+	}
+	if got.CreatedAt.Location() != time.UTC {
+		t.Errorf("decoded created_at is in %v, want UTC (spec §7.5 rule 2)", got.CreatedAt.Location())
+	}
+	if got.ID != sampleID {
+		t.Errorf("decoded id = %v, want %v", got.ID, sampleID)
+	}
+}
+
+// TestArticleCursor_DecodesToUTC is the decoder's half of spec §7.5 rule 2.
+// A forged cursor may carry any offset, and what reaches the query must be
+// the value the encoder would have produced: the same instant, in UTC.
+func TestArticleCursor_DecodesToUTC(t *testing.T) {
+	got, err := decodeArticleCursor(b64(articleBody(`"2026-09-11T12:34:56.789012+02:00"`, goodID)))
+	if err != nil {
+		t.Fatalf("decodeArticleCursor: %v", err)
+	}
+	if want := "2026-09-11T10:34:56.789012Z"; got.CreatedAt.Format(time.RFC3339Nano) != want {
+		t.Errorf("decoded created_at = %q, want %q", got.CreatedAt.Format(time.RFC3339Nano), want)
+	}
+	if got.CreatedAt.Location() != time.UTC {
+		t.Errorf("decoded created_at is in %v, want UTC", got.CreatedAt.Location())
+	}
+}
+
+// TestArticleCursor_TrailingZeroSubsecond is spec §7.5 rule 3's hazard,
+// pinned as a value round trip: time.Time's JSON encoding strips trailing
+// zeros, so ".5" and ".500000" are one cursor. What has to survive is the
+// instant.
+func TestArticleCursor_TrailingZeroSubsecond(t *testing.T) {
+	row := sampleArticle()
+	row.CreatedAt = time.Date(2026, 9, 11, 12, 34, 56, 500000000, time.UTC)
+
+	cursor, err := encodeArticleCursor(row)
+	if err != nil {
+		t.Fatalf("encodeArticleCursor: %v", err)
+	}
+	got, err := decodeArticleCursor(cursor)
+	if err != nil {
+		t.Fatalf("decodeArticleCursor: %v", err)
+	}
+	if got.CreatedAt.Nanosecond() != 500000000 {
+		t.Errorf("decoded created_at carries %d ns, want 500000000", got.CreatedAt.Nanosecond())
+	}
+}
+
+// TestArticleCursor_IsDeterministic pins that one row mints one cursor.
+func TestArticleCursor_IsDeterministic(t *testing.T) {
+	first, err := encodeArticleCursor(sampleArticle())
+	if err != nil {
+		t.Fatalf("encodeArticleCursor: %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		again, err := encodeArticleCursor(sampleArticle())
+		if err != nil {
+			t.Fatalf("encodeArticleCursor: %v", err)
+		}
+		if again != first {
+			t.Fatalf("run %d minted %q, want %q", i, again, first)
+		}
+	}
+}
+
+func TestArticleCursor_NilRow(t *testing.T) {
+	_, err := encodeArticleCursor(nil)
+	if got, want := errString(err), "encode article cursor: nil row"; got != want {
+		t.Errorf("encodeArticleCursor(nil) error = %q, want %q", got, want)
+	}
+}
+
+func errString(err error) string {
+	if err == nil {
+		return "<nil>"
+	}
+	return err.Error()
+}
+
+// TestCursorUUID_RejectsNull pins the strict uuid member type's own contract:
+// encoding/json never calls an Unmarshaler for a null landing on a pointer
+// member, but the type does not rely on that.
+func TestCursorUUID_RejectsNull(t *testing.T) {
+	var u cursorUUID
+	if got, want := errString(u.UnmarshalJSON([]byte("null"))), "invalid cursor: a uuid member is not a canonical lower-case UUID string"; got != want {
+		t.Errorf("UnmarshalJSON(null) error = %q, want %q", got, want)
+	}
+	if u.Valid {
+		t.Error("UnmarshalJSON(null) left the value valid")
+	}
+}
+
+// TestCursorTime_RejectsNull is the same pin for the strict timestamp type.
+func TestCursorTime_RejectsNull(t *testing.T) {
+	var c cursorTime
+	if got, want := errString(c.UnmarshalJSON([]byte("null"))), "invalid cursor: a timestamp member is not an RFC 3339 string"; got != want {
+		t.Errorf("UnmarshalJSON(null) error = %q, want %q", got, want)
+	}
+	if !time.Time(c).IsZero() {
+		t.Error("UnmarshalJSON(null) left a value behind")
+	}
+
+	// Not JSON a decoder would ever hand over, but UnmarshalJSON is a method
+	// anyone can call: a non-string whose inside is a valid timestamp is not
+	// one either.
+	for _, raw := range []string{`[2026-09-11T10:34:56Z]`, `x2026-09-11T10:34:56Zx`, `2026-09-11T10:34:56Z`, `"`, ``} {
+		var d cursorTime
+		if got, want := errString(d.UnmarshalJSON([]byte(raw))), "invalid cursor: a timestamp member is not an RFC 3339 string"; got != want {
+			t.Errorf("UnmarshalJSON(%q) error = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+// TestArticleCursor_Rejects is the forged-cursor half. Every case is an error
+// wrapping ErrInvalidCursor -- which httpapi answers 400 invalid_cursor -- with
+// EXACTLY the text below, and none may panic or return a usable position
+// (spec §7.4).
+func TestArticleCursor_Rejects(t *testing.T) {
+	valid, err := encodeArticleCursor(sampleArticle())
+	if err != nil {
+		t.Fatalf("encodeArticleCursor: %v", err)
+	}
+	rawValid, err := base64.RawURLEncoding.DecodeString(valid)
+	if err != nil {
+		t.Fatalf("decoding the valid cursor: %v", err)
+	}
+	validJSON := string(rawValid)
+
+	// A cursor for another entity, minted by that entity's own encoder.
+	otherEntity, err := encodeUserCursor(&model.User{ID: sampleID})
+	if err != nil {
+		t.Fatalf("encodeUserCursor: %v", err)
+	}
+
+	// The same article keys under another entity's fingerprint: the members
+	// are exactly what decodeArticleCursor expects, so nothing but the shape
+	// check can refuse it (spec §7.4, §12).
+	keyCreatedAt := cursorTime(sampleArticle().CreatedAt.UTC())
+	keyID := cursorUUID(sampleID)
+	replayed, err := encodeCursor(fingerprintUserCursor, keysArticleCursor{CreatedAt: &keyCreatedAt, ID: &keyID})
+	if err != nil {
+		t.Fatalf("encodeCursor: %v", err)
+	}
+
+	const p = "article cursor: invalid cursor: "
+	const uuidText = p + "a uuid member is not a canonical lower-case UUID string"
+	const timeText = p + "a timestamp member is not an RFC 3339 string"
+	const unknownMember = p + "the cursor carries a member this version does not know"
+	const early = p + "the JSON ends before the cursor object is complete"
+	const shape = p + "minted for another query shape"
+	const trailing = p + "trailing bytes after the cursor object"
+
+	cases := []struct {
+		name   string
+		cursor string
+		want   string
+	}{
+		{"empty", "", p + "empty"},
+		{"not base64url", "!!!not-base64!!!", p + "not unpadded base64url"},
+		{"padded base64url", base64.URLEncoding.EncodeToString(rawValid), p + "not unpadded base64url"},
+		{"truncated payload", b64(validJSON[:len(validJSON)/2]), early},
+		{"payload short of its last byte", b64(validJSON[:len(validJSON)-1]), early},
+		{"another entity's cursor", otherEntity, shape},
+		{"another entity's fingerprint", replayed, shape},
+		{"tampered fingerprint", b64(strings.Replace(validJSON, articleFingerprint, "00000000000000000000000000000000", 1)), shape},
+		{"tampered fingerprint, one character", b64(strings.Replace(validJSON, articleFingerprint, "0"+articleFingerprint[1:], 1)), shape},
+		{"future format version", b64(strings.Replace(validJSON, `"v":1`, `"v":2`, 1)), p + "format version 2, want 1"},
+		{"version as a string", b64(strings.Replace(validJSON, `"v":1`, `"v":"1"`, 1)), p + `member "v" has the wrong JSON type (string)`},
+		{"timestamp as a number", b64(articleBody(`1789012345`, goodID)), timeText},
+		{"timestamp as a bare date", b64(articleBody(`"2026-09-11"`, goodID)), timeText},
+		{"timestamp as a bool", b64(articleBody(`true`, goodID)), timeText},
+		{"timestamp with an escape in it", b64(articleBody(`"2026-09-11T10:34:56.789012\u005a"`, goodID)), timeText},
+		{"timestamp with a month 13", b64(articleBody(`"2026-13-11T10:34:56Z"`, goodID)), timeText},
+		{"timestamp without a zone", b64(articleBody(`"2026-09-11T10:34:56"`, goodID)), timeText},
+		// The case this driver used to spell as 42, which a length check
+		// rejected: 38 digits is the length of a quoted canonical uuid, so
+		// nothing but the type can refuse it.
+		{"uuid as a 38-digit number", b64(articleBody(goodCreatedAt, `11234567801234012340123401234567890121`)), uuidText},
+		{"uuid as a short number", b64(articleBody(goodCreatedAt, `42`)), uuidText},
+		{"uuid with X for hyphens", b64(articleBody(goodCreatedAt, `"9f2c183eX4a5bX4c6dX8e7fX001122334455"`)), uuidText},
+		{"uuid unhyphenated", b64(articleBody(goodCreatedAt, `"9f2c183e4a5b4c6d8e7f001122334455"`)), uuidText},
+		{"uuid upper-case", b64(articleBody(goodCreatedAt, `"9F2C183E-4A5B-4C6D-8E7F-001122334455"`)), uuidText},
+		{"uuid with a non-hex digit", b64(articleBody(goodCreatedAt, `"9f2c183e-4a5b-4c6d-8e7f-00112233445g"`)), uuidText},
+		{"uuid not a uuid", b64(articleBody(goodCreatedAt, `"nonsense"`)), uuidText},
+		{"uuid as a bool", b64(articleBody(goodCreatedAt, `true`)), uuidText},
+		{"a key is missing", b64(`{"v":1,"f":"` + articleFingerprint + `","k":{"id":` + goodID + `}}`), p + `member "created_at" is missing or null`},
+		{"a key is null", b64(articleBody(goodCreatedAt, `null`)), p + `member "id" is missing or null`},
+		{"an unknown key member", b64(strings.Replace(validJSON, `"id":`, `"title":"x","id":`, 1)), unknownMember},
+		{"an unknown envelope member", b64(strings.Replace(validJSON, `"k":`, `"extra":1,"k":`, 1)), unknownMember},
+		{"keys is not an object", b64(`{"v":1,"f":"` + articleFingerprint + `","k":"created_at"}`), p + `member "k" has the wrong JSON type (string)`},
+		{"not a JSON object", b64(`[1,2,3]`), p + "the cursor is a JSON array, not an object"},
+		{"empty JSON object", b64(`{}`), p + "format version 0, want 1"},
+		{"JSON syntax error", b64(`{"v":1 "f":"x"}`), p + "the cursor is not well-formed JSON"},
+		{"JSON of nothing but whitespace", b64(` `), early},
+		{"JSON null", b64(`null`), p + "format version 0, want 1"},
+		{"trailing object", b64(validJSON + `{}`), trailing},
+		{"trailing closing bracket", b64(validJSON + `]`), trailing},
+		{"trailing closing brace", b64(validJSON + `}`), trailing},
+		{"trailing closing braces", b64(validJSON + `}}}}`), trailing},
+		{"trailing bracket then garbage", b64(validJSON + "]garbage \x00\x01"), trailing},
+		{"trailing space", b64(validJSON + ` `), trailing},
+		{"trailing newline", b64(validJSON + "\n"), trailing},
+	}
+
+	for _, c := range cases {
+		got, err := decodeArticleCursor(c.cursor)
+		if err == nil {
+			t.Errorf("%s: decoded without an error, giving %+v", c.name, got)
+			continue
+		}
+		if !errors.Is(err, ErrInvalidCursor) {
+			t.Errorf("%s: error %q does not wrap ErrInvalidCursor, so httpapi cannot answer 400", c.name, err)
+		}
+		if err.Error() != c.want {
+			t.Errorf("%s: error text\n  %q\nwant\n  %q", c.name, err.Error(), c.want)
+		}
+		if got != (decodedArticleCursor{}) {
+			t.Errorf("%s: rejected but returned %+v, want the zero cursor", c.name, got)
+		}
+	}
+}

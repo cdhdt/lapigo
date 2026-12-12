@@ -144,6 +144,71 @@ func declarationSet(s *ir.Schema) map[string][]string {
 	}
 	byPackage[packageHooks] = sorted(hooks)
 
+	// store, as rendered by templates/store_cursor.tmpl (step 7's cursor
+	// codec, spec §7.4): per entity that declares `list`, its fingerprint
+	// constant, its wire and decoded cursor types, and its encoder and
+	// decoder; plus the fixed envelope, encoder and decoder they are built
+	// on.
+	//
+	// The fixed names are appended only when at least one entity lists,
+	// because the file itself is emitted only then (planStoreCursorFiles's
+	// doc comment says why it is not emitted unconditionally the way
+	// model/optional.go is). Predicting them unconditionally would fail
+	// direction 2 of the equality test on a schema that never paginates --
+	// no_list is exactly that fixture.
+	//
+	// The rest of the package -- <Entity>Store and its methods,
+	// <Entity>ListQuery, scan<Entity> -- is still pendingDeclarations', and
+	// so is httpapi in full.
+	var store []string
+	hasUUIDKey, hasTimeKey := false, false
+	for _, e := range s.Entities {
+		if !e.HasList() {
+			continue
+		}
+		for _, k := range e.Sort.Keys {
+			hasUUIDKey = hasUUIDKey || k.Field.Type == ir.FieldTypeUUID
+			hasTimeKey = hasTimeKey || k.Field.Type == ir.FieldTypeTimestamp || k.Field.Type == ir.FieldTypeDate
+		}
+		// Spelled out in full rather than read from cursorIdents: this is
+		// the table the rendered output is compared AGAINST, and a table
+		// that asked the generator for its own names would agree with it
+		// whatever it emitted.
+		g := e.GoName
+		store = append(store,
+			"fingerprint"+g+"Cursor",
+			"keys"+g+"Cursor",
+			"decoded"+g+"Cursor",
+			"encode"+g+"Cursor",
+			"decode"+g+"Cursor",
+		)
+	}
+	if len(store) != 0 {
+		// The fixed names come from cursorFixedNames, the list the structural
+		// collision tests read as well: a name added to the template and not
+		// to that list fails the equality test, and a name added to the
+		// list and not to the template fails it too.
+		store = append(store, cursorFixedNames...)
+		// The strict uuid and time wire types exist only when some listing
+		// entity sorts on one (cursorUUIDName, cursorTimeName), and with
+		// them their two methods each.
+		if hasUUIDKey {
+			store = append(store,
+				cursorUUIDName,
+				cursorUUIDName+".MarshalJSON",
+				cursorUUIDName+".UnmarshalJSON",
+			)
+		}
+		if hasTimeKey {
+			store = append(store,
+				cursorTimeName,
+				cursorTimeName+".MarshalJSON",
+				cursorTimeName+".UnmarshalJSON",
+			)
+		}
+		byPackage[packageStore] = sorted(store)
+	}
+
 	return byPackage
 }
 
@@ -163,11 +228,13 @@ func declarationSet(s *ir.Schema) map[string][]string {
 //
 // What this list deliberately does NOT enumerate: the method sets of the
 // fixed per-package types the spec names without naming their methods --
-// store's cursor encoder, decoder and decode-error type (spec §7.4), and
-// httpapi's router constructor and request-id middleware (spec §6.2, §6.9.6).
-// Their identifiers are not stated anywhere yet, so predicting them here
-// would be inventing a contract rather than recording one; they enter the
-// table with the commit that names them.
+// httpapi's router constructor and request-id middleware (spec §6.2,
+// §6.9.6). Their identifiers are not stated anywhere yet, so predicting them
+// here would be inventing a contract rather than recording one; they enter
+// the table with the commit that names them. Store's cursor codec was the
+// other entry of that list until issue #28 named its identifiers, which is
+// the move this mechanism exists to force: they are in declarationSet now,
+// gated on `list` exactly as the template gates them.
 func pendingDeclarations(s *ir.Schema) map[string][]string {
 	byPackage := map[string][]string{}
 	if s == nil {
@@ -175,12 +242,13 @@ func pendingDeclarations(s *ir.Schema) map[string][]string {
 	}
 
 	// model has no remaining rows: the two input types' Validate methods
-	// (spec §5.6, §6.5) moved into declarationSet with this commit (issue
-	// #28) -- the only row this table predicted for model, now that
-	// model_entity.tmpl actually renders them.
+	// (spec §5.6, §6.5) moved into declarationSet with issue #28 -- the only
+	// row this table predicted for model, now that model_entity.tmpl actually
+	// renders them.
 	//
-	// store's fixed row is the cursor codec, whose identifiers spec §7.4
-	// does not name; see the doc comment.
+	// store's remaining rows are the store type itself and its methods. Its
+	// fixed row -- the cursor codec of spec §7.4 -- moved into declarationSet
+	// with issue #28 too, which is why nothing fixed is left here.
 	var store []string
 	// httpapi's fixed row: respondError is the one identifier spec §6.7
 	// names outright.
@@ -189,27 +257,37 @@ func pendingDeclarations(s *ir.Schema) map[string][]string {
 	for _, e := range s.Entities {
 		g := e.GoName
 
-		store = append(store, g+"Store", "scan"+g)
+		storeType, scan, listQuery := storeTypeIdents(g)
+		store = append(store, storeType, scan)
 		if e.HasList() {
-			store = append(store, g+"ListQuery", g+"Store.List")
+			store = append(store, listQuery, storeType+".List")
 		}
 		if e.HasGet() {
-			store = append(store, g+"Store.Get")
+			store = append(store, storeType+".Get")
 		}
 		if e.HasCreate() {
-			store = append(store, g+"Store.Create")
+			store = append(store, storeType+".Create")
 		}
 		if e.HasUpdate() {
-			store = append(store, g+"Store.Update")
+			store = append(store, storeType+".Update")
 		}
 		if e.HasDelete() {
-			store = append(store, g+"Store.Delete")
+			store = append(store, storeType+".Delete")
 		}
 	}
 
 	byPackage[packageStore] = sorted(store)
 	byPackage[packageHTTPAPI] = sorted(httpapi)
 	return byPackage
+}
+
+// storeTypeIdents returns the three package-level names spec §5.6 gives the
+// store type's own rows for an entity whose Go name is g: <E>Store, scan<E>
+// and <E>ListQuery. One function, read by pendingDeclarations and by the
+// collision tests, so that the families those tests check a fixed name
+// against are the ones the table predicts.
+func storeTypeIdents(g string) (storeType, scan, listQuery string) {
+	return g + "Store", "scan" + g, g + "ListQuery"
 }
 
 // writeOperationsOf returns the write operations e generates hooks for, in a

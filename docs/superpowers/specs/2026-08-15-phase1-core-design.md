@@ -854,8 +854,11 @@ purpose: `internal/validate`'s `reservedMethodNames` is a list of *method* names
 types), so a table that predicted only types would leave §10's debt exactly
 where it was. Unexported names are in the set for the opposite reason — a
 generated `scanArticle` row helper is a real declaration and its drift is real
-drift — and including them costs the collision check nothing, since a
-schema-derived name is always export-cased and can never equal one.
+drift. Nothing about casing keeps a schema-derived name from equalling a fixed
+one: `store`'s cursor codec derives unexported names from the schema, and the
+first scheme for them (`<e>Cursor`, `encode<E>Cursor`) collided with the fixed
+`encodeCursor` for an entity named `encode`. What does is the construction
+described under the table's `store` rows below.
 
 For every entity with Go name `E`, and every enum field of that entity with Go
 name `F`, **conditioned on that entity's endpoint set** (§6.2's escape hatch 4
@@ -864,7 +867,7 @@ means the set is not fixed):
 | Package | Always | Only when |
 |---|---|---|
 | `model` | `E`, `EF`, one `EF<Value>` per enum member | `ECreateInput` (step 6) and `ECreateInput.Validate` (step 7) — `HasCreate()`; `EUpdateInput` (step 6) and `EUpdateInput.Validate` (step 7) — `HasUpdate()` |
-| `store` | `EStore`, `scanE` | `EListQuery` and `EStore.List` — `HasList()`; `EStore.Get` — `HasGet()`; `EStore.Create` — `HasCreate()`; `EStore.Update` — `HasUpdate()`; `EStore.Delete` — `HasDelete()` |
+| `store` | `EStore`, `scanE` | `fingerprintECursor`, `keysECursor`, `decodedECursor`, `encodeECursor`, `decodeECursor` — `HasList()` (the cursor codec, step 7, landed); `EListQuery` and `EStore.List` — `HasList()`; `EStore.Get` — `HasGet()`; `EStore.Create` — `HasCreate()`; `EStore.Update` — `HasUpdate()`; `EStore.Delete` — `HasDelete()` |
 | `hooks` | — | `EHooks`, `NoopEHooks`, and one method trio per generated write operation — `HasCreate()`, `HasUpdate()`, `HasDelete()` respectively |
 | `httpapi` | lands with step 8 | — |
 
@@ -885,7 +888,7 @@ and every package has one:
 | Package | Fixed |
 |---|---|
 | `model` | `Optional[T]` and its methods (§6.5); `ValidationError` and its `Error` method (§6.5, §6.7). Files `optional.go` and `validate.go` |
-| `store` | the cursor encoder, decoder and decode-error type (§7.4) |
+| `store` | the cursor codec (§7.4), emitted only when some entity declares `list`: `ErrInvalidCursor`, `cursorEnvelope`, `cursorFormatVersion`, `encodeCursor`, `decodeCursorKeys`, and, only when a listing entity sorts on a uuid or on a timestamp or date, the strict wire types `cursorUUID` and `cursorTime` with their `MarshalJSON` and `UnmarshalJSON` |
 | `hooks` | `Error`, its `Error` method, `NewValidationError` (§6.4) |
 | `httpapi` | the router constructor (§6.2), the request-id middleware (§6.9.6), `respondError` (§6.7) |
 
@@ -906,10 +909,46 @@ may land on; an identifier is). The table of fixed names lives in
 `internal/validate` and is linked to the templates the same way the rest of
 §5.6 is: `internal/gen` renders the schema with **no entities**, which by
 construction produces exactly the fixed set, and asserts the table equals it
-in both directions. `model` is the only package with a row so far; `store` and
-`httpapi` add theirs with the commit that gives them fixed declarations, and
-`hooks`' (`Error`, `NewValidationError`, `error.go`) is on an explicit
-inventory until then, so a package cannot become fixed and be forgotten.
+in both directions. `model` is the only package with a row so far; `httpapi`
+adds its own with the commit that gives it fixed declarations, and `hooks`'
+(`Error`, `NewValidationError`, `error.go`) is on an explicit inventory until
+then, so a package cannot become fixed and be forgotten. `store` has fixed
+names but no row: its cursor codec is emitted only when some entity declares
+`list`, so the empty schema does not render it, and the next paragraph says why
+no schema-derived name can collide with it.
+
+**`store`'s derived cursor names collide with nothing, by construction rather
+than by check.** The validator compares entities and enums, and it cannot see
+`store` identifiers at all, so the guarantee has to live in how the names are
+built. Each of the five is `prefix + E + "Cursor"`, where the prefix is one of
+`fingerprint`, `keys`, `decoded`, `encode`, `decode` — a non-empty run of
+lower-case letters — and `E` is the entity's Go name. That is sufficient for
+every pair of identifiers the schema grammar admits (`^[A-Za-z_][A-Za-z0-9_]*$`,
+then `goName`):
+
+1. A Go name is never empty, holds only ASCII letters and digits (the
+   conversion drops every underscore), and never begins with a lower-case
+   letter.
+2. So the leading run of lower-case letters in a derived name is exactly its
+   prefix, which identifies the family: two families never meet.
+3. Stripping the prefix and the `Cursor` suffix returns `E` exactly: within a
+   family two entities never meet, and `article` and `encode_article` yield
+   `encodeArticleCursor` and `encodeEncodeArticleCursor`.
+4. A fixed name is not of that form — its leading lower-case run is not a
+   family prefix, or its middle is empty (`encodeCursor`), and a Go name is not
+   empty. The store type's own names are out of reach too: `EStore` and
+   `EListQuery` begin with a character that is not a lower-case letter — an
+   upper-case letter, or a digit when the Go name begins with one — which no
+   derived cursor name does, and `scanE`'s prefix is not one of the five. The
+   other direction, a *fixed* name that is itself `EStore`, `scanE` or
+   `EListQuery` for some `E` (`scanRow` for an entity `row`), is checked
+   structurally against every fixed name by
+   `TestStoreFixedNames_CannotBeStoreDerived`.
+
+`TestCursorNames_AreInjective` runs the claim over every join of up to three
+words an entity could be named with, and its premises have tests of their own
+(`TestGoNameShape_HoldsForEveryIdentifier`, `TestCursorFamilyPrefixes_*`,
+`TestCursorFixedNames_CannotBeDerived`).
 
 **A package whose templates do not exist yet is listed as pending, and
 contributes no fixture to the matrix until it does.** `store` lands at step 7 and
@@ -1563,7 +1602,7 @@ Two mechanical consequences for the templates:
 
 ```json
 { "items": [ { "id": "…", "title": "…" } ],
-  "next": "eyJ2IjoxLCJlIjoiYXJ0aWNsZSI…" }
+  "next": "eyJ2IjoxLCJmIjoiNDM4MDQ5ZDkwY2MyMTA4MjJh…" }
 ```
 
 - **`items` is never `null`.** A nil Go slice marshals to `null`, and a client
@@ -2157,3 +2196,5 @@ A change here is a change to the contract — record it, do not make it silently
 | 2026-09-10 | §2.2 | `Endpoint.Path` is removed; `Entity` gained `Path(kind EndpointKind) string`, computed from `Kind`, `Table` and `PK.Column`. The single-resource wildcard is named after `PK.Column`, never hardcoded to `"{id}"` | Issue #47: `Path` was a stored field whose only inputs were `Kind`, `Entity.Table` and `Entity.PK.Column`, the exact shape `Field.GoType`/`PgType` already refuse for the same reason (§2.2's own field.go rationale). Worse, `buildEndpoints` runs during entity resolution, before a `belongsTo` PK's `Column` is finalised in `resolvePendingRelations`' fixed point, so a stored `Path` risked freezing a placeholder. A hardcoded `{id}` wildcard also bound a decoded path value to the wrong column on any entity whose PK was not literally named `id` — e.g. `slug`. |
 | 2026-09-11 | §10, §5.6 | Step 6's row grows to include `model.Optional[T]` (all three states, all six methods) and the `CreateInput`/`UpdateInput` struct types — membership and member type only, not `Validate`. Step 7's row narrows to input validation, the store, the cursor codec and the keyset predicate. §5.6's table now attributes `ECreateInput`/`EUpdateInput` to step 6 and `ECreateInput.Validate`/`EUpdateInput.Validate` to step 7 | Issue #62, building step 6 (#27): §6.3's hook signatures name `*model.<Entity>CreateInput`/`UpdateInput` directly, and those two Go identifiers have to resolve for `internal/gen/compile_test.go`'s `go build ./...` to pass. Measured directly against the `full` and `no_list` fixtures (both declare `create`/`update`) with the hooks templates in place and nothing else changed: `full/internal/gen/hooks/article.go:22:57: undefined: model.ArticleCreateInput`, repeated for `ArticleUpdateInput`, `EventCreateInput` and `EventUpdateInput`. The old row order — "7 depends on 6" while 6 needs 7's own types to compile — was backwards, not merely incomplete: a step whose own package cannot type-check is not a step boundary, and `make check` is meant to be green at every one. Stubbing empty structs to force a green build instead was rejected: it would have `model`-package, `HasCreate()`-gated declarations originate from step 6's commit while §5.6 and `names.go` explicitly earmarked them for step 7's, and would ship a type with none of §6.5's actual content (no member carried the field it is named for). `Validate` stays step 7's because nothing about hooks needs it, and because it is still the first method §5.6's table predicts on a receiver `internal/validate`'s `reservedMethodNames` covers — step 6's hooks live on `<Entity>Hooks`/`Noop<Entity>Hooks`, receivers that carry no entity field, so §5.6's own containment debt (its "what this does not yet check") first becomes checkable in step 7, unmoved by this change. |
 | 2026-12-12 | §5.6 | The `model` fixed row gains `ValidationError` and its `Error` method and names the two fixed files, `optional.go` and `validate.go`; the validator now rejects any entity or enum-field name whose Go identifier, or whose generated file name (case-insensitively), equals a fixed one, and the table of fixed names is linked to the templates by rendering the empty schema | Review of PR #65 (issue #28): `ValidationError` joined the fixed set with no row in this table and no check, and §5.6's "reject, never mangle" did not reach it. Measured with `go build` and `Generate` on schemas the validator accepted: an entity `validation_error`, or an entity `validation` with an enum field `error`, gave `ValidationError redeclared`; an entity `validate` gave `two output files claim the path "internal/gen/model/validate.go"`; an entity `optional` already did the same with `optional.go`, and was unreported since step 6. |
+| 2026-12-12 | §7.4, §6.9.3, §5.6 | (a) The fingerprint covers the **declared** filter set — every `filters:` entry, sorted by name — and not the combination a request happens to use; it is a generation-time constant. (b) §6.9.3's example cursor decoded to `{"v":1,"e":"article"…`, a member `e` that §7.4's format (`v`, `f`, `k`) does not have; the example now decodes to `{"v":1,"f":"438049d90cc210822a…`, the real prefix of `article`'s cursor in the `full` fixture. (c) `store`'s cursor identifiers are all `prefix + E + "Cursor"` with one of five lower-case prefixes, and §5.6 now states why no schema can make one collide with another or with a fixed name | Review of PR #64. (a) §7.4's "filters sorted by name, values in declaration order" can be read as the filters of the query or the filters of the entity. Per-query would make the fingerprint a per-request computation and would reject a cursor the moment `?status=` changed between pages, which §7.4 treats as a valid position, not an error; the declared set is a constant, and a changed filter *list* changes it, which is what retires cursors minted under another shape. (b) Revision 2's example was written before the format was; decoding its prefix with `base64` showed the stray member. (c) Three schemas validated clean and generated a `store` package that did not compile — entity `encode` (`encodeCursor` redeclared by the entity's type), entity `decode` (`decodeCursorKeys`), and entities `article` + `encode_article` (`encodeArticleCursor`) — because the first scheme's suffix-only forms let one entity's Go name absorb another family's prefix, and §5.6's claim that a derived name "can never equal" a fixed one rested on casing the cursor codec's unexported names do not have. A Go name is never empty, holds no underscore and never begins with a lower-case letter, so a lower-case prefix is the leading lower-case run of its name and the Go name is what remains between prefix and suffix; `TestCursorNames_AreInjective` checks every join of up to three hostile words and was seen to refuse the old scheme. |
+| 2026-12-12 | §7.4, §5.6 | Every error the generated cursor decoder returns carries the decoder's own text and none of `encoding/json`'s or `time`'s: it classifies the standard library's failure (end of input, syntax, wrong JSON type, unknown member, anything else) and prints a fixed sentence, and a timestamp or date key travels as a strict `cursorTime` the way a uuid travels as `cursorUUID`. §5.6's `store` fixed row gains `cursorUUID` and `cursorTime`, each declared only when some listing entity sorts on one. The unknown member's name is no longer echoed back | Second review of PR #64: under Go 1.27 `TestGeneratedCursor_Full` failed on a timestamp sent as a number or a boolean. Go 1.26 returns `Time.UnmarshalJSON`'s raw error (`input is not a JSON string`) and Go 1.27 a `*json.UnmarshalTypeError`, so the text of the generated API's error depended on the Go version its user built with; `unexpected EOF`, `json: unknown field "…"` and the `time` parse error were passed through the same way. The same review added `scanRow`, `DBStore` and `PostListQuery` to the fixed names by hand and the suite stayed green, because the injectivity test only sees its own vocabulary; the fixed names are now checked structurally against `scan<E>`, `<E>Store` and `<E>ListQuery`, and §5.6's claim about those names is corrected for a Go name that begins with a digit. |
