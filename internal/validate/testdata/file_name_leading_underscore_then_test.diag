@@ -1,0 +1,4 @@
+lapigo.yaml:2:3: entity "_x_test" is written to file "_x_test.go", which the Go toolchain ignores
+   2 |   _x_test:
+     |   ^^^^^^^
+   rename it so its name does not begin with an underscore: the Go toolchain skips every file whose name begins with "_" (spec §5.6)

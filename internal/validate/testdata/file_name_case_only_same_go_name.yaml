@@ -1,0 +1,7 @@
+entities:
+  abc:
+    fields:
+      id: { type: uuid, pk: true }
+  Abc:
+    fields:
+      id: { type: uuid, pk: true }

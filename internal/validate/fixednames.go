@@ -240,10 +240,20 @@ func entityFile(e *ir.Entity) packageFile {
 // that already (validateLeadingDigits), and a name that has to change anyway
 // is not blamed a second time for a property of the spelling it is about to
 // lose. Same convention as the collision comparison's.
+//
+// Two entities with one Go name are not compared for their files either:
+// `abc` and `Abc` both produce `Abc`, which validatePackageNames already
+// reports on the same span, and renaming either one fixes the file names too.
+// A second diagnostic on the name, for the same rename, is the double report
+// the collision comparison's builtOn rule avoids (issue #98).
 func validateEntityFileNames(schema *ir.Schema, file string, diags *diag.Diagnostics) {
+	type seenFile struct {
+		packageFile
+		goName string
+	}
 	// Keyed by the lower-cased name: identifiers are ASCII (internal/parse's
 	// identifier grammar), so ToLower is the same fold the filesystems use.
-	seen := make(map[string]packageFile, len(schema.Entities))
+	seen := make(map[string]seenFile, len(schema.Entities))
 	for _, e := range schema.Entities {
 		if beginsWithDigit(e.GoName) {
 			continue
@@ -262,7 +272,10 @@ func validateEntityFileNames(schema *ir.Schema, file string, diags *diag.Diagnos
 		key := strings.ToLower(f.name)
 		prior, ok := seen[key]
 		if !ok {
-			seen[key] = f
+			seen[key] = seenFile{f, e.GoName}
+			continue
+		}
+		if e.GoName == prior.goName {
 			continue
 		}
 		diags.Add(diag.Diagnostic{

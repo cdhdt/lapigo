@@ -37,6 +37,10 @@ func TestGoToolchainFileIssue(t *testing.T) {
 		{"article.go", nil},
 		{"user_profile.go", nil},
 		{"load_tests.go", nil},
+		// Only a final word `test` makes a test file: a word that merely ends
+		// in it (`contest`, `latest`) is an ordinary name (issue #102).
+		{"speed_contest.go", nil},
+		{"a_latest.go", nil},
 		{"test.go", nil},
 		{"linux.go", nil},
 		{"amd64.go", nil},
@@ -195,7 +199,7 @@ func TestKnownPlatformWords_EqualTheToolchainsLists(t *testing.T) {
 // constrained file "excluded", and `_test.go` files land in TestGoFiles, so
 // "built as an ordinary source file" is exactly membership of GoFiles.
 func TestGoToolchainFileIssue_AgreesWithGoBuild(t *testing.T) {
-	words := []string{"", "a", "test", "tests", "linux", "windows", "amd64", "arm64", "arm", "wasm", "unix", "js", "x86"}
+	words := []string{"", "a", "test", "tests", "contest", "linux", "windows", "amd64", "arm64", "arm", "wasm", "unix", "js", "x86"}
 	var names []string
 	var gen func(parts []string)
 	gen = func(parts []string) {
