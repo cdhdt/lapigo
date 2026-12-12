@@ -60,6 +60,20 @@ var goldenCases = []string{
 	"pk_bigint_create",
 	"pk_string_create",
 	"pk_belongs_to_create",
+
+	// Issue #85: when `sort:` is omitted the parser synthesizes `[-<pk>]`
+	// (spec §3.3), so a primary key whose type may not be a sort key is
+	// rejected at the key's own declaration -- the only place anything was
+	// written -- with a hint naming the real fixes, not "remove it from
+	// `sort`". pk_float_explicit_sort_no_list pins that a `sort:` the author
+	// did write is still checked where it was written, even with no `list`;
+	// pk_float_create_default_sort is the default-endpoints case, which also
+	// trips the `create` rule of spec §3.2.
+	"pk_float_default_sort",
+	"pk_decimal_default_sort",
+	"pk_json_default_sort",
+	"pk_float_create_default_sort",
+	"pk_float_explicit_sort_no_list",
 	"sort_key_mutable_warning", // a warning, not an error -- see TestValidate_WarningDoesNotBlockGeneration
 
 	// version_sort_key_mutable_warning is issue #46's trap check: a
@@ -327,6 +341,15 @@ var successFixtures = map[string]bool{
 	// the same bigint key, but the entity lists no `create`, so nothing needs
 	// to mint the key and the schema stays legal.
 	"pk_bigint_no_create_ok": true,
+
+	// The success counterparts of the pk_*_default_sort fixtures: with no
+	// `list` nothing is paginated, so the synthesized sort is not checked
+	// (issue #85), and with an explicit `sort:` on a unique, sortable field
+	// the key's own type no longer matters.
+	"pk_float_no_list_ok":       true,
+	"pk_decimal_no_list_ok":     true,
+	"pk_json_no_list_ok":        true,
+	"pk_float_explicit_sort_ok": true,
 
 	// declared_indexes_valid is the success counterpart of the four index
 	// fixtures above: two declared entries over the same filter pair in
