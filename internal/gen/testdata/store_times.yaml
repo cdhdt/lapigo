@@ -1,0 +1,18 @@
+# store_times is the store package's corpus fixture for the one scan branch the
+# other fixtures cannot tell from its absence (step 7 plan, task 1): a NULLABLE
+# timestamp. scan<E> converts every time.Time it reads to UTC (spec §7.5 rule
+# 2); for a nullable column that is a pointer to convert, and the only nullable
+# time in full and store_shapes is a `date`, which pgx scans in UTC whatever
+# the host's zone. A timestamptz is what a host's zone changes.
+#
+# It carries all four time shapes -- timestamp and date, nullable and not --
+# and nothing else, so that a failure here is about time.
+entities:
+  reading:
+    fields:
+      id:        { type: uuid, pk: true }
+      taken_at:  { type: timestamp, required: true }
+      synced_at: { type: timestamp }
+      day:       { type: date, required: true }
+      closed_on: { type: date }
+    endpoints: [get]
