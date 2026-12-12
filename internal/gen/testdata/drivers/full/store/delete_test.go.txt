@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"reflect"
 	"sync"
@@ -304,6 +305,7 @@ type deleteSpy struct {
 	beforeCtx    context.Context
 	beforeID     pgtype.UUID
 	beforeSaw    int // rows of the key visible in the transaction when BeforeDelete ran
+	afterCtx     context.Context
 	afterRow     *model.Article
 	afterSaw     int // the same, in AfterDelete
 	committedCtx context.Context
@@ -327,7 +329,7 @@ func (h *deleteSpy) BeforeDelete(ctx context.Context, tx pgx.Tx, id pgtype.UUID)
 
 func (h *deleteSpy) AfterDelete(ctx context.Context, tx pgx.Tx, a *model.Article) error {
 	h.calls = append(h.calls, "AfterDelete")
-	h.afterRow = a
+	h.afterCtx, h.afterRow = ctx, a
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM articles WHERE id = $1`, a.ID).Scan(&h.afterSaw); err != nil {
 		return err
 	}
@@ -362,7 +364,9 @@ func TestArticleDelete_HookOrder(t *testing.T) {
 	h := &deleteSpy{other: other}
 	callerCtx := context.WithValue(context.Background(), deleteCtxKey{}, "caller")
 	id := mustUUID(t, delArticleID)
+	start := time.Now()
 	got, err := (&ArticleStore{DB: c, Hooks: h}).Delete(callerCtx, id, nil)
+	end := time.Now()
 	if err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
@@ -389,17 +393,162 @@ func TestArticleDelete_HookOrder(t *testing.T) {
 		t.Errorf("another connection saw %d rows from AfterDeleteCommitted, want 0: it runs after the commit", h.committedSaw)
 	}
 
-	d, ok := h.beforeCtx.Deadline()
-	if !ok {
-		t.Error("BeforeDelete ran without a deadline: the store's timeout covers the transaction's hooks")
-	} else if left := time.Until(d); left < 4*time.Second || left > queryTimeout {
-		t.Errorf("BeforeDelete's deadline is %v away, want within (4s, %v]", left, queryTimeout)
-	}
+	// The store's timeout covers the whole transaction (spec §6.8, plan B.8):
+	// both hooks that run inside it get the deadline, 5 s from the call.
+	assertDelDeadline(t, "BeforeDelete", ctxDeadline(h.beforeCtx), start, end)
+	assertDelDeadline(t, "AfterDelete", ctxDeadline(h.afterCtx), start, end)
 	if _, ok := h.committedCtx.Deadline(); ok {
 		t.Error("AfterDeleteCommitted ran under the store's deadline, want the caller's context, which has none")
 	}
 	if v := h.committedCtx.Value(deleteCtxKey{}); v != "caller" {
 		t.Errorf("AfterDeleteCommitted's context carries %v, want the caller's value", v)
+	}
+}
+
+// ctxDeadline returns the deadline of ctx, the zero time when it has none.
+func ctxDeadline(ctx context.Context) time.Time {
+	d, _ := ctx.Deadline()
+	return d
+}
+
+// assertDelDeadline fails unless d is the store's deadline for a call that
+// began at start and returned at end, whose caller's context had none: 5 s
+// after the call began. A zero d is a statement or hook that ran without the
+// store's timeout, under the caller's context.
+func assertDelDeadline(t *testing.T, what string, d, start, end time.Time) {
+	t.Helper()
+
+	if d.IsZero() {
+		t.Errorf("%s ran without a deadline: the store's timeout covers the whole transaction", what)
+		return
+	}
+	if d.Before(start.Add(queryTimeout)) || d.After(end.Add(queryTimeout)) {
+		t.Errorf("%s ran under the deadline %v, want %v after the call, which began in [%v, %v]", what, d, queryTimeout, start, end)
+	}
+}
+
+// delTxDB is a DB that tells the statements run through itself from those run
+// through the transaction it begins. Every driver's DB is a single *pgx.Conn,
+// and a statement sent on that connection while a transaction is open joins
+// it, so on a bare connection a Delete that forgot the transaction still
+// passes every test about its outcome. Here the two lists are what a pool
+// would make of the difference: a statement in Direct would be on another
+// connection, autocommitted, out of reach of a rollback.
+type delTxDB struct {
+	Inner  DB
+	Direct []recordedQuery // statements sent through the DB itself
+	InTx   []recordedQuery // statements sent through the transaction, in order
+}
+
+func (d *delTxDB) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := d.Inner.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &delTx{Tx: tx, db: d}, nil
+}
+
+func (d *delTxDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	d.Direct = append(d.Direct, recordedQuery{SQL: sql, Args: args, Deadline: ctxDeadline(ctx)})
+	return d.Inner.Query(ctx, sql, args...)
+}
+
+func (d *delTxDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	d.Direct = append(d.Direct, recordedQuery{SQL: sql, Args: args, Deadline: ctxDeadline(ctx)})
+	return d.Inner.QueryRow(ctx, sql, args...)
+}
+
+type delTx struct {
+	pgx.Tx
+	db *delTxDB
+}
+
+func (x *delTx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	x.db.InTx = append(x.db.InTx, recordedQuery{SQL: sql, Args: args, Deadline: ctxDeadline(ctx)})
+	return x.Tx.Exec(ctx, sql, args...)
+}
+
+func (x *delTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	x.db.InTx = append(x.db.InTx, recordedQuery{SQL: sql, Args: args, Deadline: ctxDeadline(ctx)})
+	return x.Tx.Query(ctx, sql, args...)
+}
+
+func (x *delTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	x.db.InTx = append(x.db.InTx, recordedQuery{SQL: sql, Args: args, Deadline: ctxDeadline(ctx)})
+	return x.Tx.QueryRow(ctx, sql, args...)
+}
+
+// The DELETE is sent through the transaction the hooks run in, not through the
+// store's DB, and under the store's deadline: the three statements (the
+// hooks' two counts around it) are in the transaction, in order, each with the
+// 5 s deadline, and nothing went through the DB itself. Spec §6.4: a hook's
+// failure takes the DELETE back only if they share the transaction.
+func TestArticleDelete_StatementRunsInTheHooksTransaction(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	id := mustUUID(t, delArticleID)
+	const countSQL = `SELECT count(*) FROM articles WHERE id = $1`
+
+	cases := []struct {
+		name    string
+		ifMatch *int32
+		version int32
+		sql     string
+		args    []any
+	}{
+		{"without If-Match", nil, 1, deleteArticleSQL, []any{id}},
+		{"with If-Match", ptr(int32(4)), 4, deleteArticleVersionedSQL, []any{id, int32(4)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			delInsertArticle(t, c, delArticleID, tc.version)
+			db := &delTxDB{Inner: c}
+			start := time.Now()
+			_, err := (&ArticleStore{DB: db, Hooks: &deleteSpy{}}).Delete(context.Background(), id, tc.ifMatch)
+			end := time.Now()
+			if err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+
+			if len(db.Direct) != 0 {
+				t.Errorf("%d statements went through the DB itself, want 0 (they would autocommit on another connection of a pool): %v", len(db.Direct), db.Direct)
+			}
+			want := []recordedQuery{
+				{SQL: countSQL, Args: []any{id}},
+				{SQL: tc.sql, Args: tc.args},
+				{SQL: countSQL, Args: []any{id}},
+			}
+			assertDeleteQueries(t, "in the transaction", db.InTx, want)
+			for i, q := range db.InTx {
+				assertDelDeadline(t, fmt.Sprintf("statement %d", i), q.Deadline, start, end)
+			}
+		})
+	}
+}
+
+// The same for an entity with no version, whose statement is a different line
+// of the template.
+func TestUserDelete_StatementRunsInTheHooksTransaction(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	if _, err := c.Exec(context.Background(), `INSERT INTO users (id, email, handle) VALUES ($1, 'ada@example.com', 'ada')`, delAuthorID); err != nil {
+		t.Fatalf("inserting the user: %v", err)
+	}
+	id := mustUUID(t, delAuthorID)
+
+	db := &delTxDB{Inner: c}
+	start := time.Now()
+	_, err := (&UserStore{DB: db}).Delete(context.Background(), id)
+	end := time.Now()
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if len(db.Direct) != 0 {
+		t.Errorf("%d statements went through the DB itself, want 0: %v", len(db.Direct), db.Direct)
+	}
+	assertDeleteQueries(t, "in the transaction", db.InTx, []recordedQuery{{SQL: deleteUserSQL, Args: []any{id}}})
+	if len(db.InTx) == 1 {
+		assertDelDeadline(t, "the DELETE", db.InTx[0].Deadline, start, end)
 	}
 }
 
