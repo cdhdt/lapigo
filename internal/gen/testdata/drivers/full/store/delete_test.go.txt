@@ -405,6 +405,91 @@ func TestArticleDelete_HookOrder(t *testing.T) {
 	}
 }
 
+// deleteSQLFailHook is a deleteSpy whose AfterDelete runs a statement the
+// database refuses (an article of an author that does not exist: 23503) inside
+// the transaction. It hands the error back, or, when swallow is set, drops it
+// and returns nil, which is what a hook that logs a failed statement and moves
+// on does.
+type deleteSQLFailHook struct {
+	deleteSpy
+	swallow bool
+}
+
+func (h *deleteSQLFailHook) AfterDelete(ctx context.Context, tx pgx.Tx, a *model.Article) error {
+	h.calls = append(h.calls, "AfterDelete")
+	_, err := tx.Exec(ctx, `INSERT INTO articles (id, title, status, views, featured, created_at, author_id, version)
+		VALUES ('dddddddd-dddd-4ddd-8ddd-dddddddddddd', 'Orphan', 'draft', 0, false, '2026-01-02 03:04:05+00', $1, 1)`, delMissingID)
+	if h.swallow {
+		return nil
+	}
+	return err
+}
+
+// An AfterDelete that swallows a failed statement returns nil, but the
+// transaction is aborted: Commit says so (pgx.ErrTxCommitRollback), Delete
+// reports it, the row is still there, and AfterDeleteCommitted does not run,
+// because nothing was committed. A Delete that ignored Commit's error would
+// report a delete that was rolled back and tell the webhooks and the cache
+// that a row still in the table is gone.
+func TestArticleDelete_AfterDeleteSwallowsSQLError_CommitFails(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	delInsertArticle(t, c, delArticleID, 1)
+
+	h := &deleteSQLFailHook{swallow: true}
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Delete(context.Background(), mustUUID(t, delArticleID), nil)
+	if got != nil {
+		t.Errorf("Delete returned the row %s alongside its error", asJSON(got))
+	}
+	if !errors.Is(err, pgx.ErrTxCommitRollback) {
+		t.Fatalf("Delete = %v, want an error wrapping pgx.ErrTxCommitRollback", err)
+	}
+	if want := "article delete: commit unexpectedly resulted in rollback"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	if n := delCount(t, c, "articles", delArticleID); n != 1 {
+		t.Errorf("%d rows remain, want 1: the delete was rolled back", n)
+	}
+	if want := []string{"BeforeDelete", "AfterDelete"}; !reflect.DeepEqual(h.calls, want) {
+		t.Errorf("hooks ran %v, want %v: AfterDeleteCommitted must not run for a delete that did not commit", h.calls, want)
+	}
+}
+
+// An AfterDelete that returns the database's refusal is mapped like any other
+// statement's: a foreign key violation is ErrConflict, with the driver's error
+// in the chain for the log, the delete is taken back, and
+// AfterDeleteCommitted does not run.
+func TestArticleDelete_AfterDeleteReturnsSQLError_IsConflict(t *testing.T) {
+	c := testConn(t)
+	resetTables(t, c)
+	delInsertArticle(t, c, delArticleID, 1)
+
+	h := &deleteSQLFailHook{}
+	got, err := (&ArticleStore{DB: c, Hooks: h}).Delete(context.Background(), mustUUID(t, delArticleID), nil)
+	if got != nil {
+		t.Errorf("Delete returned the row %s alongside its error", asJSON(got))
+	}
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("Delete = %v, want ErrConflict", err)
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		t.Fatalf("the conflict does not carry the driver's error for the log: %v", err)
+	}
+	if pgErr.Code != "23503" || pgErr.ConstraintName != "articles_author_id_fkey" {
+		t.Errorf("driver error = (%s, %s), want (23503, articles_author_id_fkey)", pgErr.Code, pgErr.ConstraintName)
+	}
+	if want := "article delete: conflict: " + pgErr.Error(); err.Error() != want {
+		t.Errorf("error = %q, want %q", err.Error(), want)
+	}
+	if n := delCount(t, c, "articles", delArticleID); n != 1 {
+		t.Errorf("%d rows remain, want 1: the delete was taken back", n)
+	}
+	if want := []string{"BeforeDelete", "AfterDelete"}; !reflect.DeepEqual(h.calls, want) {
+		t.Errorf("hooks ran %v, want %v", h.calls, want)
+	}
+}
+
 // ctxDeadline returns the deadline of ctx, the zero time when it has none.
 func ctxDeadline(ctx context.Context) time.Time {
 	d, _ := ctx.Deadline()
