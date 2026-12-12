@@ -1,0 +1,4 @@
+lapigo.yaml:5:48: `default` must not carry a tag (`!!null`)
+   5 |       code: { type: string, max: 3, "default": !!null }
+     |                                                ^^^^^^
+   remove the tag; the field's `type:` decides how the value is read

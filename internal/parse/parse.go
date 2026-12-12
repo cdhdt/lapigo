@@ -47,10 +47,14 @@ func Parse(f source.File) (*ir.Schema, diag.Diagnostics) {
 		return nil, tabs
 	}
 
-	astFile, err := parser.ParseBytes(stripBOM(f.Src), parser.ParseComments)
+	src := stripBOM(f.Src)
+	astFile, err := parser.ParseBytes(src, parser.ParseComments)
 	if err != nil {
 		var synErr *yaml.SyntaxError
 		if errors.As(err, &synErr) {
+			if d, ok := tagDiagnostic(f.Name, src, synErr); ok {
+				return nil, diag.Diagnostics{d}
+			}
 			return nil, diag.Diagnostics{syntaxErrorDiagnostic(f.Name, synErr)}
 		}
 		return nil, diag.Diagnostics{{

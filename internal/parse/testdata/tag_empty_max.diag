@@ -1,0 +1,4 @@
+lapigo.yaml:5:34: `max` must not carry a tag (`!!null`)
+   5 |       code: { type: string, max: !!null }
+     |                                  ^^^^^^
+   remove the tag; lapigo reads every value as written

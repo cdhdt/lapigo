@@ -1,0 +1,4 @@
+lapigo.yaml:5:31: `max` must not carry a tag (`!!int`)
+   5 |       x: { type: string, max: !!int}
+     |                               ^^^^^
+   remove the tag; lapigo reads every value as written
