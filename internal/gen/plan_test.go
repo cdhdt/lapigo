@@ -125,6 +125,37 @@ func TestPlan_Full(t *testing.T) {
 		})
 	}
 
+	// The httpapi package, last: stubs at their final paths, like the store's.
+	// A file's import set is its concern's to state (wantHTTPAPIImports).
+	for _, hf := range []struct{ file, template string }{
+		{"router.go", "httpapi/router.go"},
+		{"errors.go", "httpapi/errors.go"},
+		{"respond.go", "httpapi/respond.go"},
+		{"requestid.go", "httpapi/requestid.go"},
+		{"query.go", "httpapi/query.go"},
+		{"values.go", "httpapi/values.go"},
+		{"body.go", "httpapi/body.go"},
+		{"ifmatch.go", "httpapi/ifmatch.go"},
+		{"article_list.go", "httpapi/entity_list.go"},
+		{"article_get.go", "httpapi/entity_get.go"},
+		{"article_create.go", "httpapi/entity_create.go"},
+		{"article_update.go", "httpapi/entity_update.go"},
+		{"article_delete.go", "httpapi/entity_delete.go"},
+		{"user_list.go", "httpapi/entity_list.go"},
+		{"user_get.go", "httpapi/entity_get.go"},
+		{"user_create.go", "httpapi/entity_create.go"},
+		{"user_update.go", "httpapi/entity_update.go"},
+		{"user_delete.go", "httpapi/entity_delete.go"},
+	} {
+		path := "internal/gen/httpapi/" + hf.file
+		want = append(want, OutputFile{
+			Path:     path,
+			Package:  "httpapi",
+			Imports:  wantHTTPAPIImports(t, path, testModulePath),
+			Template: hf.template,
+		})
+	}
+
 	if len(files) != len(want) {
 		t.Fatalf("plan returned %d files, want %d (%v): %v", len(files), len(want), want, files)
 	}
@@ -184,6 +215,24 @@ func TestPlan_OrderFollowsTheSortedEntities(t *testing.T) {
 		"internal/gen/store/user_create.go",
 		"internal/gen/store/user_update.go",
 		"internal/gen/store/user_delete.go",
+		"internal/gen/httpapi/router.go",
+		"internal/gen/httpapi/errors.go",
+		"internal/gen/httpapi/respond.go",
+		"internal/gen/httpapi/requestid.go",
+		"internal/gen/httpapi/query.go",
+		"internal/gen/httpapi/values.go",
+		"internal/gen/httpapi/body.go",
+		"internal/gen/httpapi/ifmatch.go",
+		"internal/gen/httpapi/article_list.go",
+		"internal/gen/httpapi/article_get.go",
+		"internal/gen/httpapi/article_create.go",
+		"internal/gen/httpapi/article_update.go",
+		"internal/gen/httpapi/article_delete.go",
+		"internal/gen/httpapi/user_list.go",
+		"internal/gen/httpapi/user_get.go",
+		"internal/gen/httpapi/user_create.go",
+		"internal/gen/httpapi/user_update.go",
+		"internal/gen/httpapi/user_delete.go",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("plan order = %v, want %v", got, want)

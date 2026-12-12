@@ -387,7 +387,9 @@ func TestStoreList_NoUserTextInStatement(t *testing.T) {
 		}
 		checked := 0
 		for p, src := range files {
-			if !strings.HasSuffix(p, "_list.go") {
+			// The store's own: httpapi has an <entity>_list.go too, and
+			// assembles no statement.
+			if !strings.HasPrefix(p, genRoot+"/"+packageStore+"/") || !strings.HasSuffix(p, "_list.go") {
 				continue
 			}
 			checked++

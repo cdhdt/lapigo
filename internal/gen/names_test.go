@@ -198,10 +198,12 @@ func TestPendingDeclarations_AreAbsentFromTheOutput(t *testing.T) {
 // matrix must fail rather than quietly narrowing the coverage, which is what
 // this test is for.
 //
-// `version:` is deliberately not here, and the omission is the point: it
-// changes the BODIES of model and store declarations, not the set of them.
-// The commit that first emits a version-conditional declaration adds the row
-// and adds it here in the same change (spec §5.6).
+// `version:` is here since httpapi (step 8): it changes the BODIES of model and
+// store declarations, not the set of them, but it does change the set in
+// httpapi -- parseIfMatch and setETag for a versioned entity, refuseIfMatch for
+// an unversioned one (plan A.3, D.13). "a filter" is here for the same reason:
+// httpapi's values.go is emitted, and its parsers chosen, by whether some
+// entity filters.
 func TestDeclarationMatrix_CoversEveryOptionInBothStates(t *testing.T) {
 	options := map[string]func(*ir.Entity) bool{
 		"endpoints: list":   (*ir.Entity).HasList,
@@ -211,6 +213,8 @@ func TestDeclarationMatrix_CoversEveryOptionInBothStates(t *testing.T) {
 		"endpoints: delete": (*ir.Entity).HasDelete,
 		"an enum field":     func(e *ir.Entity) bool { return len(enumFields(e)) != 0 },
 		"a belongsTo":       func(e *ir.Entity) bool { return len(e.Relations) != 0 },
+		"a version:":        func(e *ir.Entity) bool { return e.Version != nil },
+		"a filter":          func(e *ir.Entity) bool { return len(e.Filters) != 0 },
 	}
 
 	present := make(map[string]bool, len(options))

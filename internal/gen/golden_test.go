@@ -86,6 +86,17 @@ var goldenCases = []string{
 	// the fixture's own header.
 	"store_enum_keys",
 
+	// http_shapes is the httpapi package's corpus fixture: a filter of every
+	// filterable type, keys that are not uuids (text, bigint, decimal), a
+	// bigint version, and an entity that creates without a get. See the
+	// fixture's own header.
+	"http_shapes",
+
+	// http_names holds the neighbours of the names httpapi is made of: an
+	// entity called store, hooks, http, json, new_router, request_id, serve,
+	// a, list_a. See the fixture's own header.
+	"http_names",
+
 	// store_readonly_enum is the readonly enum corpus (issue #140): an enum
 	// with a default that no client can send and a hook can set, whose
 	// membership the store must still check. See the fixture's own header.

@@ -164,6 +164,13 @@ func declarationSet(s *ir.Schema) map[string][]string {
 		byPackage[packageStore] = sorted(store)
 	}
 
+	// httpapi: each concern's own, as httpapi.go adds them up (step 8). Set
+	// only when there is something to compare, as the store's are: the empty
+	// schema renders no httpapi file.
+	if httpapi := httpapiDeclarations(s); len(httpapi) != 0 {
+		byPackage[packageHTTPAPI] = sorted(httpapi)
+	}
+
 	return byPackage
 }
 
@@ -181,15 +188,14 @@ func declarationSet(s *ir.Schema) map[string][]string {
 // an unconditional row would predict, say, ArticleCreateInput for an entity
 // that declares no create.
 //
-// What this list deliberately does NOT enumerate: the method sets of the
-// fixed per-package types the spec names without naming their methods --
-// httpapi's router constructor and request-id middleware (spec §6.2,
-// §6.9.6). Their identifiers are not stated anywhere yet, so predicting them
-// here would be inventing a contract rather than recording one; they enter
-// the table with the commit that names them. Store's cursor codec was the
-// other entry of that list until issue #28 named its identifiers, which is
-// the move this mechanism exists to force: they are in declarationSet now,
-// gated on `list` exactly as the template gates them.
+// Nothing is left out of it any more. The list used to leave out the
+// identifiers of the fixed per-package types the spec names without naming
+// them -- store's cursor codec, and httpapi's router constructor and request-id
+// middleware (spec §6.2, §6.9.6) -- because predicting them would have been
+// inventing a contract rather than recording one. Issue #28 named the cursor's,
+// and step 8's plan (A.3) names httpapi's: they are in the concerns' Pending
+// lists now, and move to Declared as each template is written, which is the
+// move this mechanism exists to force.
 func pendingDeclarations(s *ir.Schema) map[string][]string {
 	byPackage := map[string][]string{}
 	if s == nil {
@@ -205,12 +211,13 @@ func pendingDeclarations(s *ir.Schema) map[string][]string {
 	// spec §7.4 moved into declarationSet with issue #28, and everything else
 	// is pending until the concern that owns it writes its template.
 	//
-	// httpapi's fixed row: respondError is the one identifier spec §6.7
-	// names outright.
-	httpapi := []string{"respondError"}
+	// httpapi's rows are the concerns' own (httpapi.go): respondError, which
+	// spec §6.7 names outright and this table used to carry alone, and
+	// everything else plan A.3 of step 8 names, each under the condition of its
+	// file.
 
 	byPackage[packageStore] = sorted(storePendingDeclarations(s))
-	byPackage[packageHTTPAPI] = sorted(httpapi)
+	byPackage[packageHTTPAPI] = sorted(httpapiPendingDeclarations(s))
 	return byPackage
 }
 
