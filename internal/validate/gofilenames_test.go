@@ -7,7 +7,6 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -114,11 +113,17 @@ func TestValidateEntityFileNames_ThreeWayCaseCollisionKeepsFirstPrior(t *testing
 
 // TestKnownPlatformWords_EqualTheToolchainsLists is the link between this
 // package's copy of the platform words and the toolchain's own: it reads
-// internal/syslist/syslist.go from the GOROOT of the `go` on PATH, takes the
-// keys of its KnownOS and KnownArch maps, and requires equality with
-// knownGOOS and knownGOARCH. In both directions: a word missing here is a
-// file name the validator would let through, a word only here would reject a
-// legal entity.
+// internal/syslist/syslist.go from build.Default.GOROOT, takes the keys of its
+// KnownOS and KnownArch maps, and requires equality with knownGOOS and
+// knownGOARCH. In both directions: a word missing here is a file name the
+// validator would let through, a word only here would reject a legal entity.
+//
+// build.Default.GOROOT is the root of the toolchain linked into this test
+// binary, which is also the go/build that TestGoToolchainFileIssue_AgreesWithGoBuild
+// consults: the two tests therefore speak of one toolchain. The `go` found on
+// PATH is not that toolchain when a test binary is run directly or under a
+// shim, and `go env GOROOT` of a different release would compare the list to
+// another release's (issue #99).
 //
 // It reads the source because nothing exported carries the lists
 // (`go tool dist list` has the supported pairs, not the "past and future
@@ -126,11 +131,11 @@ func TestValidateEntityFileNames_ThreeWayCaseCollisionKeepsFirstPrior(t *testing
 // there, the test fails rather than skips: a guard that cannot run is not a
 // guard.
 func TestKnownPlatformWords_EqualTheToolchainsLists(t *testing.T) {
-	out, err := exec.Command("go", "env", "GOROOT").Output()
-	if err != nil {
-		t.Fatalf("go env GOROOT: %v", err)
+	root := build.Default.GOROOT
+	if root == "" {
+		t.Fatal("build.Default.GOROOT is empty: the toolchain that built this test cannot be located")
 	}
-	path := filepath.Join(strings.TrimSpace(string(out)), "src", "internal", "syslist", "syslist.go")
+	path := filepath.Join(root, "src", "internal", "syslist", "syslist.go")
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, path, nil, 0)
 	if err != nil {
