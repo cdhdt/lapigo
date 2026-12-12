@@ -34,12 +34,17 @@ type fixedPackage struct {
 	// collision with it only then. They are not in idents because
 	// TestFixedNames_MatchWhatAnEmptySchemaRenders renders the empty schema
 	// and holds idents to what comes out of it.
-	conditional []conditionalIdent
+	conditional []conditionalName
+
+	// conditionalFiles is the files the package writes only for some schemas,
+	// on the same terms as conditional: as fixed as an entry of files whenever
+	// the condition holds, not written at all otherwise.
+	conditionalFiles []conditionalName
 }
 
-// conditionalIdent is one fixed identifier of a package that the templates
-// declare only when when(schema) holds.
-type conditionalIdent struct {
+// conditionalName is one fixed identifier or file of a package that the
+// templates declare or write only when when(schema) holds.
+type conditionalName struct {
 	name string
 	when func(*ir.Schema) bool
 }
@@ -55,15 +60,17 @@ type conditionalIdent struct {
 // fixed declaration or file added to a template without a row here, or a row
 // here that nothing renders.
 //
-// model and hooks have a row. The model row also holds, as conditional
+// model, hooks and store have a row. The store's is entirely conditional (see
+// storenames.go). The model row also holds, as conditional
 // identifiers, the three helpers model/validate.go declares only when some
 // entity has a json member that Validate checks (issue #83): internal/gen's
 // TestDerivedNames_EqualWhatTheTemplatesRender takes them out of the rendered
 // set with ConditionalFixedIdents, so a helper the templates declare under a
 // condition this table does not state, or a row nothing declares, fails
-// there. store and httpapi add theirs with the commit
-// that gives them fixed declarations (spec §5.6, §10). A new row needs no
-// further wiring in the test: it iterates FixedPackageNames.
+// there; storenames.go's store row is held to the output the same way
+// (TestStoreFixedNames_EqualWhatTheTemplatesRender). httpapi adds its own with
+// the commit that gives it fixed declarations (spec §5.6, §10). A new row needs
+// no further wiring in the test: it iterates FixedPackageNames.
 var fixedPackages = []fixedPackage{
 	{
 		name:   "model",
@@ -80,7 +87,7 @@ var fixedPackages = []fixedPackage{
 		// derived name stops being capitalised.
 		// TestGoNameShape_HoldsForEveryIdentifier (internal/gen) pins the
 		// premise, against the real parser.
-		conditional: []conditionalIdent{
+		conditional: []conditionalName{
 			{"jsonbNumberFits", declaresJSONBHelpers},
 			{"jsonbRefusal", declaresJSONBHelpers},
 			{"jsonbUnit", declaresJSONBHelpers},
@@ -98,6 +105,7 @@ var fixedPackages = []fixedPackage{
 		idents: []string{"Error", "NewValidationError"},
 		files:  []string{"error.go"},
 	},
+	storeFixedRow,
 }
 
 // FixedPackageNames returns the generated packages that have a fixed set
@@ -139,11 +147,29 @@ func ConditionalFixedIdents(pkg string, schema *ir.Schema) []string {
 	return nil
 }
 
+// ConditionalFixedFiles is ConditionalFixedIdents for files: the base names of
+// pkg's conditional fixed files that the templates write for schema, sorted, or
+// nil when there are none (or pkg has no row).
+func ConditionalFixedFiles(pkg string, schema *ir.Schema) []string {
+	for _, p := range fixedPackages {
+		if p.name == pkg {
+			return activeNames(p.conditionalFiles, schema)
+		}
+	}
+	return nil
+}
+
 // activeConditional returns the names of p's conditional identifiers whose
 // condition holds for schema, sorted; nil when none does.
 func (p fixedPackage) activeConditional(schema *ir.Schema) []string {
+	return activeNames(p.conditional, schema)
+}
+
+// activeNames returns the names among conds whose condition holds for schema,
+// sorted; nil when none does.
+func activeNames(conds []conditionalName, schema *ir.Schema) []string {
 	var names []string
-	for _, c := range p.conditional {
+	for _, c := range conds {
 		if c.when(schema) {
 			names = append(names, c.name)
 		}
@@ -321,6 +347,9 @@ func derivedFor(pkg string, schema *ir.Schema) (decls []packageDecl, files []pac
 		return schemaPackageDecls(schema), modelPackageFiles(schema), true
 	case "hooks":
 		return hooksPackageDecls(schema), hooksPackageFiles(schema), true
+	case "store":
+		// No derived files: storePackageDecls says why they cannot collide.
+		return storePackageDecls(schema), nil, true
 	default:
 		return nil, nil, false
 	}
@@ -328,9 +357,11 @@ func derivedFor(pkg string, schema *ir.Schema) (decls []packageDecl, files []pac
 
 // DerivedNames returns the identifiers and file base names the generator
 // derives from schema for pkg, which is what validate compares to each other
-// and to the fixed set: the model or hooks package's schema-derived
+// and to the fixed set: the model, hooks or store package's schema-derived
 // package-level declarations (not their methods) and per-entity files, sorted,
-// and false for a package with no accessor.
+// and false for a package with no accessor. The store's files are always nil:
+// they are `<entity>_<concern>.go`, which no fixed file can equal
+// (storePackageDecls).
 //
 // Exported, like FixedDeclarations, for internal/gen: the claim that this
 // package derives the same names the templates emit, under the same
@@ -377,6 +408,7 @@ func hintIdents(p fixedPackage, fixed string) []string {
 // conditional ones that schema makes it declare.
 func checkFixedNames(p fixedPackage, schema *ir.Schema, decls []packageDecl, files []packageFile, file string, diags *diag.Diagnostics) {
 	idents := append(append([]string(nil), p.idents...), p.activeConditional(schema)...)
+	fixedFiles := append(append([]string(nil), p.files...), activeNames(p.conditionalFiles, schema)...)
 	for _, d := range decls {
 		for _, fixed := range idents {
 			if d.goName != fixed {
@@ -395,7 +427,7 @@ func checkFixedNames(p fixedPackage, schema *ir.Schema, decls []packageDecl, fil
 		}
 	}
 	for _, f := range files {
-		for _, fixed := range p.files {
+		for _, fixed := range fixedFiles {
 			if !strings.EqualFold(f.name, fixed) {
 				continue
 			}
@@ -407,7 +439,7 @@ func checkFixedNames(p fixedPackage, schema *ir.Schema, decls []packageDecl, fil
 				Message: fmt.Sprintf("%s %q is written to file %q, which collides with the fixed file %q of the generated %s package",
 					f.kind, f.label, f.name, fixed, p.name),
 				Hint: fmt.Sprintf("rename it so its file name is not one of the %s package's fixed files: %s (spec §5.6)",
-					p.name, strings.Join(p.files, ", ")),
+					p.name, strings.Join(fixedFiles, ", ")),
 			})
 		}
 	}

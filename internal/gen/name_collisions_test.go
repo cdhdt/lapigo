@@ -44,7 +44,7 @@ func TestDerivedNames_EqualWhatTheTemplatesRender(t *testing.T) {
 			rendered := declarationsIn(t, files)
 
 			filesOf := map[string][]string{}
-			for _, pkg := range []string{packageModel, packageHooks} {
+			for _, pkg := range []string{packageModel, packageHooks, packageStore} {
 				wantIdents, wantFiles, ok := validate.DerivedNames(pkg, schema)
 				if !ok {
 					t.Fatalf("validate.DerivedNames has no accessor for %s", pkg)
@@ -52,15 +52,24 @@ func TestDerivedNames_EqualWhatTheTemplatesRender(t *testing.T) {
 				fixedIdents, fixedFiles := validate.FixedDeclarations(pkg)
 				// The fixed set for this schema: the identifiers every
 				// schema gets and the ones this schema's own members make
-				// the templates declare (model/validate.go's jsonb helpers).
-				// Taken from the validator's table, not from the rendered
-				// output, so one a template declares and the table does not
-				// predict stays in gotIdents and fails the comparison below.
+				// the templates declare (model/validate.go's jsonb helpers,
+				// the store's concerns' fixed names). Taken from the
+				// validator's table, not from the rendered output, so one a
+				// template declares and the table does not predict stays in
+				// gotIdents and fails the comparison below.
 				fixedIdents = append(fixedIdents, validate.ConditionalFixedIdents(pkg, schema)...)
+				fixedFiles = append(fixedFiles, validate.ConditionalFixedFiles(pkg, schema)...)
 
 				gotIdents := withoutNames(fixedIdentsIn(rendered[pkg]), fixedIdents)
 				gotFiles := withoutNames(fixedFilesIn(files, pkg), fixedFiles)
 				assertStringSetsEqual(t, pkg+": schema-derived identifiers", gotIdents, wantIdents)
+				if pkg == packageStore {
+					// The validator derives no store file (storePackageDecls
+					// says why it need not); what the premise needs is that
+					// every one that is not fixed is <entity>_<concern>.go.
+					assertStoreEntityFiles(t, schema, gotFiles)
+					continue
+				}
 				assertStringSetsEqual(t, pkg+": schema-derived files", gotFiles, wantFiles)
 				filesOf[pkg] = gotFiles
 			}
@@ -75,6 +84,49 @@ func TestDerivedNames_EqualWhatTheTemplatesRender(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// storeConcernNames are the concerns the store's per-entity files are named
+// after, which end `<entity>_<concern>.go`.
+var storeConcernNames = []string{"store", "list", "create", "update", "delete"}
+
+// assertStoreEntityFiles pins the premise that lets internal/validate leave the
+// store's per-entity files out of its comparisons: every file of the store
+// package that is not one of its fixed ones is `<entity name>_<concern>.go`
+// for an entity of the schema and one of storeConcernNames -- so it holds an
+// underscore, which no fixed file does, and the concern after the last one
+// holds none, so it names one (entity, concern) pair and nothing else.
+func assertStoreEntityFiles(t *testing.T, schema *ir.Schema, files []string) {
+	t.Helper()
+	entities := map[string]bool{}
+	for _, e := range schema.Entities {
+		entities[e.Name] = true
+	}
+	concerns := map[string]bool{}
+	for _, c := range storeConcernNames {
+		concerns[c] = true
+	}
+	seen := map[string]string{}
+	for _, f := range files {
+		base, ok := strings.CutSuffix(f, ".go")
+		if !ok {
+			t.Errorf("store file %q does not end in .go", f)
+			continue
+		}
+		i := strings.LastIndex(base, "_")
+		if i < 0 {
+			t.Errorf("store file %q holds no underscore: it is neither a fixed file the table states nor <entity>_<concern>.go", f)
+			continue
+		}
+		entity, concern := base[:i], base[i+1:]
+		if !entities[entity] || !concerns[concern] {
+			t.Errorf("store file %q is not <entity>_<concern>.go for an entity of the schema and one of %v", f, storeConcernNames)
+		}
+		if prior, dup := seen[strings.ToLower(f)]; dup {
+			t.Errorf("store files %q and %q differ only in case", prior, f)
+		}
+		seen[strings.ToLower(f)] = f
 	}
 }
 

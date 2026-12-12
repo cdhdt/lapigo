@@ -496,6 +496,12 @@ var successFixtures = map[string]bool{
 	// stay legal even though the reserved check now exists.
 	"filter_reserved_belongs_to_ok": true,
 
+	// store_names_near_misses_ok is the counterpart of the store's name
+	// comparison (plan T11): every pair of entities whose prefix and suffix
+	// forms could have met in the store package, none of which does. It is
+	// also compiled, by internal/gen's TestGenerate_StoreNamesNeverCollide.
+	"store_names_near_misses_ok": true,
+
 	// The counterparts of issue #115's fixtures: the same Go names as filters
 	// of an entity with no `list` (which has no ListQuery to collide in), and
 	// the names next to Limit and After that are not members.

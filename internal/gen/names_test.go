@@ -1,6 +1,7 @@
 package gen
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -403,8 +404,98 @@ func TestFixedNames_EveryFixedPackageHasARowOrIsListed(t *testing.T) {
 		renderedPkgs = append(renderedPkgs, pkg)
 	}
 
-	want := append(append([]string(nil), validate.FixedPackageNames()...), fixedNamesNotYetChecked...)
-	assertStringSetsEqual(t, "packages that render with no entity (validate's rows plus fixedNamesNotYetChecked)", renderedPkgs, want)
+	// A row renders with no entity only if it has an unconditional name. The
+	// store's rows are all conditional (internal/validate/storenames.go): its
+	// templates render nothing for the empty schema, so its row is checked
+	// against the output of the schemas that do declare its names
+	// (TestStoreFixedNames_EqualWhatTheTemplatesRender), and the row of a
+	// package that has no unconditional name must indeed render nothing here.
+	var want []string
+	for _, pkg := range validate.FixedPackageNames() {
+		idents, files := validate.FixedDeclarations(pkg)
+		if len(idents)+len(files) > 0 {
+			want = append(want, pkg)
+		}
+	}
+	want = append(want, fixedNamesNotYetChecked...)
+	assertStringSetsEqual(t, "packages that render with no entity (validate's rows with an unconditional name, plus fixedNamesNotYetChecked)", renderedPkgs, want)
+}
+
+// storeEndpointSubsetSchema is a one-entity schema for the store whose entity
+// declares the endpoints of subset (a bit mask over storeEndpointKinds) and
+// sorts as sortSpec says: `thing`, with a uuid primary key, a timestamp
+// and an int (the key of a sort that needs neither strict wire type).
+func storeEndpointSubsetSchema(t *testing.T, subset int, sortSpec string) *ir.Schema {
+	t.Helper()
+	var kinds []string
+	for i, k := range storeEndpointKinds {
+		if subset&(1<<i) != 0 {
+			kinds = append(kinds, k)
+		}
+	}
+	return loadSchemaFromYAML(t, "entities:\n"+
+		"  thing:\n"+
+		"    fields:\n"+
+		"      id:      { type: uuid, pk: true }\n"+
+		"      at:      { type: timestamp, required: true }\n"+
+		"      day:     { type: date, required: true }\n"+
+		"      n:       { type: int, required: true, unique: true }\n"+
+		"      title:   { type: string }\n"+
+		"    sort: "+sortSpec+"\n"+
+		"    endpoints: ["+strings.Join(kinds, ", ")+"]\n")
+}
+
+// storeEndpointKinds are the endpoints of storeEndpointSubsetSchema's mask.
+var storeEndpointKinds = []string{"list", "get", "create", "update", "delete"}
+
+// TestStoreFixedNames_EqualWhatTheTemplatesRender is the link spec §5.6
+// requires for the store's row of internal/validate's fixed-name table, which
+// is wholly conditional: for every schema it is tried on -- the fixture matrix,
+// and a one-entity schema for each of the 32 subsets of the five endpoints
+// under each of three sorts (a uuid key, a timestamp, a date and a uuid, an
+// int) -- the package-level identifiers and the files the store renders that
+// are not derived from an entity must equal what the table says the schema
+// makes it declare, in both directions.
+//
+// The derived ones are removed through validate.DerivedNames, so a name the
+// templates emit that neither the table nor the derivation states is a surplus
+// here, which is the failure this test exists for: a store template that gains
+// a fixed declaration or a fixed file without a row, or a row whose condition
+// is not the template's.
+func TestStoreFixedNames_EqualWhatTheTemplatesRender(t *testing.T) {
+	check := func(t *testing.T, schema *ir.Schema) {
+		t.Helper()
+		files, err := Generate(schema, testModulePath)
+		if err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		derived, _, ok := validate.DerivedNames(packageStore, schema)
+		if !ok {
+			t.Fatal("validate.DerivedNames has no accessor for the store")
+		}
+		var storeEntityFiles []string
+		for _, e := range schema.Entities {
+			for _, c := range storeConcernNames {
+				storeEntityFiles = append(storeEntityFiles, e.Name+"_"+c+".go")
+			}
+		}
+		rendered := declarationsIn(t, files)[packageStore]
+		assertStringSetsEqual(t, "store: fixed identifiers",
+			withoutNames(fixedIdentsIn(rendered), derived), validate.ConditionalFixedIdents(packageStore, schema))
+		assertStringSetsEqual(t, "store: fixed files",
+			withoutNames(fixedFilesIn(files, packageStore), storeEntityFiles), validate.ConditionalFixedFiles(packageStore, schema))
+	}
+
+	for _, name := range goldenCases {
+		t.Run(name, func(t *testing.T) { check(t, loadFixture(t, name)) })
+	}
+	for _, sortSpec := range []string{"[id]", "[-at, -day, -id]", "[n]"} {
+		for subset := 0; subset < 1<<len(storeEndpointKinds); subset++ {
+			t.Run(fmt.Sprintf("subset %05b sort %s", subset, sortSpec), func(t *testing.T) {
+				check(t, storeEndpointSubsetSchema(t, subset, sortSpec))
+			})
+		}
+	}
 }
 
 // TestFixedNames_ModelFilesAreTheFixedOnesPlusOnePerEntity pins the
