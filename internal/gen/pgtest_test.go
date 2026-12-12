@@ -194,6 +194,16 @@ type generatedRun struct {
 // recording helpers the others build on.
 const driverHelpers = "helpers_test.go.txt"
 
+// perfDriver is the §8.1 driver (store_perf_test.go): it seeds 500 000 rows.
+const perfDriver = "perf_test.go" + driverSuffix
+
+// optInDrivers are the drivers a glob never selects: a run gets one only by
+// naming it, file name and all. TestGeneratedStore_Postgres runs "every
+// driver", and a driver that costs half a minute does not belong in that run;
+// nor can it skip itself there, because checkDriverOutput counts a skip as a
+// failure.
+var optInDrivers = map[string]bool{perfDriver: true}
+
 // defaultDriverTZ is the zone the driver process runs in unless a run says
 // otherwise. It is not UTC on purpose: pgx scans timestamptz into time.Local,
 // so on a host whose zone is UTC (CI's) a store that forgot to normalise to
@@ -319,6 +329,9 @@ func driverFilesFor(t *testing.T, r generatedRun) []string {
 			name := filepath.Base(m)
 			if !strings.HasSuffix(name, "_test.go"+driverSuffix) {
 				t.Fatalf("driver %s does not end in _test.go%s", m, driverSuffix)
+			}
+			if optInDrivers[name] && pattern != name {
+				continue
 			}
 			if !seen[name] {
 				seen[name] = true
