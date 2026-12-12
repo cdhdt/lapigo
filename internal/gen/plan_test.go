@@ -409,6 +409,13 @@ func TestModelImports_NULCheckImports(t *testing.T) {
 			[]string{"bytes", "encoding/json", pgtype, "strings"}},
 		{"a json on update only", entity(field(ir.FieldTypeJSON, nil), ir.EndpointUpdate),
 			[]string{"bytes", "encoding/json", pgtype, "strings"}},
+		{"a required json on create: the Mandatory branch carries the check", entity(field(ir.FieldTypeJSON, func(f *ir.Field) { f.Nullable = false }), ir.EndpointCreate),
+			[]string{"bytes", "encoding/json", pgtype, "strings"}},
+		{"a required json with a default on update: the NullCheck branch carries the check", entity(field(ir.FieldTypeJSON, func(f *ir.Field) {
+			f.Nullable = false
+			f.Default = &ir.DefaultValue{Kind: ir.DefaultLiteral, Literal: "{}"}
+		}), ir.EndpointUpdate),
+			[]string{"bytes", "encoding/json", pgtype, "strings"}},
 		{"a readonly json: its type needs encoding/json, its validation needs nothing", entity(field(ir.FieldTypeJSON, readonly), ir.EndpointCreate, ir.EndpointUpdate),
 			[]string{"encoding/json", pgtype}},
 		{"a json on an entity with neither create nor update", entity(field(ir.FieldTypeJSON, nil), ir.EndpointList),

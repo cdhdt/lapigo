@@ -274,6 +274,15 @@ func TestValidateMembersFor_ExcludesFieldsWithNoCheckAtAll(t *testing.T) {
 //   - meta: optional (nullable) json -- the NUL check on the strings and
 //     keys of a document (jsonb refuses \u0000, SQLSTATE 22P05).
 //
+// and a second entity, gadget, for the two json shapes widget's optional
+// meta does not reach -- the two branches of validate_member that the NUL
+// check had to be added to, and where the template's condition and
+// usesBytes/usesStrings (plan.go) must agree for the file to compile:
+//
+//   - doc: required json -- the Mandatory branch (`required` / value check).
+//   - extra: required json with a default -- the NullCheck branch (`must not be
+//     null` / value check).
+//
 // It is parsed from inline YAML with the real pipeline (parse.Parse,
 // validate.Validate, Schema.Freeze) rather than a testdata/*.yaml fixture,
 // so it needs no entry in goldenCases and is invisible to
@@ -295,6 +304,12 @@ func validateRunSchema(t *testing.T) *ir.Schema {
       note:     { type: string, max: 3 }
       body:     { type: text }
       meta:     { type: json }
+    endpoints: [create, update]
+  gadget:
+    fields:
+      id:    { type: uuid, pk: true }
+      doc:   { type: json, required: true }
+      extra: { type: json, required: true, default: "{}" }
     endpoints: [create, update]
 `
 	f := source.File{Name: "lapigo.yaml", Src: []byte(yaml)}
@@ -374,6 +389,22 @@ func decodeCreate(body string) *model.WidgetCreateInput {
 
 func decodeUpdate(body string) *model.WidgetUpdateInput {
 	var in model.WidgetUpdateInput
+	if err := json.Unmarshal([]byte(body), &in); err != nil {
+		panic(err)
+	}
+	return &in
+}
+
+func decodeGadgetCreate(body string) *model.GadgetCreateInput {
+	var in model.GadgetCreateInput
+	if err := json.Unmarshal([]byte(body), &in); err != nil {
+		panic(err)
+	}
+	return &in
+}
+
+func decodeGadgetUpdate(body string) *model.GadgetUpdateInput {
+	var in model.GadgetUpdateInput
 	if err := json.Unmarshal([]byte(body), &in); err != nil {
 		panic(err)
 	}
@@ -612,6 +643,98 @@ func main() {
 		decodeUpdate(` + "`" + `{"body":"fine"}` + "`" + `),
 		"")
 
+	check("json: an out-of-range number does not hide a later NUL",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","meta":{"a":1e400,"b":"\u0000"}}` + "`" + `),
+		"map[meta:must not contain a NUL character]")
+
+	check("json: a negative out-of-range number does not hide a later NUL key",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","meta":[-1e309,{"k\u0000":1}]}` + "`" + `),
+		"map[meta:must not contain a NUL character]")
+
+	check("json: an out-of-range number alone is fine",
+		decodeCreate(` + "`" + `{"name":"ok","status":"draft","code":"c","meta":{"a":1e400}}` + "`" + `),
+		"")
+
+	check("update: json: an out-of-range number does not hide a later NUL",
+		decodeUpdate(` + "`" + `{"meta":{"a":1e400,"b":"\u0000"}}` + "`" + `),
+		"map[meta:must not contain a NUL character]")
+
+	check("gadget: missing mandatory json",
+		decodeGadgetCreate(` + "`" + `{}` + "`" + `),
+		"map[doc:required]")
+
+	check("gadget: explicit null on a mandatory json",
+		decodeGadgetCreate(` + "`" + `{"doc":null}` + "`" + `),
+		"map[doc:required]")
+
+	check("gadget: mandatory json, NUL in a string value",
+		decodeGadgetCreate(` + "`" + `{"doc":{"a":"x\u0000y"}}` + "`" + `),
+		"map[doc:must not contain a NUL character]")
+
+	check("gadget: mandatory json, NUL in an object key",
+		decodeGadgetCreate(` + "`" + `{"doc":{"x\u0000y":1}}` + "`" + `),
+		"map[doc:must not contain a NUL character]")
+
+	check("gadget: mandatory json, NUL after an out-of-range number",
+		decodeGadgetCreate(` + "`" + `{"doc":[1e400,"\u0000"]}` + "`" + `),
+		"map[doc:must not contain a NUL character]")
+
+	check("gadget: mandatory json, an escaped backslash before u0000 is not a NUL",
+		decodeGadgetCreate(` + "`" + `{"doc":{"a":"x\\u0000y"}}` + "`" + `),
+		"")
+
+	check("gadget: json with a default, explicit null",
+		decodeGadgetCreate(` + "`" + `{"doc":{},"extra":null}` + "`" + `),
+		"map[extra:must not be null]")
+
+	check("gadget: json with a default, NUL in a string value",
+		decodeGadgetCreate(` + "`" + `{"doc":{},"extra":{"a":"\u0000"}}` + "`" + `),
+		"map[extra:must not contain a NUL character]")
+
+	check("gadget: json with a default, NUL in an object key",
+		decodeGadgetCreate(` + "`" + `{"doc":{},"extra":{"\u0000":1}}` + "`" + `),
+		"map[extra:must not contain a NUL character]")
+
+	check("gadget: json with a default, NUL after an out-of-range number",
+		decodeGadgetCreate(` + "`" + `{"doc":{},"extra":[-1e309,"\u0000"]}` + "`" + `),
+		"map[extra:must not contain a NUL character]")
+
+	check("gadget: json with a default, absent is fine",
+		decodeGadgetCreate(` + "`" + `{"doc":{}}` + "`" + `),
+		"")
+
+	check("gadget: both json members carry a NUL",
+		decodeGadgetCreate(` + "`" + `{"doc":"\u0000","extra":"\u0000"}` + "`" + `),
+		"map[doc:must not contain a NUL character extra:must not contain a NUL character]")
+
+	check("gadget update: absence is unchanged",
+		decodeGadgetUpdate(` + "`" + `{}` + "`" + `),
+		"")
+
+	check("gadget update: explicit null on a mandatory json",
+		decodeGadgetUpdate(` + "`" + `{"doc":null}` + "`" + `),
+		"map[doc:required]")
+
+	check("gadget update: explicit null on a json with a default",
+		decodeGadgetUpdate(` + "`" + `{"extra":null}` + "`" + `),
+		"map[extra:must not be null]")
+
+	check("gadget update: mandatory json, NUL in a string value",
+		decodeGadgetUpdate(` + "`" + `{"doc":{"a":"\u0000"}}` + "`" + `),
+		"map[doc:must not contain a NUL character]")
+
+	check("gadget update: json with a default, NUL in an object key",
+		decodeGadgetUpdate(` + "`" + `{"extra":{"x\u0000":1}}` + "`" + `),
+		"map[extra:must not contain a NUL character]")
+
+	check("gadget update: json with a default, NUL after an out-of-range number",
+		decodeGadgetUpdate(` + "`" + `{"extra":[1e400,"\u0000"]}` + "`" + `),
+		"map[extra:must not contain a NUL character]")
+
+	check("gadget update: valid documents",
+		decodeGadgetUpdate(` + "`" + `{"doc":{"a":[1,"b"]},"extra":{}}` + "`" + `),
+		"")
+
 	if !ok {
 		os.Exit(1)
 	}
@@ -700,6 +823,29 @@ func TestGeneratedValidate_Runs(t *testing.T) {
 		"update: json NUL in an object key: ok, Fields = map[meta:must not contain a NUL character]",
 		"update: an escaped backslash before u0000 is not a NUL: ok, Validate() = nil",
 		"update: a text without NUL is fine: ok, Validate() = nil",
+		"json: an out-of-range number does not hide a later NUL: ok, Fields = map[meta:must not contain a NUL character]",
+		"json: a negative out-of-range number does not hide a later NUL key: ok, Fields = map[meta:must not contain a NUL character]",
+		"json: an out-of-range number alone is fine: ok, Validate() = nil",
+		"update: json: an out-of-range number does not hide a later NUL: ok, Fields = map[meta:must not contain a NUL character]",
+		"gadget: missing mandatory json: ok, Fields = map[doc:required]",
+		"gadget: explicit null on a mandatory json: ok, Fields = map[doc:required]",
+		"gadget: mandatory json, NUL in a string value: ok, Fields = map[doc:must not contain a NUL character]",
+		"gadget: mandatory json, NUL in an object key: ok, Fields = map[doc:must not contain a NUL character]",
+		"gadget: mandatory json, NUL after an out-of-range number: ok, Fields = map[doc:must not contain a NUL character]",
+		"gadget: mandatory json, an escaped backslash before u0000 is not a NUL: ok, Validate() = nil",
+		"gadget: json with a default, explicit null: ok, Fields = map[extra:must not be null]",
+		"gadget: json with a default, NUL in a string value: ok, Fields = map[extra:must not contain a NUL character]",
+		"gadget: json with a default, NUL in an object key: ok, Fields = map[extra:must not contain a NUL character]",
+		"gadget: json with a default, NUL after an out-of-range number: ok, Fields = map[extra:must not contain a NUL character]",
+		"gadget: json with a default, absent is fine: ok, Validate() = nil",
+		"gadget: both json members carry a NUL: ok, Fields = map[doc:must not contain a NUL character extra:must not contain a NUL character]",
+		"gadget update: absence is unchanged: ok, Validate() = nil",
+		"gadget update: explicit null on a mandatory json: ok, Fields = map[doc:required]",
+		"gadget update: explicit null on a json with a default: ok, Fields = map[extra:must not be null]",
+		"gadget update: mandatory json, NUL in a string value: ok, Fields = map[doc:must not contain a NUL character]",
+		"gadget update: json with a default, NUL in an object key: ok, Fields = map[extra:must not contain a NUL character]",
+		"gadget update: json with a default, NUL after an out-of-range number: ok, Fields = map[extra:must not contain a NUL character]",
+		"gadget update: valid documents: ok, Validate() = nil",
 		"",
 	}, "\n")
 	if string(out) != want {

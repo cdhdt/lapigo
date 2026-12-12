@@ -104,6 +104,9 @@ type validateMember struct {
 	// tells a real \u0000 escape from the five characters of "\\u0000" (an
 	// escaped backslash followed by u0000), a difference no search of the raw
 	// text could make without re-implementing the JSON string grammar. The
+	// decoder runs with UseNumber: without it a number outside float64's
+	// range (1e400, which jsonb accepts) makes Token fail and the walk stop,
+	// so a NUL later in the document was never examined. The
 	// two are mutually exclusive, and an enum member has neither: its
 	// values exclude control characters at parse time (spec §13,
 	// 2026-08-22), so the membership switch already refuses a NUL.

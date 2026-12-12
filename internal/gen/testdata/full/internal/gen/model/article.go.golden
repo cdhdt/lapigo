@@ -165,6 +165,7 @@ func (in *ArticleCreateInput) Validate() error {
 
 	if v, ok := in.Metadata.Get(); ok {
 		dec := json.NewDecoder(bytes.NewReader(v))
+		dec.UseNumber() // a number beyond float64 (1e400) would stop the walk before a later NUL
 		for tok, err := dec.Token(); err == nil; tok, err = dec.Token() {
 			if s, isString := tok.(string); isString && strings.Contains(s, "\x00") {
 				fields["metadata"] = "must not contain a NUL character"
@@ -275,6 +276,7 @@ func (in *ArticleUpdateInput) Validate() error {
 
 	if v, ok := in.Metadata.Get(); ok {
 		dec := json.NewDecoder(bytes.NewReader(v))
+		dec.UseNumber() // a number beyond float64 (1e400) would stop the walk before a later NUL
 		for tok, err := dec.Token(); err == nil; tok, err = dec.Token() {
 			if s, isString := tok.(string); isString && strings.Contains(s, "\x00") {
 				fields["metadata"] = "must not contain a NUL character"

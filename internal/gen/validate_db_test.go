@@ -188,8 +188,9 @@ func TestGeneratedValidate_MaxAgreesWithPostgres(t *testing.T) {
 }
 
 // nulHarnessSrc is a hand-written program that Validates, one per
-// command-line argument, a WidgetCreateInput decoded from that argument as a
-// complete JSON request body, and prints one line per argument: "accepted" or
+// command-line argument, a WidgetCreateInput or GadgetCreateInput decoded
+// from that argument -- "widget:" or "gadget:" followed by a complete JSON
+// request body -- and prints one line per argument: "accepted" or
 // "rejected". %[1]s is the generated model package's import path
 // (runGeneratedHarness).
 //
@@ -202,14 +203,24 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 
 	"%[1]s"
 )
 
 func main() {
-	for _, body := range os.Args[1:] {
-		var in model.WidgetCreateInput
-		if err := json.Unmarshal([]byte(body), &in); err != nil {
+	for _, arg := range os.Args[1:] {
+		entity, body, _ := strings.Cut(arg, ":")
+		var in interface{ Validate() error }
+		switch entity {
+		case "widget":
+			in = new(model.WidgetCreateInput)
+		case "gadget":
+			in = new(model.GadgetCreateInput)
+		default:
+			panic("unknown entity " + entity)
+		}
+		if err := json.Unmarshal([]byte(body), in); err != nil {
 			panic(err)
 		}
 		if err := in.Validate(); err != nil {
@@ -254,47 +265,85 @@ func TestGeneratedValidate_NULAgreesWithPostgres(t *testing.T) {
 	// NUL is written as the six characters \u0000, the only form JSON allows.
 	cases := []struct {
 		label    string
+		entity   string // "" means widget; "gadget" is the entity with a required json and a required json with a default
 		column   string
 		raw      string
 		verdict  string
 		sqlstate string // "" when Postgres accepts the value
 	}{
-		{"string with a max, NUL in the middle", "name", `"a\u0000b"`, verdictRejected, "22021"},
-		{"string with a max, over the max and NUL", "name", `"toolong\u0000"`, verdictRejected, "22021"},
-		{"string with no max, NUL at the end", "code", `"c\u0000"`, verdictRejected, "22021"},
-		{"string with a default, NUL alone", "category", `"\u0000"`, verdictRejected, "22021"},
-		{"string with a default and a max, NUL at the start", "label", `"\u0000a"`, verdictRejected, "22021"},
-		{"optional string with a max", "note", `"a\u0000"`, verdictRejected, "22021"},
-		{"text", "body", `"line one\u0000line two"`, verdictRejected, "22021"},
-		{"text, a backslash then u0000 is five ordinary characters", "body", `"a\\u0000b"`, verdictAccepted, ""},
-		{"text, other control characters are accepted", "body", `"a\u0001\u001f\n\tb"`, verdictAccepted, ""},
-		{"json, NUL in a string value", "meta", `{"a":"x\u0000y"}`, verdictRejected, "22P05"},
-		{"json, NUL in an object key", "meta", `{"x\u0000y":1}`, verdictRejected, "22P05"},
-		{"json, NUL in a string nested in arrays and objects", "meta", `[{"a":["ok","\u0000"]}]`, verdictRejected, "22P05"},
-		{"json, NUL in a top-level string", "meta", `"\u0000"`, verdictRejected, "22P05"},
-		{"json, a backslash then u0000 is five ordinary characters", "meta", `{"a":"x\\u0000y"}`, verdictAccepted, ""},
-		{"json, other control escapes and plain values are accepted", "meta", `{"a":"\u0001\n","b":[1,2.5,true,null]}`, verdictAccepted, ""},
+		{"string with a max, NUL in the middle", "", "name", `"a\u0000b"`, verdictRejected, "22021"},
+		{"string with a max, over the max and NUL", "", "name", `"toolong\u0000"`, verdictRejected, "22021"},
+		{"string with no max, NUL at the end", "", "code", `"c\u0000"`, verdictRejected, "22021"},
+		{"string with a default, NUL alone", "", "category", `"\u0000"`, verdictRejected, "22021"},
+		{"string with a default and a max, NUL at the start", "", "label", `"\u0000a"`, verdictRejected, "22021"},
+		{"optional string with a max", "", "note", `"a\u0000"`, verdictRejected, "22021"},
+		{"text", "", "body", `"line one\u0000line two"`, verdictRejected, "22021"},
+		{"text, a backslash then u0000 is five ordinary characters", "", "body", `"a\\u0000b"`, verdictAccepted, ""},
+		{"text, other control characters are accepted", "", "body", `"a\u0001\u001f\n\tb"`, verdictAccepted, ""},
+		{"json, NUL in a string value", "", "meta", `{"a":"x\u0000y"}`, verdictRejected, "22P05"},
+		{"json, NUL in an object key", "", "meta", `{"x\u0000y":1}`, verdictRejected, "22P05"},
+		{"json, NUL in a string nested in arrays and objects", "", "meta", `[{"a":["ok","\u0000"]}]`, verdictRejected, "22P05"},
+		{"json, NUL in a top-level string", "", "meta", `"\u0000"`, verdictRejected, "22P05"},
+		{"json, a backslash then u0000 is five ordinary characters", "", "meta", `{"a":"x\\u0000y"}`, verdictAccepted, ""},
+		{"json, other control escapes and plain values are accepted", "", "meta", `{"a":"\u0001\n","b":[1,2.5,true,null]}`, verdictAccepted, ""},
+		{"json, an out-of-range number does not hide a later NUL in a value", "", "meta", `{"a":1e400,"b":"\u0000"}`, verdictRejected, "22P05"},
+		{"json, an out-of-range negative number does not hide a later NUL in a key", "", "meta", `[-1e309,{"k\u0000":1}]`, verdictRejected, "22P05"},
+		{"json, an out-of-range number alone is accepted", "", "meta", `{"a":1e400}`, verdictAccepted, ""},
+		{"required json, NUL in a string value", "gadget", "doc", `{"a":"x\u0000y"}`, verdictRejected, "22P05"},
+		{"required json, NUL in an object key", "gadget", "doc", `{"x\u0000y":1}`, verdictRejected, "22P05"},
+		{"required json, NUL after an out-of-range number", "gadget", "doc", `[1e400,"\u0000"]`, verdictRejected, "22P05"},
+		{"required json, a backslash then u0000 is five ordinary characters", "gadget", "doc", `{"a":"x\\u0000y"}`, verdictAccepted, ""},
+		{"required json with a default, NUL in a string value", "gadget", "extra", `{"a":"\u0000"}`, verdictRejected, "22P05"},
+		{"required json with a default, NUL in an object key", "gadget", "extra", `{"\u0000":1}`, verdictRejected, "22P05"},
+		{"required json with a default, NUL after an out-of-range number", "gadget", "extra", `[-1e309,"\u0000"]`, verdictRejected, "22P05"},
+		{"required json with a default, a plain document is accepted", "gadget", "extra", `{"a":[1,"b"]}`, verdictAccepted, ""},
 	}
 
-	// Every column the INSERT names, in a fixed order, with the value a
-	// valid widget carries there; nullable columns not listed stay NULL.
-	// The column under test replaces its entry.
-	columns := []string{"name", "status", "category", "code", "label", "mode", "note", "body", "meta"}
-	base := map[string]string{
-		"name":     `"ok"`,
-		"status":   `"draft"`,
-		"category": `"general"`,
-		"code":     `"c"`,
-		"label":    `"x"`,
-		"mode":     `"auto"`,
+	// What each entity's INSERT names, in a fixed order, with the value a
+	// valid row carries there; nullable columns not listed stay NULL. The
+	// column under test replaces its entry. jsonCols are the columns whose
+	// value is a document, passed to the driver as is; every other column is
+	// a JSON string, decoded to a Go string first.
+	type table struct {
+		insert   string
+		columns  []string
+		base     map[string]string
+		jsonCols map[string]bool
 	}
-	const insert = `INSERT INTO widgets (id, name, status, category, code, label, mode, note, body, meta) ` +
-		`VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9)`
+	tables := map[string]table{
+		"widget": {
+			insert: `INSERT INTO widgets (id, name, status, category, code, label, mode, note, body, meta) ` +
+				`VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+			columns: []string{"name", "status", "category", "code", "label", "mode", "note", "body", "meta"},
+			base: map[string]string{
+				"name":     `"ok"`,
+				"status":   `"draft"`,
+				"category": `"general"`,
+				"code":     `"c"`,
+				"label":    `"x"`,
+				"mode":     `"auto"`,
+			},
+			jsonCols: map[string]bool{"meta": true},
+		},
+		"gadget": {
+			insert:   `INSERT INTO gadgets (id, doc, extra) VALUES (gen_random_uuid(), $1, $2)`,
+			columns:  []string{"doc", "extra"},
+			base:     map[string]string{"doc": `{}`, "extra": `{}`},
+			jsonCols: map[string]bool{"doc": true, "extra": true},
+		},
+	}
+	entityOf := func(entity string) string {
+		if entity == "" {
+			return "widget"
+		}
+		return entity
+	}
 
 	bodies := make([]string, len(cases))
 	for i, c := range cases {
+		tb := tables[entityOf(c.entity)]
 		fields := map[string]json.RawMessage{}
-		for k, v := range base {
+		for k, v := range tb.base {
 			fields[k] = json.RawMessage(v)
 		}
 		fields[c.column] = json.RawMessage(c.raw)
@@ -302,7 +351,7 @@ func TestGeneratedValidate_NULAgreesWithPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: building the request body: %v", c.label, err)
 		}
-		bodies[i] = string(b)
+		bodies[i] = entityOf(c.entity) + ":" + string(b)
 	}
 
 	schema := validateRunSchema(t)
@@ -314,16 +363,17 @@ func TestGeneratedValidate_NULAgreesWithPostgres(t *testing.T) {
 	ctx, conn := freshValidateSchema(t, url, "lapigo_validate_nul", schema)
 
 	for i, c := range cases {
-		args := make([]any, len(columns))
-		for j, col := range columns {
-			raw, ok := base[col]
+		tb := tables[entityOf(c.entity)]
+		args := make([]any, len(tb.columns))
+		for j, col := range tb.columns {
+			raw, ok := tb.base[col]
 			if col == c.column {
 				raw, ok = c.raw, true
 			}
 			switch {
 			case !ok:
 				args[j] = nil
-			case col == "meta":
+			case tb.jsonCols[col]:
 				args[j] = json.RawMessage(raw)
 			default:
 				var s string
@@ -334,7 +384,7 @@ func TestGeneratedValidate_NULAgreesWithPostgres(t *testing.T) {
 			}
 		}
 
-		_, err := conn.Exec(ctx, insert, args...)
+		_, err := conn.Exec(ctx, tb.insert, args...)
 		var pgErr *pgconn.PgError
 		gotCode, db := "", verdictAccepted
 		switch {

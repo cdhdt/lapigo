@@ -88,6 +88,7 @@ line first in every generated block.
 {{- end}}
 {{- if .CheckJSONNUL}}
 		dec := json.NewDecoder(bytes.NewReader(v))
+		dec.UseNumber() // a number beyond float64 (1e400) would stop the walk before a later NUL
 		for tok, err := dec.Token(); err == nil; tok, err = dec.Token() {
 			if s, isString := tok.(string); isString && strings.Contains(s, "\x00") {
 				fields["{{.Column}}"] = {{goString .NULMessage}}
