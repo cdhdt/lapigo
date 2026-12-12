@@ -99,15 +99,24 @@ var goldenCases = []string{
 	// `update` or `delete` dropped from it); pk_json_get_delete and
 	// pk_json_get_update_delete pin that the hint names exactly the endpoints
 	// the entity declares, in the two- and three-item forms; the belongsTo one
-	// names the key the type comes from (as #103 does for the sort rule).
-	// pk_json_no_endpoint_ok in successFixtures keeps the rule from firing on
-	// an entity that has none of the three.
+	// names the key the type comes from (as #103 does for the sort rule), and
+	// pk_json_belongs_to_chain_get_update pins that it is the ROOT key of a
+	// chain of belongsTo primary keys (`top.mid` <- `mid.blob` <- `blob.id`),
+	// not the immediate target's, which a single hop cannot tell apart.
+	// pk_json_create pins that the rule is independent of the uuid rule:
+	// `create` carries no key in its path, so a json key with `create` alone
+	// gets the uuid diagnostic and nothing from this rule.
+	// pk_json_no_endpoint_ok and pk_json_list_explicit_sort_ok in
+	// successFixtures keep the rule from firing on an entity that declares
+	// none of the three.
 	"pk_json_get",
 	"pk_json_update",
 	"pk_json_delete",
 	"pk_json_get_delete",
 	"pk_json_get_update_delete",
 	"pk_json_belongs_to_get",
+	"pk_json_belongs_to_chain_get_update",
+	"pk_json_create",
 
 	// Issue #85: when `sort:` is omitted the parser synthesizes `[-<pk>]`
 	// (spec §3.3), so a primary key whose type may not be a sort key is
@@ -465,13 +474,21 @@ var successFixtures = map[string]bool{
 
 	// pk_json_no_endpoint_ok is the success counterpart of the pk_json_get,
 	// _update, _delete fixtures: a json primary key on an entity with no
-	// endpoint at all is nothing the path rule applies to. With `list` it
-	// would trip the sort rule and with `create` the uuid rule, so this is the
-	// only endpoint set a json key is valid with; it is also the json
+	// endpoint at all is nothing the path rule applies to. It is the json
 	// counterpart of pk_float_no_list_ok's "no `list`, nothing is paginated"
 	// (it replaces pk_json_no_list_ok, which kept `get`, `update` and
 	// `delete`).
 	"pk_json_no_endpoint_ok": true,
+
+	// pk_json_list_explicit_sort_ok is the other json-keyed entity that
+	// validates: with `list` and an explicit `sort:` that ends in another
+	// unique field (`slug`), no rule looks at the json key -- the sort rule
+	// only blames it when `sort:` is omitted and the parser synthesizes
+	// `[-<pk>]` (spec §3.3), `create` is absent, and so are the three
+	// endpoints that put the key in a path. `endpoints: []` is therefore NOT
+	// the only json-keyed entity that is valid; this fixture is what keeps
+	// that sentence from being written down without being checked.
+	"pk_json_list_explicit_sort_ok": true,
 
 	// fixed_names_near_miss is the success counterpart of the fixed_*
 	// fixtures: names that merely share a prefix with a fixed one (optionals,
@@ -502,9 +519,10 @@ var successFixtures = map[string]bool{
 	"pk_float_explicit_sort_ok": true,
 	// There is no pk_json_no_list_ok: a json key with `get`, `update` or
 	// `delete` and no `list` was legal until the path rule above (pk_json_get
-	// and its siblings), and the only json-keyed entity that is still valid
-	// has none of the five, which is pk_json_no_endpoint_ok at the top of
-	// this list.
+	// and its siblings). A json key is still valid with no endpoint at all
+	// (pk_json_no_endpoint_ok) and with `list` alone provided `sort:` is
+	// explicit and ends in a unique field (pk_json_list_explicit_sort_ok),
+	// both at the top of this list.
 
 	// Issue #103's counterpart: a belongsTo key onto an unsortable key is
 	// only rejected where `list` could page by it.

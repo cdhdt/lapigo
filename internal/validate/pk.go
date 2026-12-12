@@ -79,9 +79,12 @@ func validateCreateKey(e *ir.Entity, file string, diags *diag.Diagnostics) {
 // 2026-12-12; issue #29); "reject, never interpret" (§5.6) says the author is
 // told here, at the key, rather than the generator picking a spelling.
 //
-// `list` and `create` are not part of this rule: a json key is rejected for
-// them already, by the sort rule (spec §3.3, §3.4) and the uuid rule above.
-// The three are independent, and each is reported when it applies.
+// `list` and `create` are not part of this rule. `create` is rejected for a
+// json key by the uuid rule above; `list` is rejected for it by the sort rule
+// only when `sort:` is omitted, because the parser then synthesizes `[-<pk>]`
+// (spec §3.3, §3.4). With an explicit `sort:` that ends in another unique
+// field, a json key with `list` alone is valid (pk_json_list_explicit_sort_ok).
+// The three rules are independent, and each is reported when it applies.
 //
 // A belongsTo primary key has no type of its own (internal/parse resolves it
 // from the target's, so its Type is json when the root key is), so the
