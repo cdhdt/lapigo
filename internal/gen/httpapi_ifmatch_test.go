@@ -1,7 +1,6 @@
 package gen
 
 import (
-	"path"
 	"reflect"
 	"testing"
 
@@ -9,32 +8,21 @@ import (
 )
 
 // wantIfMatchHTTPImports is the exact import set the plan must carry for
-// httpapi/ifmatch.go (see wantHTTPAPIImports), stated per fixture because it
-// depends on which of the file's three functions the fixture's schema calls
-// for: every one names net/http; parseIfMatch and setETag read or format the
-// version with strconv, refuseIfMatch does not.
+// httpapi/ifmatch.go (see wantHTTPAPIImports). It depends on which of the
+// file's three functions the schema calls for: every one names net/http, and
+// strconv is named by parseIfMatch and setETag, which exist for a versioned
+// entity, and not by refuseIfMatch, which exists for an unversioned one.
 //
-// The fixture is the last element of the subtest's name, which is how
-// TestPlanHTTPAPIFiles_PackageAndTemplates names its subtests; a call from a
-// test that does not name a fixture that way fails, it does not guess.
-func wantIfMatchHTTPImports(t *testing.T, p, _ string) []string {
-	t.Helper()
-
-	if path.Base(p) != "ifmatch.go" {
-		t.Fatalf("wantIfMatchHTTPImports: %s is not the If-Match concern's file", p)
+// It restates the rule from the entity's endpoints and version rather than
+// calling the generator's own predicates, so that a predicate that drifts is
+// caught here; TestIfMatchData_PerFixture pins the same answer as literals.
+func wantIfMatchHTTPImports(s *ir.Schema, _, _ string) []string {
+	for _, e := range s.Entities {
+		if e.Version != nil && (e.HasGet() || e.HasCreate() || e.HasUpdate() || e.HasDelete()) {
+			return []string{"net/http", "strconv"}
+		}
 	}
-	switch fixture := path.Base(t.Name()); fixture {
-	case "full", "http_shapes":
-		// A versioned entity that updates (parseIfMatch, setETag) and an
-		// unversioned one that does (refuseIfMatch).
-		return []string{"net/http", "strconv"}
-	case "no_list", "store_times":
-		// Only unversioned entities: refuseIfMatch alone.
-		return []string{"net/http"}
-	default:
-		t.Fatalf("wantIfMatchHTTPImports: no expectation for fixture %q (from subtest %q)", fixture, t.Name())
-		return nil
-	}
+	return []string{"net/http"}
 }
 
 // TestVersionFor pins what the concern knows about an entity's version: whether
